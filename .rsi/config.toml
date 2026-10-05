@@ -19,7 +19,7 @@
 # rather than editing the test file (editing tests invalidates the run).
 
 [run]
-tag = "hpxfix"
+tag = "hpxfix2"
 mode = "harness"
 # Now genuinely enforced: the no-op streak check was unreachable before the
 # LoopEngine fix, so a wedged agent ran its whole turn budget.
