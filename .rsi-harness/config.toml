@@ -1,0 +1,96 @@
+# rsi configuration for the hpx HTTP + WebSocket defect-fix run.
+#
+# NOT yet a live `.rsi/config.toml`. Stage 2 of the tutorial copies this into
+# place after `rsi init`, then re-pins the config hash with `rsi baseline`.
+#
+# Two corrections against `rsi init`'s generated defaults:
+#
+#   1. The WebSocket crate's directory is `crates/yawc` but its PACKAGE is
+#      `hpx-yawc`. `-p yawc` fails with "did not match any packages", so the
+#      verifier command below would never run and every candidate would FAIL.
+#   2. No `--all-features`. That pulls in http3 + emulation and the first build
+#      exceeds the 1800s per-turn timeout. `hpx`'s defaults already include
+#      http1, http2, stream and tracing; `hpx-yawc`'s default is rustls-ring.
+#
+# The network tests in `crates/hpx/tests/badssl.rs` hit badssl.com and
+# google.com with 360s timeouts and are neither `#[ignore]`d nor env-gated, so a
+# network blip turns this baseline red and looks like a regression. If they are
+# unreliable on this machine, drop the `badssl` test binary from the command
+# rather than editing the test file (editing tests invalidates the run).
+
+[run]
+tag = "hpxfix"
+mode = "harness"
+# Now genuinely enforced: the no-op streak check was unreachable before the
+# LoopEngine fix, so a wedged agent ran its whole turn budget.
+no_op_turns = "stop"
+no_op_turn_threshold = 3
+max_turns = 12
+max_experiments = 12
+# The per-turn agent timeout is hardcoded at 1800s in rsi-harness
+# (`DEFAULT_TURN_TIMEOUT_SECS`). A cold build of `hpx` + `hpx-yawc` takes
+# ~99 minutes on this machine, so the first turn will always time out. Either
+# raise that constant in rsi-harness, or accept that the first turn is a
+# warm-up and the loop will stop on the no-op policy.
+
+[program]
+locked = true
+path = "program.md"
+
+[agent]
+id = "codex"
+mode = "codex"
+
+[verifier]
+kind = "command"
+
+[verifier.command]
+# `not binary(badssl)` excludes the whole badssl test BINARY by name, not by
+# test name. Four tests in it are not `#[ignore]`d and are gated only on
+# `cfg(not(feature = "rustls-tls"))`; `hpx`'s default feature set is
+# boring-tls, so they COMPILE AND RUN, and each opens a 360s-timeout
+# connection to badssl.com or google.com:
+#
+#   test_badssl_modern          mozilla-modern.badssl.com
+#   test_badssl_self_signed     self-signed.badssl.com
+#   test_alps_new_endpoint      www.google.com
+#   test_tls_self_signed_cert   self-signed.badssl.com + www.google.com
+#
+# A proxy, a captive portal, or a bad minute turns the green baseline red and the
+# loop reads it as "the agent broke the crate". Excluding the binary keeps the
+# signal about the code rather than about the network.
+#
+# Note: `not test(/badssl/)` does NOT work — it matches test NAMES, and
+# `test_alps_new_endpoint` does not contain "badssl" in its name.
+#
+# Measured on this machine (2026-10-05):
+#   - Cold build (--no-run): 98m 56s
+#   - Test run with badssl excluded: ~11 min (551 tests, 550 passed)
+#   - Test run with badssl included: fails on test_alps_new_endpoint (google.com timeout)
+pass = "cargo nextest run -p hpx -p hpx-yawc -E 'not binary(badssl)'"
+timeout_secs = 3600
+expect_json = false
+
+[review]
+# MUST stay "off". The local laya reviewer answers "yes" to
+# `unrelated_changes` and `needs_clarification` regardless of phrasing, so
+# `decide_permit` can never reach `permit` and every candidate would be
+# DISCARDed. Measured against the running server on 127.0.0.1:8642; see
+# docs/hpx-optimization-loop.md §3.2 in the rsi-harness repo.
+policy = "off"
+backend = "local"
+threshold = 0.90
+samples = 1
+agreement_floor = 0.80
+redaction = "none"
+on_unavailable = "discard"
+local_endpoint = "http://127.0.0.1:8642/v1/systemone"
+
+[budgets]
+max_turns = 12
+max_experiments = 12
+
+[budgets.token_weights]
+input = 1.0
+output = 3.0
+cache_read = 0.1
