@@ -1,4 +1,4 @@
-# rsi program: improve hpx HTTP + WebSocket code quality
+# rsi program: improve hpx HTTP + WebSocket production code quality
 
 ## ⛔ CRITICAL: Do not modify these files
 
@@ -30,9 +30,7 @@ will roll back your entire turn, losing all your changes.
 - Modifying `tests/` directories
 
 The harness pins the test surface. If you change any test, the harness will
-reject your candidate with `new_test_file` or `inline_test_modified`. If you
-want to verify your change works, run the tests manually — but do not commit
-test changes.
+reject your candidate with `new_test_file` or `inline_test_modified`.
 
 **Your commit should contain only the production code change.** Nothing else.
 
@@ -42,8 +40,7 @@ Harness: agent `codex`, run `{{tag}}`. Verifier: `command` (pass/fail gate).
 
 **This is a pass/fail gate, not a gradient.** The verifier proves you did not
 break anything; it cannot tell you that you improved anything. Progress is
-measured by the specific objectives below, judged by reading the code and by
-the test count going up.
+measured by the specific objectives below, judged by reading the code.
 
 ## Scope
 
@@ -57,62 +54,61 @@ Everything else is out of scope. In particular do not touch `crates/hpx-h3`
 profiles), `crates/hpx-browser`, `crates/hpx-dl`, `crates/hpx-streams`, or
 anything in `bin/`.
 
-## Objectives: improve code quality, one at a time
+## Objectives: improve production code quality, one at a time
 
 Each entry names the objective, the location, and what a correct result looks
 like. Work through them in order. Each one should be a separate turn.
 
-### 1. `crates/hpx/src/client/layer/cookie.rs` — add unit tests
+**Important:** These objectives are for **production code only**. Do not add
+tests. The harness pins the test surface, so any test changes will be rejected.
 
-160 lines of cookie jar logic with **zero** unit tests. This is the largest
-untested module in the two crates in scope.
+### 1. `crates/hpx/src/client/layer/cookie.rs` — improve error handling and code structure
 
-Add unit tests covering:
-- Parsing a single `Set-Cookie` header into the jar
-- Parsing multiple `Set-Cookie` headers from one response
-- Cookie expiry (expired cookies are not stored)
-- Domain matching (cookies are only sent to matching domains)
-- Path matching
-- Secure cookies (only sent over HTTPS)
+160 lines of cookie jar logic. The code works but has opportunities for
+improvement:
 
-The tests must be real assertions about behavior, not `assert!(true)`. They
-must fail if the cookie logic is broken.
+- **Error handling**: Some `unwrap()` calls could be replaced with proper error
+  propagation or `ok_or_else` patterns.
+- **Code structure**: Some functions could be simplified or broken into smaller
+  pieces.
+- **Documentation**: Add doc comments to public functions.
 
-### 2. `crates/yawc/src/compression.rs` `chunk()` — verify or fix the unsafe cast
+Improve the code quality without changing the public API or behavior. The
+existing tests must still pass.
 
-`chunk()` creates a `&mut [u8]` from `MaybeUninit<u8>` spare capacity:
+### 2. `crates/hpx/src/client/sse/retry.rs` — improve retry logic robustness
 
-```rust
-unsafe { &mut *(spare as *mut [std::mem::MaybeUninit<u8>] as *mut [u8]) }
-```
+The retry logic has 3 tests. Look for opportunities to improve:
 
-The comment argues this is sound because flate2 only writes to the slice and
-callers only `advance_mut` the written portion. That argument is plausible but
-has not been verified by miri.
+- **Edge cases**: Are there edge cases not handled (e.g., overflow, race
+  conditions)?
+- **Code clarity**: Can the retry logic be made clearer or more maintainable?
+- **Error messages**: Are error messages informative?
 
-Either:
-- Run `cargo +nightly miri test -p hpx-yawc --lib compression` and confirm it
-  passes, documenting the result; or
-- Rewrite `chunk()` to avoid the `MaybeUninit` cast entirely (for example by
-  using `output.resize()` or a safe buffer API), preserving the same behavior.
+Improve the code without changing the public API or behavior.
 
-Do not simply delete the comment and leave the code as-is.
+### 3. `crates/hpx/src/redirect.rs` — improve redirect handling robustness
 
-### 3. `crates/hpx/src/client/sse/retry.rs` — increase test coverage
+11 tests for redirect handling. Look for opportunities to improve:
 
-3 tests for the retry logic. Add tests for:
-- Retry on a 503 response
-- Retry with a `Retry-After` header
-- Exhausting the retry budget (no infinite loop)
-- Not retrying on a 4xx response
+- **Edge cases**: Are there edge cases not handled (e.g., infinite loops,
+  malformed URLs)?
+- **Code clarity**: Can the redirect logic be made clearer?
+- **Performance**: Are there unnecessary allocations or redundant checks?
 
-### 4. `crates/hpx/src/redirect.rs` — increase test coverage
+Improve the code without changing the public API or behavior.
 
-11 tests for redirect handling. Add tests for:
-- Redirect loop detection (A → B → A)
-- Redirect to a different scheme (HTTP → HTTPS)
-- Redirect with a relative URL
-- Redirect preserving the request body on 307/308
+### 4. `crates/yawc/src/compression.rs` — verify the MaybeUninit fix is complete
+
+Objective 2 from the previous run replaced the `MaybeUninit` cast with safe
+code. Verify:
+
+- The new code is correct and handles all edge cases
+- No `unsafe` blocks remain in the file
+- The decompression still works correctly (run existing tests manually)
+
+If you find any issues, fix them. If the code is already correct, move to the
+next objective.
 
 ## Constraints (enforced by the harness, not your judgement)
 
