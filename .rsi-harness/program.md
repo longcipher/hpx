@@ -1,5 +1,43 @@
 # rsi program: improve hpx HTTP + WebSocket code quality
 
+## ⛔ CRITICAL: Do not modify these files
+
+The harness will **reject your candidate** if you modify any of these:
+
+- **`program.md`** — this file is LOCKED. Do not edit it, do not "improve" it,
+  do not reformat it. It is the instruction set, not a suggestion.
+- **`.rsi/config.toml`** — do not edit it. It controls the verifier and review
+  policy. Changing it mid-run invalidates the baseline.
+- **`Cargo.toml`**, **`Cargo.lock`** — do not edit them. They are locked paths.
+- **Toolchain files** (`rust-toolchain.toml`, `.cargo/config.toml`) — do not edit.
+- **`.github/`** — do not edit CI configuration.
+
+If you modify any of these, the harness will reject your candidate with
+`program_modified`, `config_changed`, or `locked_file_modified`, and you will
+waste a turn. **Do not attempt to work around these restrictions.**
+
+## ⛔ CRITICAL: One commit per turn, no test edits
+
+**Make exactly ONE commit per turn.** Do not make multiple commits. Do not
+amend. Do not commit "projections" or "harness files" — the harness writes those
+itself. If you make multiple commits, the harness cannot reconcile your work and
+will roll back your entire turn, losing all your changes.
+
+**Do not add, modify, or delete any test file.** This includes:
+- Adding new `#[test]` or `#[tokio::test]` functions
+- Modifying existing test functions
+- Adding new test files
+- Modifying `tests/` directories
+
+The harness pins the test surface. If you change any test, the harness will
+reject your candidate with `new_test_file` or `inline_test_modified`. If you
+want to verify your change works, run the tests manually — but do not commit
+test changes.
+
+**Your commit should contain only the production code change.** Nothing else.
+
+---
+
 Harness: agent `codex`, run `{{tag}}`. Verifier: `command` (pass/fail gate).
 
 **This is a pass/fail gate, not a gradient.** The verifier proves you did not
