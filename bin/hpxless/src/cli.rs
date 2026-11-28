@@ -10,6 +10,14 @@ pub(crate) enum ProfileArg {
 }
 
 impl ProfileArg {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+            Self::Safari => "safari",
+        }
+    }
+
     pub(crate) fn stealth_profile(self) -> StealthProfile {
         match self {
             Self::Chrome => StealthProfile::default(),
@@ -48,6 +56,18 @@ pub(crate) struct Cli {
     /// Allow loopback / private-network navigations
     #[arg(long, default_value_t = false, env = "HPXLESS_ALLOW_PRIVATE_NETWORK")]
     pub(crate) allow_private_network: bool,
+
+    /// Number of worker processes for the CDP load balancer
+    #[arg(long, default_value_t = 1, env = "HPXLESS_WORKERS")]
+    pub(crate) workers: u16,
+
+    /// Internal: run a single worker behind the load balancer
+    #[arg(long, hide = true, default_value_t = false)]
+    pub(crate) worker: bool,
+
+    /// Internal: public port advertised by a worker behind the load balancer
+    #[arg(long, hide = true)]
+    pub(crate) advertise_port: Option<u16>,
 
     /// Maximum simultaneous CDP connections
     #[arg(long, default_value_t = 64, env = "HPXLESS_MAX_CONNECTIONS")]

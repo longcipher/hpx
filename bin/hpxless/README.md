@@ -37,13 +37,14 @@ hpxless --url http://127.0.0.1:3000 --allow-private-network
 | `--block` | — | Comma-separated resource types: `stylesheet`, `script`, `image`, `font`, `media` |
 | `--url` | — | Navigate the first target to this URL on connect (http(s) or `data:text/html,...`) |
 | `--allow-private-network` | `false` | Permit loopback/RFC1918 navigations (local dev servers and tests) |
-| `--max-connections` | `64` | Maximum simultaneous CDP WebSocket connections |
+| `--workers` | `1` | Worker processes behind a TCP load balancer (process isolation) |
+| `--max-connections` | `64` | Maximum simultaneous CDP WebSocket connections per worker |
 | `--command-timeout` | `30` | Per-CDP-command timeout in seconds |
 | `--log-level` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
 
 Environment variables: `HPXLESS_PORT`, `HPXLESS_PROXY`, `HPXLESS_LOG_LEVEL`,
-`HPXLESS_ALLOW_PRIVATE_NETWORK`, `HPXLESS_MAX_CONNECTIONS`,
-`HPXLESS_COMMAND_TIMEOUT_SECS`.
+`HPXLESS_ALLOW_PRIVATE_NETWORK`, `HPXLESS_WORKERS`,
+`HPXLESS_MAX_CONNECTIONS`, `HPXLESS_COMMAND_TIMEOUT_SECS`.
 
 ## CDP coverage
 

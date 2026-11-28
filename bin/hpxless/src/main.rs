@@ -51,6 +51,7 @@
     )
 )]
 mod cli;
+mod pool;
 
 use clap::Parser;
 use cli::Cli;
@@ -58,6 +59,10 @@ use hpx_browser::protocol::CdpServer;
 
 fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
+
+    if cli.workers > 1 && !cli.worker {
+        return pool::run(&cli);
+    }
 
     let level_filter = match cli.log_level.to_lowercase().as_str() {
         "trace" => tracing::level_filters::LevelFilter::TRACE,
@@ -84,6 +89,7 @@ fn main() -> eyre::Result<()> {
     let options = hpx_browser::protocol::ServerOptions {
         proxy,
         block_types,
+        advertise_port: cli.advertise_port,
         initial_url,
         allow_private_network: cli.allow_private_network,
         max_connections: cli.max_connections,

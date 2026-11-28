@@ -26,6 +26,8 @@ pub struct ServerOptions {
     pub proxy: Option<hpx::Proxy>,
     /// Resource types that must not be fetched (images, stylesheets, …).
     pub block_types: HashSet<ResourceType>,
+    /// Public port advertised in `/json` URLs (load-balancer parent port).
+    pub advertise_port: Option<u16>,
     /// Navigate the initial page to this URL before the first command.
     pub initial_url: Option<String>,
     /// Allow loopback / RFC1918 navigations (tests and local dev servers).
@@ -42,6 +44,7 @@ impl Default for ServerOptions {
         Self {
             proxy: None,
             block_types: HashSet::new(),
+            advertise_port: None,
             initial_url: None,
             allow_private_network: false,
             max_connections: 64,
@@ -358,7 +361,7 @@ async fn handle_connection(
 
     if peek.starts_with("GET ") && !peek.contains("Upgrade:") && !peek.contains("upgrade:") {
         tracing::debug!("CDP connection treated as plain HTTP");
-        return handle_http(stream).await;
+        return handle_http(stream, &options).await;
     }
 
     // Use hyper to handle the upgrade to WebSocket (HTTP/1 + HTTP/2)
@@ -1035,7 +1038,10 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     let _ = shutdown_rx.changed().await;
 }
 
-async fn handle_http(stream: tokio::net::TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+async fn handle_http(
+    stream: tokio::net::TcpStream,
+    options: &ServerOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = stream;
@@ -1068,7 +1074,8 @@ async fn handle_http(stream: tokio::net::TcpStream) -> Result<(), Box<dyn std::e
     }
 
     let addr = stream.local_addr()?;
-    let ws_root = format!("ws://127.0.0.1:{}", addr.port());
+    let public_port = options.advertise_port.unwrap_or_else(|| addr.port());
+    let ws_root = format!("ws://127.0.0.1:{public_port}");
     let browser_ws = format!("{ws_root}/devtools/browser");
     let page_ws = format!("{ws_root}/devtools/page/target-1");
     let target = serde_json::json!({
