@@ -703,6 +703,16 @@ impl CdpSession {
                     "links": links,
                 }))
             }
+            "HPX.getAccessibilityTree" => {
+                #[cfg(feature = "a11y")]
+                {
+                    Ok(page.accessibility_tree())
+                }
+                #[cfg(not(feature = "a11y"))]
+                {
+                    Err("HPX.getAccessibilityTree requires the `a11y` feature".to_string())
+                }
+            }
             "HPX.getVisibleText" => {
                 let policy = req
                     .params

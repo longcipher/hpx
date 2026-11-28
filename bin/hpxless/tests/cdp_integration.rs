@@ -1167,3 +1167,19 @@ async fn emulation_user_agent_override_reaches_navigator() {
         .await;
     assert_eq!(ua["result"]["result"]["value"], "TestUA/1.0", "{ua}");
 }
+
+#[tokio::test]
+async fn hpx_accessibility_tree_contains_nodes() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<html><body><button aria-label='Save'>Save</button><a href='/x'>Link</a></body></html>" }),
+        )
+        .await;
+    let tree = client.send("HPX.getAccessibilityTree", json!({})).await;
+    let nodes = tree["result"]["nodes"].as_array().expect("nodes");
+    assert!(!nodes.is_empty(), "{tree}");
+}

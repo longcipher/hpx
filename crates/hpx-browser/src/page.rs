@@ -1077,6 +1077,15 @@ impl Page {
             .unwrap_or_default()
     }
 
+    /// Build the AccessKit accessibility tree for the resolved document.
+    #[cfg(feature = "a11y")]
+    pub fn accessibility_tree(&mut self) -> serde_json::Value {
+        let mut engine = crate::layout::LayoutEngine::new(self.viewport);
+        engine.compute(&mut self.dom);
+        serde_json::to_value(self.dom.inner().build_accessibility_tree())
+            .unwrap_or(serde_json::Value::Null)
+    }
+
     /// Visible text after applying `policy` to the resolved layout.
     pub fn visible_text(&mut self, policy: crate::visibility::VisibilityPolicy) -> String {
         crate::visibility::visible_text_with_layout(
