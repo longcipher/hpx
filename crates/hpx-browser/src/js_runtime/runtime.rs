@@ -1,4 +1,13 @@
-use deno_core::{JsRuntime, RuntimeOptions, v8};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+use deno_core::{JsRuntime, RuntimeOptions, serde_v8, v8};
 
 use crate::{
     dom::Dom,
@@ -12,8 +21,175 @@ use crate::{
         },
         state::{DomState, FetchState},
     },
+    js_value::ScriptResult,
     net::{HttpClient, NetConfig, SharedNetConfig},
 };
+
+/// Convert a V8 value into the structured form used by CDP.
+fn script_result<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> ScriptResult {
+    if value.is_undefined() {
+        return ScriptResult {
+            js_type: "undefined",
+            subtype: None,
+            value: None,
+            unserializable_value: None,
+            description: None,
+        };
+    }
+    if value.is_null() {
+        return ScriptResult {
+            js_type: "object",
+            subtype: Some("null"),
+            value: Some(serde_json::Value::Null),
+            unserializable_value: None,
+            description: Some("null".into()),
+        };
+    }
+    if value.is_boolean() {
+        return ScriptResult {
+            js_type: "boolean",
+            subtype: None,
+            value: Some(serde_json::Value::Bool(value.boolean_value(scope))),
+            unserializable_value: None,
+            description: None,
+        };
+    }
+    if value.is_number() {
+        let number = value.number_value(scope).unwrap_or(f64::NAN);
+        if number.is_nan() {
+            return ScriptResult {
+                js_type: "number",
+                subtype: None,
+                value: None,
+                unserializable_value: Some("NaN".into()),
+                description: Some("NaN".into()),
+            };
+        }
+        if number == f64::INFINITY {
+            return ScriptResult {
+                js_type: "number",
+                subtype: None,
+                value: None,
+                unserializable_value: Some("Infinity".into()),
+                description: Some("Infinity".into()),
+            };
+        }
+        if number == f64::NEG_INFINITY {
+            return ScriptResult {
+                js_type: "number",
+                subtype: None,
+                value: None,
+                unserializable_value: Some("-Infinity".into()),
+                description: Some("-Infinity".into()),
+            };
+        }
+        if number == 0.0 && number.is_sign_negative() {
+            return ScriptResult {
+                js_type: "number",
+                subtype: None,
+                value: None,
+                unserializable_value: Some("-0".into()),
+                description: Some("-0".into()),
+            };
+        }
+        return ScriptResult {
+            js_type: "number",
+            subtype: None,
+            value: if number.fract() == 0.0
+                && number >= i64::MIN as f64
+                && number <= i64::MAX as f64
+            {
+                Some(serde_json::Value::Number(serde_json::Number::from(
+                    number as i64,
+                )))
+            } else {
+                serde_json::Number::from_f64(number).map(serde_json::Value::Number)
+            },
+            unserializable_value: None,
+            description: Some(number.to_string()),
+        };
+    }
+    if value.is_big_int() {
+        let text = value
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        return ScriptResult {
+            js_type: "bigint",
+            subtype: None,
+            value: None,
+            unserializable_value: Some(format!("{text}n")),
+            description: Some(format!("{text}n")),
+        };
+    }
+    if value.is_string() {
+        let text = value
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        return ScriptResult {
+            js_type: "string",
+            subtype: None,
+            value: Some(serde_json::Value::String(text.clone())),
+            unserializable_value: None,
+            description: Some(text),
+        };
+    }
+    if value.is_symbol() {
+        let text = value
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "Symbol()".into());
+        return ScriptResult {
+            js_type: "symbol",
+            subtype: None,
+            value: None,
+            unserializable_value: None,
+            description: Some(text),
+        };
+    }
+    if value.is_function() {
+        let text = value
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "function () {}".into());
+        return ScriptResult {
+            js_type: "function",
+            subtype: None,
+            value: None,
+            unserializable_value: None,
+            description: Some(text),
+        };
+    }
+
+    let subtype = if value.is_array() {
+        Some("array")
+    } else if value.is_date() {
+        Some("date")
+    } else if value.is_reg_exp() {
+        Some("regexp")
+    } else if value.is_promise() {
+        Some("promise")
+    } else {
+        Some("object")
+    };
+
+    let json = serde_v8::from_v8::<serde_json::Value>(scope, value).ok();
+    let description = value
+        .to_string(scope)
+        .map(|s| s.to_rust_string_lossy(scope));
+
+    ScriptResult {
+        js_type: "object",
+        subtype,
+        value: json,
+        unserializable_value: None,
+        description,
+    }
+}
 
 pub struct BrowserJsRuntime {
     inner: JsRuntime,
@@ -35,6 +211,21 @@ impl BrowserJsRuntime {
         dom: Dom,
         base_url: Option<url::Url>,
         net_config: SharedNetConfig,
+    ) -> Result<Self, JsRuntimeError> {
+        Self::with_net_config_and_session(
+            dom,
+            base_url,
+            net_config,
+            std::sync::Arc::new(crate::net::SharedSession::new()),
+        )
+    }
+
+    /// Create a runtime whose `fetch()` shares the page's cookie session.
+    pub fn with_net_config_and_session(
+        dom: Dom,
+        base_url: Option<url::Url>,
+        net_config: SharedNetConfig,
+        session: std::sync::Arc<crate::net::SharedSession>,
     ) -> Result<Self, JsRuntimeError> {
         let mut state = DomState::new(dom);
         if let Some(url) = base_url {
@@ -68,9 +259,15 @@ impl BrowserJsRuntime {
         runtime.op_state().borrow_mut().put(TimerState::new());
 
         let initial_config = net_config.load();
-        let initial_client = HttpClient::from_net_config(&initial_config).map_err(|e| {
+        let mut initial_client = HttpClient::with_session_and_proxy(
+            session,
+            hpx::BrowserProfile::Chrome,
+            initial_config.proxy.clone(),
+        )
+        .map_err(|e| {
             JsRuntimeError::bootstrap("fetch", format!("failed to build fetch client: {e}"))
         })?;
+        initial_client.set_allow_private_network(initial_config.allow_private_network);
         runtime
             .op_state()
             .borrow_mut()
@@ -119,14 +316,30 @@ impl BrowserJsRuntime {
         dom_state.dom = dom;
     }
 
-    /// Execute a JavaScript script and return the result as a string.
-    pub fn execute_script(&mut self, code: &str) -> Result<String, JsError> {
-        let result = self
-            .inner
-            .execute_script("<anonymous>", code.to_string())
-            .map_err(|e| JsError::Execution(e.to_string()))?;
+    /// Default wall-clock budget for a synchronous page script.
+    ///
+    /// A page can otherwise wedge the whole worker with `while (true) {}`;
+    /// the CDP layer overrides this per page when a client asks for a
+    /// different budget.
+    pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 
-        // Stringify via V8 scope — convert Global to Local then to_string
+    /// Execute a JavaScript script and return the result as a string.
+    ///
+    /// Kept for the existing `Page::evaluate` API. CDP uses
+    /// [`Self::execute_script_result`] so object/array results are not
+    /// flattened to `"[object Object]"`.
+    pub fn execute_script(&mut self, code: &str) -> Result<String, JsError> {
+        self.execute_script_with_timeout(code, Self::DEFAULT_SCRIPT_TIMEOUT)
+    }
+
+    /// Execute a JavaScript script with a wall-clock watchdog and return the
+    /// result stringified.
+    pub fn execute_script_with_timeout(
+        &mut self,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<String, JsError> {
+        let result = self.execute_raw(code, timeout)?;
         let __ctx = self.inner.main_context();
         v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
         let local = v8::Local::new(scope, result);
@@ -134,6 +347,67 @@ impl BrowserJsRuntime {
             .to_string(scope)
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_else(|| "undefined".to_string()))
+    }
+
+    /// Execute a JavaScript script and return a structured value suitable for
+    /// `Runtime.evaluate` / `Runtime.callFunctionOn`.
+    pub fn execute_script_result(&mut self, code: &str) -> Result<ScriptResult, JsError> {
+        self.execute_script_result_with_timeout(code, Self::DEFAULT_SCRIPT_TIMEOUT)
+    }
+
+    /// Execute a JavaScript script with a wall-clock watchdog and return a
+    /// structured value.
+    pub fn execute_script_result_with_timeout(
+        &mut self,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<ScriptResult, JsError> {
+        let result = self.execute_raw(code, timeout)?;
+        let __ctx = self.inner.main_context();
+        v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
+        let local = v8::Local::new(scope, result);
+        Ok(script_result(scope, local))
+    }
+
+    /// Execute a script under a V8 termination watchdog.
+    ///
+    /// The watchdog runs on a dedicated OS thread because `execute_script` is
+    /// synchronous: `tokio::time::timeout` cannot interrupt a V8 call. The
+    /// thread holds a thread-safe isolate handle, exactly like deno_core's own
+    /// `terminate_execution` tests.
+    fn execute_raw(
+        &mut self,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<v8::Global<v8::Value>, JsError> {
+        let isolate_handle = self.inner.v8_isolate().thread_safe_handle();
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminated_by_watchdog = Arc::clone(&terminated);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let watchdog = std::thread::spawn(move || {
+            if done_rx.recv_timeout(timeout).is_err() {
+                terminated_by_watchdog.store(true, Ordering::SeqCst);
+                isolate_handle.terminate_execution();
+            }
+        });
+
+        let outcome = self
+            .inner
+            .execute_script("<anonymous>", code.to_string())
+            .map_err(|e| JsError::Execution(e.to_string()));
+
+        let _ = done_tx.send(());
+        let _ = watchdog.join();
+
+        if terminated.load(Ordering::SeqCst) {
+            // Reset the isolate so the next command can run; termination is
+            // sticky until cancelled.
+            self.inner.v8_isolate().cancel_terminate_execution();
+            return Err(JsError::Timeout(timeout));
+        }
+
+        outcome
     }
 
     /// Run the V8 event loop until all pending work is done.
@@ -181,10 +455,11 @@ impl BrowserJsRuntime {
     pub async fn execute_script_async(
         &mut self,
         code: &str,
-        timeout: std::time::Duration,
+        event_loop_timeout: std::time::Duration,
+        script_timeout: std::time::Duration,
     ) -> Result<String, JsError> {
-        let result = self.execute_script(code)?;
-        self.drain_event_loop(timeout).await;
+        let result = self.execute_script_with_timeout(code, script_timeout)?;
+        self.drain_event_loop(event_loop_timeout).await;
         Ok(result)
     }
 
@@ -271,6 +546,8 @@ pub enum JsError {
     Execution(String),
     #[error("compilation failed: {0}")]
     Compilation(String),
+    #[error("script exceeded the {0:?} execution budget and was terminated")]
+    Timeout(Duration),
 }
 
 /// Error raised while constructing a [`BrowserJsRuntime`].
@@ -325,6 +602,72 @@ mod tests {
         let mut rt = BrowserJsRuntime::new(Dom::new()).unwrap();
         let result = rt.execute_script("function {{{}}}");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn script_result_preserves_objects_and_arrays() {
+        let mut rt = BrowserJsRuntime::new(Dom::new()).unwrap();
+        let object = rt
+            .execute_script_result("({ answer: 42, nested: { ok: true } })")
+            .unwrap();
+        assert_eq!(object.js_type, "object");
+        assert_eq!(object.subtype, Some("object"));
+        assert_eq!(
+            object.value,
+            Some(serde_json::json!({ "answer": 42, "nested": { "ok": true } }))
+        );
+
+        let array = rt.execute_script_result("[1, 'two', false, null]").unwrap();
+        assert_eq!(array.js_type, "object");
+        assert_eq!(array.subtype, Some("array"));
+        assert_eq!(
+            array.value,
+            Some(serde_json::json!([1, "two", false, null]))
+        );
+    }
+
+    #[test]
+    fn script_result_covers_undefined_null_and_unserializable_numbers() {
+        let mut rt = BrowserJsRuntime::new(Dom::new()).unwrap();
+
+        let undefined = rt.execute_script_result("undefined").unwrap();
+        assert_eq!(undefined.js_type, "undefined");
+        assert_eq!(undefined.value, None);
+
+        let null = rt.execute_script_result("null").unwrap();
+        assert_eq!(null.js_type, "object");
+        assert_eq!(null.subtype, Some("null"));
+        assert_eq!(null.value, Some(serde_json::Value::Null));
+
+        for (code, expected) in [
+            ("NaN", "NaN"),
+            ("Infinity", "Infinity"),
+            ("-Infinity", "-Infinity"),
+            ("-0", "-0"),
+            ("123n", "123n"),
+        ] {
+            let result = rt.execute_script_result(code).unwrap();
+            assert_eq!(
+                result.unserializable_value.as_deref(),
+                Some(expected),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_timeout_terminates_an_infinite_loop_and_recovers() {
+        let mut rt = BrowserJsRuntime::new(Dom::new()).unwrap();
+        let error = rt
+            .execute_script_with_timeout("while (true) {}", Duration::from_millis(100))
+            .unwrap_err();
+        assert!(
+            matches!(error, JsError::Timeout(_)),
+            "expected a watchdog timeout, got {error:?}"
+        );
+
+        // The isolate must be usable again after cancel_terminate_execution.
+        assert_eq!(rt.execute_script("1 + 1").unwrap(), "2");
     }
 
     #[test]
@@ -404,6 +747,106 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, "true");
+    }
+
+    #[test]
+    fn dom_query_selector_uses_full_css_selector_engine() {
+        let html = r#"<html><body>
+            <div id="root"><span class="item" data-x="1">one</span><span class="item" data-x="2">two</span></div>
+        </body></html>"#;
+        let mut rt = BrowserJsRuntime::new(crate::html_parser::parse_html(html)).unwrap();
+
+        assert_eq!(
+            rt.execute_script("document.querySelector('div > span[data-x=\"2\"]').textContent")
+                .unwrap(),
+            "two"
+        );
+        assert_eq!(
+            rt.execute_script("document.querySelectorAll('.item').length")
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            rt.execute_script(
+                "document.querySelector('#root').querySelector('span:nth-child(1)').textContent"
+            )
+            .unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn dom_set_attribute_class_list_and_inner_html() {
+        let html = r#"<html><body><div id="root"></div></body></html>"#;
+        let mut rt = BrowserJsRuntime::new(crate::html_parser::parse_html(html)).unwrap();
+
+        assert_eq!(
+            rt.execute_script(
+                r#"
+                (() => {
+                  const el = document.getElementById('root');
+                  el.setAttribute('data-role', 'panel');
+                  el.classList.add('active', 'ready');
+                  el.classList.remove('ready');
+                  el.innerHTML = '<p class="child">hello</p>';
+                  return [
+                    el.getAttribute('data-role'),
+                    el.className,
+                    el.classList.contains('active'),
+                    el.querySelector('.child').textContent,
+                    el.outerHTML.includes('data-role="panel"'),
+                  ].join('|');
+                })()
+                "#
+            )
+            .unwrap(),
+            "panel|active|true|hello|true"
+        );
+    }
+
+    #[test]
+    fn dom_events_bubble_and_click_dispatches() {
+        let html = r#"<html><body><div id="root"><button id="go">go</button></div></body></html>"#;
+        let mut rt = BrowserJsRuntime::new(crate::html_parser::parse_html(html)).unwrap();
+
+        assert_eq!(
+            rt.execute_script(
+                r#"
+                globalThis.__events = [];
+                document.getElementById('root').addEventListener('click', () => {
+                  globalThis.__events.push('root');
+                });
+                document.getElementById('go').addEventListener('click', (event) => {
+                  globalThis.__events.push('button:' + event.target.id + ':' + event.bubbles);
+                });
+                document.getElementById('go').click();
+                globalThis.__events.join(',')
+                "#
+            )
+            .unwrap(),
+            "button:go:true,root"
+        );
+    }
+
+    #[test]
+    fn dom_insert_text_updates_value_and_fires_input() {
+        let html = r#"<html><body><input id="name"></body></html>"#;
+        let mut rt = BrowserJsRuntime::new(crate::html_parser::parse_html(html)).unwrap();
+
+        assert_eq!(
+            rt.execute_script(
+                r#"
+                const input = document.getElementById('name');
+                input.value = 'ab';
+                globalThis.__input = '';
+                input.addEventListener('input', (event) => { globalThis.__input = event.data; });
+                globalThis.__hpx_insert_text(input._nodeId, 'c');
+                input.value + '|' + globalThis.__input
+                "#
+            )
+            .unwrap(),
+            "abc|c"
+        );
     }
 
     #[test]

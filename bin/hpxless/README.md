@@ -13,14 +13,17 @@ hpxless
 # Custom port with stealth enabled
 hpxless --port 9222 --stealth
 
-# Navigate to a URL on connect
+# Navigate to an http(s) or data: URL on connect
 hpxless --url https://example.com
 
-# Block images and media
+# Block resource types (not URL patterns)
 hpxless --block images,media
 
 # Use a proxy
 hpxless --proxy socks5://127.0.0.1:1080
+
+# Local dev server / test fixture
+hpxless --url http://127.0.0.1:3000 --allow-private-network
 ```
 
 ## CLI Flags
@@ -30,12 +33,35 @@ hpxless --proxy socks5://127.0.0.1:1080
 | `--port` | `9222` | WebSocket port for CDP server |
 | `--stealth` | `false` | Enable anti-detection mode |
 | `--profile` | `chrome` | Browser profile: `chrome`, `firefox`, `safari` |
-| `--proxy` | — | Proxy URL (HTTP/HTTPS/SOCKS5) — *planned, not yet implemented* |
-| `--block` | — | Comma-separated resource types to block — *planned, not yet implemented* |
-| `--url` | — | Navigate to this URL on connect |
+| `--proxy` | — | Proxy URL (HTTP/HTTPS/SOCKS5) |
+| `--block` | — | Comma-separated resource types: `stylesheet`, `script`, `image`, `font`, `media` |
+| `--url` | — | Navigate the first target to this URL on connect (http(s) or `data:text/html,...`) |
+| `--allow-private-network` | `false` | Permit loopback/RFC1918 navigations (local dev servers and tests) |
+| `--max-connections` | `64` | Maximum simultaneous CDP WebSocket connections |
+| `--command-timeout` | `30` | Per-CDP-command timeout in seconds |
 | `--log-level` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
 
-Environment variables: `HPXLESS_PORT`, `HPXLESS_PROXY`, `HPXLESS_LOG_LEVEL`.
+Environment variables: `HPXLESS_PORT`, `HPXLESS_PROXY`, `HPXLESS_LOG_LEVEL`,
+`HPXLESS_ALLOW_PRIVATE_NETWORK`, `HPXLESS_MAX_CONNECTIONS`,
+`HPXLESS_COMMAND_TIMEOUT_SECS`.
+
+## CDP coverage
+
+The server implements the browser/target lifecycle (`Target.createTarget`,
+`attachToTarget`, `setAutoAttach`, flat sessions), navigation with real
+`Network` events, `Runtime.evaluate`/`callFunctionOn` with structured
+`value`/`unserializableValue`, DOM queries and box models, cookies, input
+dispatch, `Emulation.setDeviceMetricsOverride`, screenshots/PDF, and history.
+
+It also exposes an agent-oriented `HPX` domain:
+
+| Method | Result |
+|---|---|
+| `HPX.getMarkdown` | Page Markdown |
+| `HPX.getPageInfo` | URL, title, status, MIME |
+| `HPX.getStructuredPage` | Headings and links |
+| `HPX.getVisibleText` | Visibility-filtered text (`off`/`moderate`/`strict`) |
+| `HPX.getArticle` | Readability article (title, byline, excerpt, Markdown) |
 
 ## Puppeteer
 
@@ -44,7 +70,7 @@ const puppeteer = require('puppeteer-core');
 
 (async () => {
   const browser = await puppeteer.connect({
-    browserWSEndpoint: 'ws://127.0.0.1:9222',
+    browserWSEndpoint: 'ws://127.0.0.1:9222/devtools/browser',
   });
   const page = await browser.newPage();
   await page.goto('https://example.com');
@@ -71,17 +97,21 @@ with sync_playwright() as p:
 
 ```text
 hpxless
-├── cli.rs          — clap CLI definition
-├── main.rs         — entry point, tracing, CDP server startup
-└── tests/          — CDP integration tests
+├── cli.rs             — clap CLI definition
+├── main.rs            — entry point, tracing, CDP server startup
+└── tests/             — CDP integration tests
 
 hpx-browser (library)
-├── page.rs         — Page navigation, resource loading pipeline
+├── page.rs            — Page navigation, resource loading, history
 ├── resource_loader.rs — Sub-resource discovery & concurrent fetch
-├── js_runtime/     — V8 (deno_core) JavaScript runtime
-├── protocol/       — CDP WebSocket server
-├── dom.rs          — DOM abstraction (blitz-dom)
-└── stealth.rs      — Anti-detection profiles
+├── js_runtime/        — V8 (deno_core) JavaScript runtime
+├── protocol/          — CDP WebSocket server, target actors, domains
+├── dom.rs             — DOM abstraction (blitz-dom + Stylo selectors)
+├── render.rs          — Pure-Rust CPU paint → PNG/JPEG/PDF
+├── article.rs         — Readability article extraction
+├── visibility.rs      — Hidden/boilerplate content filtering
+├── crawl.rs           — BFS crawler and sitemap discovery
+└── stealth.rs         — Anti-detection profiles
 ```
 
 ## License

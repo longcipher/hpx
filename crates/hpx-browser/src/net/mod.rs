@@ -177,11 +177,13 @@ impl NetConfig {
 #[derive(Clone)]
 pub struct HttpClient {
     inner: hpx::Client,
+    session: Arc<SharedSession>,
     cookies: Arc<Mutex<CookieJar>>,
     accept_ch_origins: scc::HashSet<String>,
     h1_only_hosts: scc::HashSet<String>,
     browser_profile: hpx::BrowserProfile,
     allow_private_network: bool,
+    default_headers: Vec<(String, String)>,
 }
 
 impl HttpClient {
@@ -210,6 +212,20 @@ impl HttpClient {
             .map(|c| c.allow_private_network(config.allow_private_network))
     }
 
+    /// Rebuild the transport for `config` while preserving this client's
+    /// cookie/Client-Hints session.
+    pub fn with_config(&self, config: &NetConfig) -> Result<Self, NetError> {
+        Self::with_session_and_proxy(
+            Arc::clone(&self.session),
+            self.browser_profile,
+            config.proxy.clone(),
+        )
+        .map(|mut client| {
+            client.default_headers = self.default_headers.clone();
+            client.allow_private_network(config.allow_private_network)
+        })
+    }
+
     /// Build a client that participates in a provided shared session.
     pub fn with_session(
         session: Arc<SharedSession>,
@@ -234,16 +250,28 @@ impl HttpClient {
 
         Ok(Self {
             inner,
+            session: Arc::clone(&session),
             cookies: session.cookies.clone(),
             accept_ch_origins: session.accept_ch.clone(),
             h1_only_hosts: session.h1_only_hosts.clone(),
             browser_profile,
             allow_private_network: false,
+            default_headers: Vec::new(),
         })
     }
 
     pub fn cookies(&self) -> Arc<Mutex<CookieJar>> {
         self.cookies.clone()
+    }
+
+    /// Update the private-network policy for subsequent requests.
+    pub fn set_allow_private_network(&mut self, allow: bool) {
+        self.allow_private_network = allow;
+    }
+
+    /// Set headers attached to every request from this client.
+    pub fn set_default_headers(&mut self, headers: Vec<(String, String)>) {
+        self.default_headers = headers;
     }
 
     pub fn browser_profile(&self) -> &hpx::BrowserProfile {
@@ -608,7 +636,7 @@ impl HttpClient {
             builder = builder.header("cookie", cs);
         }
 
-        for (k, v) in extra_headers {
+        for (k, v) in self.default_headers.iter().chain(extra_headers) {
             if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
                 continue;
             }

@@ -66,6 +66,13 @@ struct PagePoolInner {
 }
 
 /// A pool of warm Page instances.
+///
+/// # V8 isolation
+///
+/// rusty_v8 expects one entered isolate per OS thread. A caller must not hold
+/// two [`PooledPage`] values on the same thread at the same time; use
+/// [`ParallelPager`](crate::parallel::ParallelPager) or the hpxless target
+/// actors for concurrent pages.
 pub struct PagePool {
     inner: Arc<PagePoolInner>,
 }

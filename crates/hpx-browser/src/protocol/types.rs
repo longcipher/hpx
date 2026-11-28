@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A CDP JSON-RPC request from the client.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct CdpRequest {
     pub id: u64,
     pub method: String,
@@ -23,6 +23,10 @@ pub struct CdpResponse {
 pub struct CdpEvent {
     pub method: String,
     pub params: serde_json::Value,
+    /// Flat-session routing id. Present only for events emitted on an
+    /// attached target; top-level browser events omit it.
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// A CDP error response.
@@ -78,7 +82,15 @@ impl CdpEvent {
         Self {
             method: method.to_string(),
             params,
+            session_id: None,
         }
+    }
+
+    /// Attach the flat-session routing id used by `Target.setAutoAttach`.
+    #[must_use]
+    pub fn with_session(mut self, session_id: &str) -> Self {
+        self.session_id = Some(session_id.to_string());
+        self
     }
 }
 

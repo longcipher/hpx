@@ -1,0 +1,24 @@
+# Compatibility corpus — one URL per line; `#` comments; optional `| note`.
+# Run with:
+#   cargo test -p hpx-browser --features v8,cdp,extract --test compat_corpus -- --ignored --nocapture
+# The runner measures live pages; set HPX_CORPUS_TIMEOUT_SECS to bound each URL.
+https://example.com | static control
+https://example.org | static control
+https://news.ycombinator.com | classic SSR
+https://en.wikipedia.org/wiki/Main_Page | large document
+https://en.wikipedia.org/wiki/JavaScript | very large document
+https://developer.mozilla.org/en-US/docs/Web/API | MDN SSR + hydration
+https://www.rust-lang.org | marketing SSG
+https://doc.rust-lang.org/book/ | docs site
+https://www.python.org | static
+https://www.w3.org | standards org
+https://stackoverflow.com/questions/231767 | Q&A SSR
+https://github.com/microsoft/vscode | heavy app page
+https://news.ycombinator.com/newest | SSR list
+https://www.bbc.com/news | heavy media
+https://httpbin.org/forms/post | forms
+https://www.iana.org/help/example-domains | static docs
+https://www.rfc-editor.org/rfc/rfc9110.html | large standards document
+https://www.gnu.org/software/bash/manual/bash.html | docs manual
+https://www.sqlite.org/docs.html | docs site
+https://www.kernel.org | static project page

@@ -1,7 +1,6 @@
 //! `hpxless` — CDP-compatible browser server for Puppeteer/Playwright.
 
 #![expect(clippy::print_stdout, reason = "CLI binary writes to stdout by design")]
-#![expect(clippy::print_stderr, reason = "CLI binary writes to stderr by design")]
 // Unit tests are allowed to panic, unwrap, and print.
 // Unit tests are allowed to panic, unwrap, and print.
 // Unit tests are allowed to panic, unwrap, and print.
@@ -72,21 +71,24 @@ fn main() -> eyre::Result<()> {
         .with_max_level(level_filter)
         .init();
 
-    // Extract HTML: data:text/html,... → payload, http(s) → empty for now, none → empty
-    let html = match &cli.url {
-        Some(url) if url.starts_with("data:text/html,") => &url["data:text/html,".len()..],
-        Some(url) => {
-            eprintln!(
-                "warning: --url only supports data:text/html,... URLs for now; got {url}, serving blank page"
-            );
-            ""
-        }
-        None => "",
+    // `data:` URLs are parsed directly; http(s) URLs are navigated by the
+    // initial target actor before the client sends its first command.
+    let (html, initial_url) = match &cli.url {
+        Some(url) if url.starts_with("data:text/html,") => (&url["data:text/html,".len()..], None),
+        Some(url) => ("", Some(url.clone())),
+        None => ("", None),
     };
 
     let proxy = cli.proxy_config()?;
     let block_types = cli.block_types()?;
-    let options = hpx_browser::protocol::ServerOptions { proxy, block_types };
+    let options = hpx_browser::protocol::ServerOptions {
+        proxy,
+        block_types,
+        initial_url,
+        allow_private_network: cli.allow_private_network,
+        max_connections: cli.max_connections,
+        command_timeout: std::time::Duration::from_secs(cli.command_timeout),
+    };
 
     let profile = cli.stealth_profile();
     let server = CdpServer::start_with_options(html, cli.port, cli.stealth, profile, options)

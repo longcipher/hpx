@@ -22,18 +22,93 @@ struct Cookie {
     #[serde(default)]
     domain: Option<String>,
     secure: bool,
-    #[expect(
-        dead_code,
-        reason = "field kept for the cookie model; read by the CDP path"
-    )]
     http_only: bool,
     /// Expiry as unix timestamp. None = session cookie.
     expires: Option<u64>,
 }
 
+/// A public, CDP-serialisable view of one stored cookie.
+#[derive(Debug, Clone, Serialize)]
+pub struct CookieSnapshot {
+    /// Cookie name.
+    pub name: String,
+    /// Cookie value.
+    pub value: String,
+    /// Domain attribute (leading dot stripped).
+    pub domain: String,
+    /// Path attribute.
+    pub path: String,
+    /// Secure flag.
+    pub secure: bool,
+    /// HttpOnly flag.
+    pub http_only: bool,
+    /// Expiry as a Unix timestamp; `None` for a session cookie.
+    pub expires: Option<u64>,
+}
+
 impl CookieJar {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Snapshot every stored cookie (CDP `Network.getAllCookies`).
+    #[must_use]
+    pub fn all_snapshots(&self) -> Vec<CookieSnapshot> {
+        let mut out = Vec::new();
+        for (domain, cookies) in &self.cookies {
+            for cookie in cookies.values() {
+                out.push(CookieSnapshot {
+                    name: cookie.name.clone(),
+                    value: cookie.value.clone(),
+                    domain: cookie.domain.clone().unwrap_or_else(|| domain.clone()),
+                    path: cookie.path.clone(),
+                    secure: cookie.secure,
+                    http_only: cookie.http_only,
+                    expires: cookie.expires,
+                });
+            }
+        }
+        out
+    }
+
+    /// Snapshot cookies visible to `url` (CDP `Network.getCookies`).
+    #[must_use]
+    pub fn snapshots_for(&self, url: &Url) -> Vec<CookieSnapshot> {
+        let Some(request_domain) = url.host_str().map(str::to_lowercase) else {
+            return Vec::new();
+        };
+        let path = url.path();
+        let is_secure = url.scheme() == "https";
+        let mut out = Vec::new();
+        for (stored_domain, cookies) in &self.cookies {
+            if !domain_matches(&request_domain, stored_domain) {
+                continue;
+            }
+            for cookie in cookies.values() {
+                if cookie.domain.is_none() && request_domain != *stored_domain {
+                    continue;
+                }
+                if cookie.secure && !is_secure {
+                    continue;
+                }
+                if !path.starts_with(&cookie.path) {
+                    continue;
+                }
+                out.push(CookieSnapshot {
+                    name: cookie.name.clone(),
+                    value: cookie.value.clone(),
+                    domain: cookie
+                        .domain
+                        .clone()
+                        .unwrap_or_else(|| stored_domain.clone()),
+                    path: cookie.path.clone(),
+                    secure: cookie.secure,
+                    http_only: cookie.http_only,
+                    expires: cookie.expires,
+                });
+            }
+        }
+        out
     }
 
     /// Total cookie count across all domains.

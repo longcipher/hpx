@@ -1,5 +1,5 @@
 use blitz_dom::{BaseDocument, DocumentConfig, StyleThreading};
-use blitz_html::HtmlDocument;
+use blitz_html::{HtmlDocument, HtmlProvider};
 
 use crate::dom::Dom;
 
@@ -8,6 +8,11 @@ pub fn parse_html(html: &str) -> Dom {
     let mut config = DocumentConfig::default();
     config.style_threading = StyleThreading::Sequential;
     config.base_url = Some("http://localhost".to_string());
+    // `HtmlDocument::from_html` parses the initial document directly, but
+    // `set_inner_html` goes through `DocumentConfig::html_parser_provider`.
+    // Without this the provider stays `None`/dummy and `innerHTML = ...` is a
+    // silent no-op.
+    config.html_parser_provider = Some(std::sync::Arc::new(HtmlProvider));
     let html_doc = HtmlDocument::from_html(html, config);
     let base: BaseDocument = html_doc.into();
     Dom::from_base(base)

@@ -30,17 +30,36 @@ socks = ["hpx/socks"]
 v8 = ["dep:deno_core", "dep:deno_error"]
 workers = ["v8"]
 hotpath = ["dep:hotpath"]
+# Pure-Rust page rasterisation: `blitz-paint` builds the scene,
+# `anyrender_vello_cpu` rasterises it, `png`/`image` encode the result.
+render = [
+    "dep:blitz-paint",
+    "dep:anyrender",
+    "dep:anyrender_vello_cpu",
+    "dep:peniko",
+    "dep:png",
+    "dep:image",
+]
+# PDF is the raster screenshot wrapped in a PDF page (`printpdf`).
+pdf = ["render", "dep:printpdf"]
+# Readability article extraction (`dom_smoothie`) over `dom_query`.
+extract = ["dep:dom_smoothie", "dep:dom_query"]
 
 [dependencies]
 ahash = { workspace = true }
+anyrender = { version = "0.15.1", optional = true }
+anyrender_vello_cpu = { version = "0.19.0", optional = true }
 arc-swap.workspace = true
 async-trait = { workspace = true }
 base64-simd = { workspace = true }
 blitz-dom = { workspace = true, features = ["floats"] }
 blitz-html = { workspace = true }
+blitz-paint = { version = "0.3.0-beta.6", optional = true }
 blitz-traits = { workspace = true }
 deno_core = { workspace = true, optional = true }
 deno_error = { workspace = true, optional = true }
+dom_query = { version = "0.27.0", optional = true }
+dom_smoothie = { version = "0.17.0", optional = true }
 fontdb = { workspace = true, optional = true }
 futures-util = { workspace = true }
 hotpath = { workspace = true, optional = true }
@@ -55,7 +74,9 @@ image = { workspace = true, optional = true }
 jiff = { workspace = true }
 parking_lot.workspace = true
 parley = { workspace = true }
+peniko = { version = "0.6.1", optional = true }
 png = { workspace = true, optional = true }
+printpdf = { version = "0.12", optional = true, default-features = false, features = ["images", "png"] }
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 rand_distr = { workspace = true }

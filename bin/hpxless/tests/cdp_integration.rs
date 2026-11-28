@@ -77,9 +77,21 @@ impl CdpClient {
     }
 
     async fn send(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.send_with_session(None, method, params).await
+    }
+
+    async fn send_with_session(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
         let id = self.next_id;
         self.next_id += 1;
-        let msg = json!({"id": id, "method": method, "params": params});
+        let mut msg = json!({"id": id, "method": method, "params": params});
+        if let Some(session_id) = session_id {
+            msg["sessionId"] = json!(session_id);
+        }
         self.ws
             .send(Frame::text(msg.to_string()))
             .await
@@ -432,4 +444,726 @@ async fn http_json_version_endpoint() {
         .unwrap();
     let response = String::from_utf8_lossy(&buf[..n]);
     assert!(response.contains("200 OK"), "should return 200: {response}");
+}
+
+// ── Runtime value semantics ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn runtime_evaluate_object_returns_structured_value() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+
+    let resp = client
+        .send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ a: 1, b: [2, 'x'], c: null })",
+                "returnByValue": true,
+            }),
+        )
+        .await;
+    assert_eq!(
+        resp["result"]["result"]["value"],
+        json!({ "a": 1, "b": [2, "x"], "c": null }),
+        "object must survive the CDP boundary: {resp}"
+    );
+    assert_eq!(resp["result"]["result"]["type"], "object");
+}
+
+#[tokio::test]
+async fn runtime_evaluate_reports_unserializable_numbers() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+
+    for (expression, expected) in [
+        ("NaN", "NaN"),
+        ("Infinity", "Infinity"),
+        ("-Infinity", "-Infinity"),
+        ("-0", "-0"),
+        ("123n", "123n"),
+    ] {
+        let resp = client
+            .send(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true }),
+            )
+            .await;
+        assert_eq!(
+            resp["result"]["result"]["unserializableValue"], expected,
+            "{expression}: {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn runtime_evaluate_await_promise() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+
+    let resp = client
+        .send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "Promise.resolve({ ok: true, count: 3 })",
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+        )
+        .await;
+    assert_eq!(
+        resp["result"]["result"]["value"],
+        json!({ "ok": true, "count": 3 }),
+        "promise result: {resp}"
+    );
+}
+
+#[tokio::test]
+async fn runtime_call_function_on_dom_node() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<div id=root><span class=x>one</span><span class=x>two</span></div>" }),
+        )
+        .await;
+
+    let doc = client.send("DOM.getDocument", json!({ "depth": -1 })).await;
+    let root = doc["result"]["root"]["nodeId"].as_u64().expect("root id");
+    assert!(root > 0);
+
+    let found = client
+        .send(
+            "DOM.querySelector",
+            json!({ "nodeId": root, "selector": "#root > span.x" }),
+        )
+        .await;
+    let node_id = found["result"]["nodeId"].as_u64().expect("span id");
+    assert!(node_id > 0, "selector should match: {found}");
+
+    let resolved = client
+        .send("DOM.resolveNode", json!({ "nodeId": node_id }))
+        .await;
+    let object_id = resolved["result"]["object"]["objectId"]
+        .as_str()
+        .expect("objectId")
+        .to_string();
+
+    let called = client
+        .send(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": "function () { return this.textContent; }",
+                "returnByValue": true,
+            }),
+        )
+        .await;
+    assert_eq!(called["result"]["result"]["value"], "one", "{called}");
+}
+
+#[tokio::test]
+async fn dom_get_box_model_returns_a_quad() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<div id=box style='width:100px;height:40px'>box</div>" }),
+        )
+        .await;
+
+    let doc = client.send("DOM.getDocument", json!({ "depth": -1 })).await;
+    let root = doc["result"]["root"]["nodeId"].as_u64().expect("root id");
+    let found = client
+        .send(
+            "DOM.querySelector",
+            json!({ "nodeId": root, "selector": "#box" }),
+        )
+        .await;
+    let node_id = found["result"]["nodeId"].as_u64().expect("box id");
+
+    let model = client
+        .send("DOM.getBoxModel", json!({ "nodeId": node_id }))
+        .await;
+    let quad = model["result"]["model"]["content"]
+        .as_array()
+        .expect("content quad");
+    assert_eq!(quad.len(), 8, "CDP quad has four points: {model}");
+    assert!(
+        model["result"]["model"]["width"].as_f64().unwrap_or(0.0) > 0.0,
+        "expected a non-zero width: {model}"
+    );
+}
+
+// ── Connection isolation ─────────────────────────────────────────────────
+
+async fn slow_html_server(delay: std::time::Duration) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(delay).await;
+                let body = "<html><head><title>slow</title></head><body><h1>ok</h1></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/"), handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_clients_do_not_serialize_on_a_global_v8_lock() {
+    let (url, server) = slow_html_server(std::time::Duration::from_millis(600)).await;
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let port = cdp.port();
+
+    let started = std::time::Instant::now();
+    let clients = (0..5).map(|_| {
+        let url = url.clone();
+        async move {
+            let mut client = CdpClient::connect(port).await;
+            client.send("Page.enable", json!({})).await;
+            let nav = client.send("Page.navigate", json!({ "url": url })).await;
+            assert!(nav.get("result").is_some(), "navigate: {nav}");
+            let title = client
+                .send(
+                    "Runtime.evaluate",
+                    json!({ "expression": "document.title", "returnByValue": true }),
+                )
+                .await;
+            assert_eq!(title["result"]["result"]["value"], "slow");
+        }
+    });
+    futures_util::future::join_all(clients).await;
+    let elapsed = started.elapsed();
+    server.abort();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(2200),
+        "5 clients x 600ms should overlap, took {elapsed:?}"
+    );
+}
+
+// ── Multi-target sessions ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn target_create_attach_and_flat_session_routing() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+
+    let targets = client.send("Target.getTargets", json!({})).await;
+    assert_eq!(targets["result"]["targetInfos"][0]["targetId"], "target-1");
+
+    let created = client
+        .send(
+            "Target.createTarget",
+            json!({ "url": "data:text/html,<html><body><h1>second</h1></body></html>" }),
+        )
+        .await;
+    let target_id = created["result"]["targetId"]
+        .as_str()
+        .expect("targetId")
+        .to_string();
+    assert_ne!(target_id, "target-1");
+
+    let attached = client
+        .send(
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+        )
+        .await;
+    let session_id = attached["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    let title = client
+        .send_with_session(
+            Some(&session_id),
+            "Runtime.evaluate",
+            json!({ "expression": "document.querySelector('h1').textContent", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(title["result"]["result"]["value"], "second", "{title}");
+
+    // The default target is still independent.
+    let default_title = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.querySelector('h1') === null", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(default_title["result"]["result"]["value"], true);
+
+    let closed = client
+        .send("Target.closeTarget", json!({ "targetId": target_id }))
+        .await;
+    assert_eq!(closed["result"]["success"], true);
+}
+
+// ── Rendering ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn page_capture_screenshot_returns_non_empty_png() {
+    let server = CdpServer::start(
+        "<html><body><div style='width:120px;height:60px;background:#3366cc'>shot</div></body></html>",
+        0,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+
+    let shot = client
+        .send(
+            "Page.captureScreenshot",
+            json!({ "format": "png", "captureBeyondViewport": false }),
+        )
+        .await;
+    let data = shot["result"]["data"].as_str().expect("screenshot data");
+    let bytes = base64_decode(data);
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG: {shot}");
+}
+
+#[tokio::test]
+async fn page_print_to_pdf_returns_a_pdf() {
+    let server = CdpServer::start("<html><body><p>pdf</p></body></html>", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    let pdf = client
+        .send("Page.printToPDF", json!({ "printBackground": true }))
+        .await;
+    let data = pdf["result"]["data"].as_str().expect("pdf data");
+    let bytes = base64_decode(data);
+    assert_eq!(&bytes[..4], b"%PDF", "not a PDF: {pdf}");
+}
+
+fn base64_decode(input: &str) -> Vec<u8> {
+    use base64_simd::STANDARD;
+    STANDARD.decode_to_vec(input).expect("valid base64")
+}
+
+#[tokio::test]
+async fn initial_url_navigates_before_first_command() {
+    let server = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            initial_url: Some(
+                "data:text/html,<html><head><title>initial</title></head><body></body></html>"
+                    .to_string(),
+            ),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    let title = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.title", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(title["result"]["result"]["value"], "initial");
+}
+
+#[tokio::test]
+async fn network_cookies_round_trip_through_the_page_session() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = "<html><body>cookies</body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=abc; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let url = format!("http://{addr}/");
+
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client.send("Network.enable", json!({})).await;
+    client.send("Page.navigate", json!({ "url": url })).await;
+
+    let cookies = client
+        .send("Network.getCookies", json!({ "urls": [url] }))
+        .await;
+    let list = cookies["result"]["cookies"].as_array().expect("cookies");
+    assert!(
+        list.iter()
+            .any(|cookie| cookie["name"] == "sid" && cookie["value"] == "abc"),
+        "Set-Cookie not visible through CDP: {cookies}"
+    );
+
+    client
+        .send(
+            "Network.setCookies",
+            json!({ "cookies": [{ "name": "extra", "value": "1", "url": url, "path": "/" }] }),
+        )
+        .await;
+    let cookies = client
+        .send("Network.getCookies", json!({ "urls": [url] }))
+        .await;
+    assert!(
+        cookies["result"]["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cookie| cookie["name"] == "extra"),
+        "Network.setCookies did not persist: {cookies}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn emulation_device_metrics_change_screenshot_size() {
+    let server = CdpServer::start("<html><body>viewport</body></html>", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client
+        .send(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": 320, "height": 240, "deviceScaleFactor": 1.0, "mobile": false }),
+        )
+        .await;
+
+    let shot = client
+        .send("Page.captureScreenshot", json!({ "format": "png" }))
+        .await;
+    let bytes = base64_decode(shot["result"]["data"].as_str().expect("png"));
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    assert_eq!((width, height), (320, 240), "screenshot size: {shot}");
+}
+
+#[tokio::test]
+async fn http_devtools_routes_expose_target_urls() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let port = server.port();
+
+    for (path, expected) in [
+        ("/json/version", "webSocketDebuggerUrl"),
+        ("/devtools/browser", "webSocketDebuggerUrl"),
+        ("/json/list", "target-1"),
+        ("/devtools/page/target-1", "target-1"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .expect("connect");
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .unwrap();
+        let response = String::from_utf8_lossy(&buf[..n]);
+        assert!(response.contains("200 OK"), "{path}: {response}");
+        assert!(response.contains(expected), "{path}: {response}");
+    }
+}
+
+#[tokio::test]
+async fn page_history_round_trips_data_urls() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+
+    for title in ["first", "second"] {
+        let url =
+            format!("data:text/html,<html><head><title>{title}</title></head><body></body></html>");
+        client.send("Page.navigate", json!({ "url": url })).await;
+    }
+
+    let history = client.send("Page.getNavigationHistory", json!({})).await;
+    let entries = history["result"]["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 2, "{history}");
+    assert_eq!(history["result"]["currentIndex"], 1);
+
+    client.send("Page.goBack", json!({})).await;
+    let title = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.title", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(title["result"]["result"]["value"], "first");
+
+    client.send("Page.goForward", json!({})).await;
+    let title = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.title", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(title["result"]["result"]["value"], "second");
+}
+
+#[tokio::test]
+async fn page_frame_tree_lists_iframes() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<html><body><iframe srcdoc='<p>child</p>'></iframe></body></html>" }),
+        )
+        .await;
+
+    let tree = client.send("Page.getFrameTree", json!({})).await;
+    let children = tree["result"]["frameTree"]["childFrames"]
+        .as_array()
+        .expect("childFrames");
+    assert_eq!(children.len(), 1, "{tree}");
+    assert_eq!(children[0]["frame"]["url"], "about:srcdoc");
+    assert_eq!(children[0]["frame"]["parentId"], "frame-1");
+}
+
+#[tokio::test]
+async fn input_dispatches_trusted_click_and_insert_text() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<html><body><button id='b' onclick='window.clicked=true'>go</button><input id='i'></body></html>" }),
+        )
+        .await;
+
+    client
+        .send(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": 20, "y": 20, "button": 0, "clickCount": 1 }),
+        )
+        .await;
+    client
+        .send(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": 20, "y": 20, "button": 0, "clickCount": 1 }),
+        )
+        .await;
+    let clicked = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "window.clicked === true", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(clicked["result"]["result"]["value"], true, "{clicked}");
+
+    client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('i').focus()" }),
+        )
+        .await;
+    client
+        .send("Input.insertText", json!({ "text": "hello" }))
+        .await;
+    let value = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('i').value", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(value["result"]["result"]["value"], "hello", "{value}");
+}
+
+#[tokio::test]
+async fn runtime_console_messages_become_cdp_events() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Runtime.enable", json!({})).await;
+    let _ = client.take_events();
+
+    client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "console.log('hello-cdp')" }),
+        )
+        .await;
+    let events = client.take_events();
+    assert!(
+        events.iter().any(|event| {
+            event["method"] == "Runtime.consoleAPICalled"
+                && event["params"]["args"][0]["value"] == "hello-cdp"
+        }),
+        "console event missing: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn hpx_agent_domain_extracts_article_and_visible_text() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<html><head><title>Agent Article</title></head><body><nav>NAV</nav><article><h1>Agent Article</h1><p>This is the main content with enough words for readability to keep it.</p></article><footer>FOOT</footer></body></html>" }),
+        )
+        .await;
+
+    let article = client.send("HPX.getArticle", json!({})).await;
+    assert_eq!(article["result"]["title"], "Agent Article", "{article}");
+    assert!(
+        article["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("main content"),
+        "{article}"
+    );
+
+    let visible = client
+        .send("HPX.getVisibleText", json!({ "policy": "moderate" }))
+        .await;
+    let text = visible["result"]["text"].as_str().unwrap();
+    assert!(text.contains("main content"), "{text}");
+    assert!(!text.contains("NAV"), "{text}");
+    assert!(!text.contains("FOOT"), "{text}");
+
+    let markdown = client.send("HPX.getMarkdown", json!({})).await;
+    assert!(
+        markdown["result"]["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Agent"),
+        "{markdown}"
+    );
+}
+
+#[tokio::test]
+async fn network_extra_headers_reach_the_document_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).await.unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]);
+        let body = if request.to_ascii_lowercase().contains("x-test: yes") {
+            "header-present"
+        } else {
+            "header-missing"
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+    let url = format!("http://{addr}/");
+
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Network.enable", json!({})).await;
+    client
+        .send(
+            "Network.setExtraHTTPHeaders",
+            json!({ "headers": { "X-Test": "yes" } }),
+        )
+        .await;
+    client.send("Page.navigate", json!({ "url": url })).await;
+
+    let text = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.body.textContent", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(
+        text["result"]["result"]["value"], "header-present",
+        "{text}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn emulation_user_agent_override_reaches_navigator() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client
+        .send(
+            "Emulation.setUserAgentOverride",
+            json!({ "userAgent": "TestUA/1.0" }),
+        )
+        .await;
+    let ua = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "navigator.userAgent", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(ua["result"]["result"]["value"], "TestUA/1.0", "{ua}");
 }

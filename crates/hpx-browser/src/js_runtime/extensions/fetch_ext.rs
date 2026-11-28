@@ -10,7 +10,7 @@ use deno_core::{OpState, op2};
 
 use crate::{
     js_runtime::state::{DomState, FetchState},
-    net::{HttpClient, RedirectPolicy},
+    net::RedirectPolicy,
 };
 
 /// Error surfaced to JS as a rejected fetch promise.
@@ -103,7 +103,9 @@ async fn fetch_impl(
         let fetch_state = state.borrow_mut::<FetchState>();
         let config = &*fetch_state.net_config.load();
         if !Arc::ptr_eq(&fetch_state.last_config, config) {
-            let client = HttpClient::from_net_config(config)
+            let client = fetch_state
+                .client
+                .with_config(config)
                 .map_err(|e| FetchError::Client(e.to_string()))?;
             fetch_state.client = client;
             fetch_state.last_config = config.clone();

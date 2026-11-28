@@ -68,11 +68,13 @@
     )
 )]
 pub mod challenge;
+pub mod crawl;
 pub mod css_engine;
 pub mod dom;
 pub mod extract;
 pub mod html_parser;
 pub mod iframe;
+pub mod js_value;
 pub mod layout;
 pub mod markdown;
 pub mod net;
@@ -83,6 +85,7 @@ pub mod resource_loader;
 pub mod stealth;
 pub mod tls;
 pub mod utils;
+pub mod visibility;
 
 #[cfg(feature = "v8")]
 pub mod js_runtime;
@@ -92,6 +95,12 @@ pub mod event_loop;
 
 #[cfg(feature = "canvas")]
 pub mod canvas;
+
+#[cfg(feature = "render")]
+pub mod render;
+
+#[cfg(feature = "extract")]
+pub mod article;
 
 #[cfg(feature = "workers")]
 pub mod workers;

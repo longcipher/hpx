@@ -214,6 +214,97 @@ pub(crate) fn op_dom_get_elements_by_tag_name(
         .collect()
 }
 
+/// `querySelector`: returns the node id, `-1` for no match, `-2` for an
+/// invalid selector (the JS shim turns that into a `SyntaxError`).
+#[op2(fast)]
+pub(crate) fn op_dom_query_selector(
+    state: &mut OpState,
+    node_id: f64,
+    #[string] selector: &str,
+) -> f64 {
+    let state = state.borrow::<DomState>();
+    match state
+        .dom
+        .query_selector(NodeId::from_f64(node_id), selector)
+    {
+        Ok(Some(id)) => id.to_f64(),
+        Ok(None) => -1.0,
+        Err(_) => -2.0,
+    }
+}
+
+/// `querySelectorAll`: returns matching node ids, or `[-2]` for an invalid
+/// selector.
+#[op2]
+#[serde]
+pub(crate) fn op_dom_query_selector_all(
+    state: &mut OpState,
+    node_id: f64,
+    #[string] selector: String,
+) -> Vec<f64> {
+    let state = state.borrow::<DomState>();
+    match state
+        .dom
+        .query_selector_all(NodeId::from_f64(node_id), &selector)
+    {
+        Ok(ids) => ids.iter().map(|id| id.to_f64()).collect(),
+        Err(_) => vec![-2.0],
+    }
+}
+
+/// `getBoundingClientRect` as `[x, y, width, height]` in CSS pixels.
+#[op2]
+#[serde]
+pub(crate) fn op_dom_bounding_rect(state: &mut OpState, node_id: f64) -> Vec<f64> {
+    let state = state.borrow_mut::<DomState>();
+    let mut engine = crate::layout::LayoutEngine::new(crate::layout::Viewport::default());
+    let rect = engine.get_bounding_rect(&mut state.dom, NodeId::from_f64(node_id));
+    vec![rect.x, rect.y, rect.width, rect.height]
+}
+
+#[op2(fast)]
+pub(crate) fn op_dom_set_attribute(
+    state: &mut OpState,
+    node_id: f64,
+    #[string] name: &str,
+    #[string] value: &str,
+) {
+    let state = state.borrow_mut::<DomState>();
+    state
+        .dom
+        .set_attribute(NodeId::from_f64(node_id), name, value);
+}
+
+#[op2(fast)]
+pub(crate) fn op_dom_remove_attribute(state: &mut OpState, node_id: f64, #[string] name: &str) {
+    let state = state.borrow_mut::<DomState>();
+    state.dom.remove_attribute(NodeId::from_f64(node_id), name);
+}
+
+#[op2(fast)]
+pub(crate) fn op_dom_set_inner_html(state: &mut OpState, node_id: f64, #[string] html: &str) {
+    let state = state.borrow_mut::<DomState>();
+    state.dom.set_inner_html(NodeId::from_f64(node_id), html);
+}
+
+/// `Element.matches`: `1` true, `0` false, `-2` invalid selector.
+#[op2(fast)]
+pub(crate) fn op_dom_matches_selector(
+    state: &mut OpState,
+    node_id: f64,
+    #[string] selector: &str,
+) -> f64 {
+    let state = state.borrow::<DomState>();
+    match state
+        .dom
+        .matches_selector(NodeId::from_f64(node_id), selector)
+    {
+        Ok(true) => 1.0,
+        Ok(false) => 0.0,
+        Err(_) => -2.0,
+    }
+}
+
 // --- Mutation ops ---
 
 #[op2(fast)]
@@ -357,6 +448,13 @@ deno_core::extension!(
         op_dom_get_prev_sibling,
         op_dom_get_element_by_id,
         op_dom_get_elements_by_tag_name,
+        op_dom_query_selector,
+        op_dom_query_selector_all,
+        op_dom_bounding_rect,
+        op_dom_set_attribute,
+        op_dom_remove_attribute,
+        op_dom_set_inner_html,
+        op_dom_matches_selector,
         op_dom_create_element,
         op_dom_create_text_node,
         op_dom_create_document_fragment,

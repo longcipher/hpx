@@ -153,15 +153,18 @@ A lightweight headless browser built on `hpx`. Parses HTML/CSS, builds a DOM, ru
 | `har` | HAR (HTTP Archive) recording (feature `cdp-client`) |
 | `event_loop` | JavaScript event loop management (feature `v8`) |
 | `page` | Page lifecycle management |
-| `host` | Host-side resource management |
 | `iframe` | iframe handling |
 | `markdown` | Page-to-markdown conversion |
+| `render` | Pure-Rust CPU paint (Blitz + vello_cpu) to PNG/JPEG/PDF (features `render`, `pdf`) |
+| `article` | Readability article extraction (feature `extract`) |
+| `visibility` | Visibility-aware text filtering (hidden, ARIA, cookie banners, modals) |
+| `crawl` | BFS crawler and sitemap discovery |
 | `net` | Network layer (blocklist, cookies, CSP, headers, robots.txt, SSRF protection) |
 | `pool` | Browser instance pooling |
 | `resource_loader` | Resource loading pipeline |
 | `tls` | TLS fingerprint management |
 
-**Key features:** `v8` (V8/JS runtime), `canvas` (Canvas 2D + WebGL + audio fingerprinting), `workers` (Web Workers), `cdp` (CDP server), `cdp-client` (CDP client), `blocker` (resource blocking).
+**Key features:** `v8` (V8/JS runtime), `render` (pure-Rust page rasterisation), `pdf` (raster PDF), `extract` (Readability article extraction), `canvas` (Canvas 2D + WebGL + audio fingerprinting), `workers` (Web Workers), `cdp` (CDP server), `cdp-client` (CDP client), `blocker` (resource blocking).
 
 **Depends on:** `hpx` (network), `deno_core` (JS), `blitz-html`/`blitz-dom` (HTML/CSS), `parley` (text), `image`/`skia-safe` (canvas, optional), `jiff` (time), `winnow` (parsing).
 
@@ -350,8 +353,11 @@ hpxless --port 9222 --stealth --profile firefox
 # With proxy
 hpxless --port 9222 --stealth --proxy socks5://127.0.0.1:1080
 
-# Block URL patterns
-hpxless --port 9222 --block '*.ads.com,tracker.example.com'
+# Block resource types (images, media, scripts, stylesheets, fonts)
+hpxless --port 9222 --block images,media
+
+# Navigate on connect and allow a local dev server
+hpxless --port 9222 --url http://127.0.0.1:3000 --allow-private-network
 
 # Connect from Puppeteer/Playwright
 # browserWSEndpoint: ws://127.0.0.1:9222

@@ -15,7 +15,7 @@ use blitz_dom::CopyStyleGetters;
 /// Values are rendered as strings so this module does not have to name
 /// Stylo's concrete value types (they live in the `style` crate, pulled in
 /// transitively by `blitz-dom`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
     /// `display` as a CSS keyword (`block`, `inline`, `flex`, …).
     pub display: String,
@@ -27,6 +27,21 @@ pub struct ComputedStyle {
     pub visibility: String,
     /// `opacity` as 0.0–1.0.
     pub opacity: f32,
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self {
+            display: "block".to_string(),
+            color: String::new(),
+            font_size_px: 0.0,
+            visibility: "visible".to_string(),
+            // A resolved style is opaque unless CSS says otherwise. The old
+            // derived default was 0.0, which made visibility filtering drop
+            // every element when Stylo had not produced a style yet.
+            opacity: 1.0,
+        }
+    }
 }
 
 impl ComputedStyle {

@@ -1,10 +1,17 @@
 //! WebSocket CDP server — accepts connections and dispatches to CdpSession.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use hpx_yawc::{Frame, frame::OpCode};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
     protocol::{session::CdpSession, types::*},
@@ -12,35 +19,43 @@ use crate::{
     stealth::StealthProfile,
 };
 
-/// Serializes V8-critical page operations across all connections on the same thread.
-///
-/// V8's HandleScope stack is thread-local. When multiple isolates are active
-/// concurrently on the same thread (as happens with `spawn_local` tasks in the
-/// CDP server's `LocalSet`), they corrupt each other's HandleScope state,
-/// triggering `Cannot create a handle without a HandleScope` fatal errors.
-/// This mutex ensures only one isolate is active at a time.
-///
-/// The lock is held across `.await` points (inside `handle_request`), so it
-/// must be `tokio::sync::Mutex`, not `parking_lot::Mutex`. It is owned per
-/// `CdpServer` instance (rather than a process-global `static`) so the lock
-/// lifetime is tied to the server and a future per-isolate refinement only needs
-/// to swap this single `Arc` for a per-`Page` lock.
-type V8Serialize = Arc<tokio::sync::Mutex<()>>;
-
 /// Per-server network / resource-loading options applied to every page.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ServerOptions {
     /// Outbound proxy for navigations and subresource fetches.
     pub proxy: Option<hpx::Proxy>,
     /// Resource types that must not be fetched (images, stylesheets, …).
     pub block_types: HashSet<ResourceType>,
+    /// Navigate the initial page to this URL before the first command.
+    pub initial_url: Option<String>,
+    /// Allow loopback / RFC1918 navigations (tests and local dev servers).
+    pub allow_private_network: bool,
+    /// Maximum number of simultaneous CDP WebSocket connections.
+    pub max_connections: usize,
+    /// Wall-clock budget for one CDP command. A page that blocks inside a
+    /// synchronous V8 call must not wedge the connection forever.
+    pub command_timeout: Duration,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            proxy: None,
+            block_types: HashSet::new(),
+            initial_url: None,
+            allow_private_network: false,
+            max_connections: 64,
+            command_timeout: Duration::from_secs(30),
+        }
+    }
 }
 
 /// A running CDP server. Stops when dropped.
 pub struct CdpServer {
     port: u16,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    v8_serialize: V8Serialize,
+    shutdown: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    connections: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -57,6 +72,11 @@ impl CdpServer {
     }
 
     /// Start a CDP WebSocket server with proxy / resource-block options.
+    ///
+    /// Each connection runs on its own OS thread with a current-thread Tokio
+    /// runtime and `LocalSet`. V8 isolates are `!Send`, so a page must be
+    /// created and used on one thread; giving every connection its own thread
+    /// removes the old process-wide V8 mutex that serialized every client.
     pub fn start_with_options(
         html: &str,
         port: u16,
@@ -65,10 +85,12 @@ impl CdpServer {
         options: ServerOptions,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let html = html.to_string();
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let shutdown_clone = shutdown.clone();
-        let v8_serialize = Arc::new(tokio::sync::Mutex::new(()));
-        let v8_serialize_clone = v8_serialize.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, _) = watch::channel(false);
+        let shutdown_tx_clone = shutdown_tx.clone();
+        let shutdown_clone = Arc::clone(&shutdown);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connections_clone = Arc::clone(&connections);
         let (port_tx, port_rx) = std::sync::mpsc::channel();
 
         let thread = std::thread::spawn(move || {
@@ -83,8 +105,7 @@ impl CdpServer {
                 }
             };
 
-            let local = tokio::task::LocalSet::new();
-            rt.block_on(local.run_until(async move {
+            rt.block_on(async move {
                 let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
                     Ok(l) => l,
                     Err(e) => {
@@ -105,15 +126,18 @@ impl CdpServer {
 
                 accept_loop(
                     listener,
-                    html,
-                    stealth,
-                    profile,
-                    options,
-                    shutdown_clone,
-                    v8_serialize_clone,
+                    AcceptContext {
+                        html: Arc::new(html),
+                        stealth,
+                        profile,
+                        options,
+                        shutdown: shutdown_clone,
+                        shutdown_tx: shutdown_tx_clone,
+                        connections: connections_clone,
+                    },
                 )
                 .await;
-            }));
+            });
         });
 
         let actual_port = port_rx.recv().map_err(|e| {
@@ -132,7 +156,8 @@ impl CdpServer {
         Ok(Self {
             port: actual_port,
             shutdown,
-            v8_serialize,
+            shutdown_tx,
+            connections,
             thread: Some(thread),
         })
     }
@@ -147,61 +172,116 @@ impl CdpServer {
         self.port
     }
 
+    /// Number of live CDP connections.
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
+    }
+
     /// WebSocket URL for CDP clients.
     pub fn ws_url(&self) -> String {
         format!("ws://127.0.0.1:{}", self.port)
     }
 
-    /// Signal the server to stop accepting new connections and begin a graceful
-    /// shutdown. Already-established WebSocket sessions are allowed to finish; the
-    /// server thread joins when the returned guard is dropped (see [`Drop`]).
+    /// Signal the server to stop accepting new connections and ask live
+    /// sessions to finish their current command and exit.
     pub fn shutdown(&self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
 impl Drop for CdpServer {
     fn drop(&mut self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.shutdown_tx.send(true);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-async fn accept_loop(
-    listener: TcpListener,
-    html: String,
+/// Decrements the live-connection counter even when a handler panics.
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct AcceptContext {
+    html: Arc<String>,
     stealth: bool,
     profile: Option<StealthProfile>,
     options: ServerOptions,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    v8_serialize: V8Serialize,
-) {
-    let html = Arc::new(html);
+    shutdown: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
+    connections: Arc<AtomicUsize>,
+}
+
+async fn accept_loop(listener: TcpListener, context: AcceptContext) {
+    let max_connections = context.options.max_connections.max(1);
     loop {
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        if context.shutdown.load(Ordering::Relaxed) {
             break;
         }
 
-        let accept =
-            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await;
+        let accept = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
 
         match accept {
-            Ok(Ok((stream, addr))) => {
-                let html = html.clone();
-                let profile = profile.clone();
-                let options = options.clone();
-                let v8_serialize = v8_serialize.clone();
-                tokio::task::spawn_local(async move {
-                    if let Err(e) =
-                        handle_connection(stream, &html, stealth, profile, options, v8_serialize)
-                            .await
+            Ok(Ok((mut stream, addr))) => {
+                if context.connections.load(Ordering::Relaxed) >= max_connections {
+                    // Refuse overload instead of queueing unbounded work.
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                    tracing::warn!(
+                        max_connections,
+                        "CDP connection refused: per-server connection cap reached"
+                    );
+                    continue;
+                }
+
+                context.connections.fetch_add(1, Ordering::Relaxed);
+                let guard = ConnectionGuard(Arc::clone(&context.connections));
+                let html = Arc::clone(&context.html);
+                let profile = context.profile.clone();
+                let options = context.options.clone();
+                let shutdown = Arc::clone(&context.shutdown);
+                let shutdown_rx = context.shutdown_tx.subscribe();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
                     {
-                        tracing::warn!("CDP connection from {} error: {}", addr, e);
-                    }
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            tracing::error!("CDP connection runtime failed: {}", e);
+                            return;
+                        }
+                    };
+                    let local = tokio::task::LocalSet::new();
+                    rt.block_on(local.run_until(async move {
+                        if let Err(e) = handle_connection(
+                            stream,
+                            &html,
+                            context.stealth,
+                            profile,
+                            options,
+                            shutdown,
+                            shutdown_rx,
+                        )
+                        .await
+                        {
+                            tracing::warn!("CDP connection from {} error: {}", addr, e);
+                        }
+                    }));
                 });
             }
             Ok(Err(e)) => {
@@ -261,7 +341,8 @@ async fn handle_connection(
     stealth: bool,
     profile: Option<StealthProfile>,
     options: ServerOptions,
-    v8_serialize: V8Serialize,
+    _shutdown: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use hyper_util::rt::TokioIo;
 
@@ -269,24 +350,33 @@ async fn handle_connection(
     let mut buf = [0u8; 512];
     let n = stream.peek(&mut buf).await?;
     let peek = String::from_utf8_lossy(&buf[..n]);
+    tracing::debug!(
+        bytes = n,
+        first_line = peek.lines().next().unwrap_or(""),
+        "CDP connection peek"
+    );
 
     if peek.starts_with("GET ") && !peek.contains("Upgrade:") && !peek.contains("upgrade:") {
+        tracing::debug!("CDP connection treated as plain HTTP");
         return handle_http(stream).await;
     }
 
     // Use hyper to handle the upgrade to WebSocket (HTTP/1 + HTTP/2)
     let io = TokioIo::new(stream);
     let html = html.to_string();
+    // Keep the connection thread's LocalSet alive after hyper hands the
+    // upgraded stream to the WebSocket task. Without this the runtime drops as
+    // soon as `serve_connection` returns and the spawned upgrade future is
+    // never polled.
+    let (upgrade_done_tx, mut upgrade_done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
     let service =
         hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
             let html = html.clone();
             let profile = profile.clone();
             let options = options.clone();
-            // Clone the shared V8 serialize lock per call so the `Fn` service
-            // closure stays callable multiple times (each connection gets its own
-            // `Arc` handle; the inner `async move` block takes ownership of it).
-            let v8_serialize = v8_serialize.clone();
+            let shutdown_rx = shutdown_rx.clone();
+            let upgrade_done_tx = upgrade_done_tx.clone();
             async move {
                 // Refuse handshakes a web page could have sent. Browsers put
                 // `Origin` on every WebSocket handshake while CDP clients such
@@ -327,23 +417,32 @@ async fn handle_connection(
                 }
 
                 let (response, upgrade_fut) = match hpx_yawc::WebSocket::upgrade(&mut req) {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        tracing::debug!(
+                            status = r.0.status().as_u16(),
+                            "CDP websocket upgrade accepted"
+                        );
+                        r
+                    }
                     Err(e) => {
+                        tracing::warn!(error = %e, "CDP websocket upgrade rejected");
                         return Ok(bad_request(&format!("upgrade error: {e}")));
                     }
                 };
 
-                let v8_serialize = v8_serialize.clone();
                 tokio::task::spawn_local(async move {
+                    let _done = upgrade_done_tx;
+                    tracing::debug!("CDP upgrade task started");
                     match upgrade_fut.await {
                         Ok(ws) => {
+                            tracing::debug!("CDP websocket upgraded");
                             if let Err(e) = handle_ws_connection(
                                 ws,
                                 &html,
                                 stealth,
                                 profile,
                                 options,
-                                v8_serialize,
+                                shutdown_rx,
                             )
                             .await
                             {
@@ -358,13 +457,517 @@ async fn handle_connection(
             }
         });
 
-    hyper::server::conn::http1::Builder::new()
+    let result = hyper::server::conn::http1::Builder::new()
         .serve_connection(io, service)
         .with_upgrades()
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        .await;
+    tracing::debug!(?result, "CDP hyper connection finished");
+    result.map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    // If an upgrade task was spawned it owns a sender until the WebSocket
+    // session ends; waiting here keeps the LocalSet (and V8 isolate thread)
+    // alive for the lifetime of the session.
+    while upgrade_done_rx.recv().await.is_some() {}
 
     Ok(())
+}
+
+/// Cached target metadata for `Target.getTargets` / `TargetInfo`.
+#[derive(Debug, Clone)]
+struct TargetInfoSnapshot {
+    title: String,
+    url: String,
+}
+
+impl Default for TargetInfoSnapshot {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            url: "about:blank".to_string(),
+        }
+    }
+}
+
+enum ActorCommand {
+    Request {
+        request: CdpRequest,
+        respond: tokio::sync::oneshot::Sender<(String, Vec<CdpEvent>)>,
+    },
+    Shutdown,
+}
+
+/// One page + V8 isolate, owned by a dedicated OS thread.
+///
+/// rusty_v8 keeps the current isolate in thread-local state and multiple
+/// isolates on one thread corrupt each other's handle scopes. A target actor
+/// gives every page its own thread and routes CDP commands over a channel.
+struct TargetActor {
+    tx: tokio::sync::mpsc::Sender<ActorCommand>,
+    info: Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TargetActor {
+    async fn spawn(
+        html: String,
+        initial_url: Option<String>,
+        frame_id: String,
+        stealth: bool,
+        profile: Option<StealthProfile>,
+        options: ServerOptions,
+        info: Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
+    ) -> Result<Self, String> {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ActorCommand>(32);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let thread_info = Arc::clone(&info);
+        let thread = std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(format!("target runtime: {error}")));
+                    return;
+                }
+            };
+            let local = tokio::task::LocalSet::new();
+            rt.block_on(local.run_until(async move {
+                let mut page = match crate::page::Page::from_html(&html, stealth).await {
+                    Ok(page) => page,
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                apply_page_options(&mut page, &options, profile.as_ref());
+                if let Some(url) = initial_url.as_deref()
+                    && let Err(error) = navigate_page(&mut page, url).await
+                {
+                    tracing::warn!(url, error = %error, "target initial navigation failed");
+                }
+                update_target_info(&thread_info, &page);
+                let mut cdp = CdpSession::new();
+                cdp.set_frame_id(frame_id);
+                let _ = ready_tx.send(Ok(()));
+
+                while let Some(command) = rx.recv().await {
+                    match command {
+                        ActorCommand::Request { request, respond } => {
+                            let (response, events) = cdp.handle_request(&mut page, &request).await;
+                            update_target_info(&thread_info, &page);
+                            let _ = respond.send((response, events));
+                        }
+                        ActorCommand::Shutdown => break,
+                    }
+                }
+            }));
+        });
+
+        match ready_rx.await {
+            Ok(Ok(())) => Ok(Self {
+                tx,
+                info,
+                thread: Some(thread),
+            }),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(format!("target actor exited before ready: {error}")),
+        }
+    }
+
+    async fn request(&self, request: CdpRequest) -> Option<(String, Vec<CdpEvent>)> {
+        let (respond, response_rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(ActorCommand::Request { request, respond })
+            .await
+            .ok()?;
+        response_rx.await.ok()
+    }
+}
+
+impl Drop for TargetActor {
+    fn drop(&mut self) {
+        let _ = self.tx.try_send(ActorCommand::Shutdown);
+        // Do not join: a target can be in a synchronous V8 call. The watchdog
+        // bounds it and the thread exits after the command completes.
+        let _ = self.thread.take();
+    }
+}
+
+fn update_target_info(
+    info: &Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
+    page: &crate::page::Page,
+) {
+    let mut info = info.lock();
+    info.title = page.title().to_string();
+    info.url = page.url().to_string();
+}
+
+struct TargetState {
+    target_id: String,
+    session_id: String,
+    browser_context_id: String,
+    info: Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
+    actor: TargetActor,
+    attached: bool,
+    event_session: Option<String>,
+}
+
+struct BrowserConnection {
+    targets: Vec<TargetState>,
+    next_target: u64,
+    next_session: u64,
+    next_context: u64,
+    auto_attach: bool,
+    stealth: bool,
+    profile: Option<StealthProfile>,
+    options: ServerOptions,
+}
+
+impl BrowserConnection {
+    async fn new(
+        html: &str,
+        stealth: bool,
+        profile: Option<StealthProfile>,
+        options: ServerOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let info = Arc::new(parking_lot::Mutex::new(TargetInfoSnapshot::default()));
+        let actor = TargetActor::spawn(
+            html.to_string(),
+            options.initial_url.clone(),
+            "frame-1".to_string(),
+            stealth,
+            profile.clone(),
+            options.clone(),
+            Arc::clone(&info),
+        )
+        .await
+        .map_err(std::io::Error::other)?;
+        Ok(Self {
+            targets: vec![TargetState {
+                target_id: "target-1".to_string(),
+                session_id: "session-1".to_string(),
+                browser_context_id: "context-1".to_string(),
+                info,
+                actor,
+                attached: false,
+                event_session: None,
+            }],
+            next_target: 2,
+            next_session: 2,
+            next_context: 2,
+            auto_attach: false,
+            stealth,
+            profile,
+            options,
+        })
+    }
+
+    fn default_context(&self) -> String {
+        self.targets
+            .first()
+            .map(|target| target.browser_context_id.clone())
+            .unwrap_or_else(|| "context-1".to_string())
+    }
+
+    fn target_index(&self, target_id: &str) -> Option<usize> {
+        self.targets
+            .iter()
+            .position(|target| target.target_id == target_id)
+    }
+
+    fn session_index(&self, session_id: Option<&str>) -> Option<usize> {
+        match session_id {
+            None | Some("browser-session") => Some(0),
+            Some(session_id) => self
+                .targets
+                .iter()
+                .position(|target| target.session_id == session_id),
+        }
+    }
+
+    fn target_info(&self, index: usize) -> serde_json::Value {
+        let target = &self.targets[index];
+        let info = target.info.lock().clone();
+        serde_json::json!({
+            "targetId": target.target_id,
+            "type": "page",
+            "title": info.title,
+            "url": info.url,
+            "attached": target.attached,
+            "canAccessOpener": false,
+            "browserContextId": target.browser_context_id,
+        })
+    }
+
+    fn attached_event(&self, index: usize) -> CdpEvent {
+        let target = &self.targets[index];
+        CdpEvent::new(
+            "Target.attachedToTarget",
+            serde_json::json!({
+                "sessionId": target.session_id,
+                "targetInfo": self.target_info(index),
+                "waitingForDebugger": false,
+            }),
+        )
+    }
+
+    async fn create_target(
+        &mut self,
+        url: &str,
+        browser_context_id: Option<String>,
+    ) -> Result<(String, CdpEvent), String> {
+        let target_number = self.next_target;
+        self.next_target += 1;
+        let session_number = self.next_session;
+        self.next_session += 1;
+        let target_id = format!("target-{target_number}");
+        let session_id = format!("session-{session_number}");
+        let info = Arc::new(parking_lot::Mutex::new(TargetInfoSnapshot::default()));
+        let actor = TargetActor::spawn(
+            String::new(),
+            Some(url.to_string()),
+            format!("frame-{target_number}"),
+            self.stealth,
+            self.profile.clone(),
+            self.options.clone(),
+            Arc::clone(&info),
+        )
+        .await?;
+
+        self.targets.push(TargetState {
+            target_id: target_id.clone(),
+            session_id,
+            browser_context_id: browser_context_id.unwrap_or_else(|| self.default_context()),
+            info,
+            actor,
+            attached: false,
+            event_session: None,
+        });
+        let index = self.targets.len() - 1;
+        let created = CdpEvent::new(
+            "Target.targetCreated",
+            serde_json::json!({ "targetInfo": self.target_info(index) }),
+        );
+        Ok((target_id, created))
+    }
+
+    /// Handle the `Target.*` methods that need shared browser state.
+    ///
+    /// Returns `None` for an unknown `Target.*` method so the normal
+    /// `CdpSession` dispatcher can produce the protocol `-32601` error.
+    async fn handle_target(&mut self, req: &CdpRequest) -> Option<(String, Vec<CdpEvent>)> {
+        let params = &req.params;
+        let ok = |value: serde_json::Value| to_json(&CdpResponse::ok(req.id, value));
+        let mut events = Vec::new();
+
+        match req.method.as_str() {
+            "Target.getTargets" => {
+                let target_infos: Vec<serde_json::Value> = (0..self.targets.len())
+                    .map(|index| self.target_info(index))
+                    .collect();
+                Some((
+                    ok(serde_json::json!({ "targetInfos": target_infos })),
+                    events,
+                ))
+            }
+            "Target.getTargetInfo" => {
+                let index = params
+                    .get("targetId")
+                    .and_then(|value| value.as_str())
+                    .and_then(|target_id| self.target_index(target_id))
+                    .unwrap_or(0);
+                Some((
+                    ok(serde_json::json!({ "targetInfo": self.target_info(index) })),
+                    events,
+                ))
+            }
+            "Target.setDiscoverTargets" => {
+                let discover = params
+                    .get("discover")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
+                if discover {
+                    for index in 0..self.targets.len() {
+                        events.push(CdpEvent::new(
+                            "Target.targetCreated",
+                            serde_json::json!({ "targetInfo": self.target_info(index) }),
+                        ));
+                    }
+                }
+                Some((ok(serde_json::json!({})), events))
+            }
+            "Target.setAutoAttach" => {
+                self.auto_attach = params
+                    .get("autoAttach")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
+                if self.auto_attach {
+                    for index in 0..self.targets.len() {
+                        self.targets[index].attached = true;
+                        self.targets[index].event_session =
+                            Some(self.targets[index].session_id.clone());
+                        events.push(self.attached_event(index));
+                    }
+                }
+                Some((ok(serde_json::json!({})), events))
+            }
+            "Target.attachToTarget" => {
+                let target_id = params
+                    .get("targetId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let Some(index) = self.target_index(target_id) else {
+                    return Some((
+                        to_json(&CdpError::internal(req.id, "unknown target id")),
+                        events,
+                    ));
+                };
+                self.targets[index].attached = true;
+                self.targets[index].event_session = Some(self.targets[index].session_id.clone());
+                let session_id = self.targets[index].session_id.clone();
+                events.push(self.attached_event(index));
+                Some((ok(serde_json::json!({ "sessionId": session_id })), events))
+            }
+            "Target.attachToBrowserTarget" => Some((
+                ok(serde_json::json!({ "sessionId": "browser-session" })),
+                events,
+            )),
+            "Target.detachFromTarget" => {
+                if let Some(index) =
+                    self.session_index(params.get("sessionId").and_then(|value| value.as_str()))
+                {
+                    self.targets[index].attached = false;
+                    self.targets[index].event_session = None;
+                }
+                Some((ok(serde_json::json!({})), events))
+            }
+            "Target.createTarget" => {
+                let url = params
+                    .get("url")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("about:blank");
+                let context = params
+                    .get("browserContextId")
+                    .and_then(|value| value.as_str())
+                    .map(ToString::to_string);
+                match self.create_target(url, context).await {
+                    Ok((target_id, created)) => {
+                        events.push(created);
+                        if self.auto_attach {
+                            let index = self.targets.len() - 1;
+                            self.targets[index].attached = true;
+                            self.targets[index].event_session =
+                                Some(self.targets[index].session_id.clone());
+                            events.push(self.attached_event(index));
+                        }
+                        Some((ok(serde_json::json!({ "targetId": target_id })), events))
+                    }
+                    Err(error) => Some((to_json(&CdpError::internal(req.id, &error)), events)),
+                }
+            }
+            "Target.closeTarget" => {
+                let target_id = params
+                    .get("targetId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                if let Some(index) = self.target_index(target_id) {
+                    let target = self.targets.remove(index);
+                    events.push(CdpEvent::new(
+                        "Target.targetDestroyed",
+                        serde_json::json!({ "targetId": target.target_id }),
+                    ));
+                    if target.attached {
+                        events.push(CdpEvent::new(
+                            "Target.detachedFromTarget",
+                            serde_json::json!({ "sessionId": target.session_id }),
+                        ));
+                    }
+                    Some((ok(serde_json::json!({ "success": true })), events))
+                } else {
+                    Some((ok(serde_json::json!({ "success": false })), events))
+                }
+            }
+            "Target.createBrowserContext" => {
+                let context_id = format!("context-{}", self.next_context);
+                self.next_context += 1;
+                Some((
+                    ok(serde_json::json!({ "browserContextId": context_id })),
+                    events,
+                ))
+            }
+            "Target.disposeBrowserContext" => {
+                let context_id = params
+                    .get("browserContextId")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let mut index = self.targets.len();
+                while index > 1 {
+                    index -= 1;
+                    if self.targets[index].browser_context_id == context_id {
+                        let target = self.targets.remove(index);
+                        events.push(CdpEvent::new(
+                            "Target.targetDestroyed",
+                            serde_json::json!({ "targetId": target.target_id }),
+                        ));
+                    }
+                }
+                Some((ok(serde_json::json!({})), events))
+            }
+            "Target.activateTarget" => Some((ok(serde_json::json!({})), events)),
+            _ => None,
+        }
+    }
+
+    async fn dispatch(&mut self, req: &CdpRequest) -> (String, Vec<CdpEvent>) {
+        let index = self.session_index(req.session_id.as_deref()).unwrap_or(0);
+        let target = &mut self.targets[index];
+        let Some((response, mut events)) = target.actor.request(req.clone()).await else {
+            return (
+                to_json(&CdpError::internal(req.id, "target actor is unavailable")),
+                Vec::new(),
+            );
+        };
+        if let Some(session_id) = target.event_session.clone() {
+            for event in &mut events {
+                if event.session_id.is_none() {
+                    event.session_id = Some(session_id.clone());
+                }
+            }
+        }
+        (response, events)
+    }
+}
+
+fn apply_page_options(
+    page: &mut crate::page::Page,
+    options: &ServerOptions,
+    profile: Option<&StealthProfile>,
+) {
+    page.set_proxy(options.proxy.clone());
+    page.set_subresource_block_types(options.block_types.clone());
+    page.set_allow_private_network(options.allow_private_network);
+    if let Some(profile) = profile {
+        #[cfg(feature = "v8")]
+        page.set_profile(profile.clone());
+        #[cfg(not(feature = "v8"))]
+        let _ = profile;
+    }
+}
+
+async fn navigate_page(
+    page: &mut crate::page::Page,
+    url: &str,
+) -> Result<(), crate::page::PageError> {
+    if url == "about:blank" {
+        page.reload_html("", "about:blank");
+        page.load_subresources().await
+    } else if let Some(html) = url.strip_prefix("data:text/html,") {
+        page.reload_html(html, url);
+        page.load_subresources().await
+    } else {
+        page.navigate(url).await
+    }
 }
 
 async fn handle_ws_connection(
@@ -373,22 +976,16 @@ async fn handle_ws_connection(
     stealth: bool,
     profile: Option<StealthProfile>,
     options: ServerOptions,
-    v8_serialize: V8Serialize,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut page = crate::page::Page::from_html(html, stealth)
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    page.set_proxy(options.proxy.clone());
-    page.set_subresource_block_types(options.block_types.clone());
-    if let Some(prof) = profile {
-        #[cfg(feature = "v8")]
-        page.set_profile(prof);
-        #[cfg(not(feature = "v8"))]
-        let _ = prof;
-    }
-    let mut session = CdpSession::new();
+    let mut connection = BrowserConnection::new(html, stealth, profile, options).await?;
 
-    while let Some(frame) = ws.next().await {
+    loop {
+        let frame = tokio::select! {
+            frame = ws.next() => frame,
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+        };
+        let Some(frame) = frame else { break };
         match frame.opcode() {
             OpCode::Text => {
                 let text = frame.as_str()?;
@@ -404,12 +1001,13 @@ async fn handle_ws_connection(
                     }
                 };
 
-                // Serialize V8-critical CDP request handling across all connections.
-                // The lock has no borrow on `session`, so the subsequent
-                // `&mut session` call to `handle_request` compiles cleanly.
-                let (response, events) = {
-                    let _v8_lock = v8_serialize.lock().await;
-                    session.handle_request(&mut page, &req).await
+                let (response, events) = if req.method.starts_with("Target.") {
+                    match connection.handle_target(&req).await {
+                        Some(result) => result,
+                        None => connection.dispatch(&req).await,
+                    }
+                } else {
+                    connection.dispatch(&req).await
                 };
 
                 for event in events {
@@ -423,6 +1021,18 @@ async fn handle_ws_connection(
     }
 
     Ok(())
+}
+
+/// Resolve when the server asks connections to stop.
+///
+/// The caller must check `*shutdown_rx.borrow()` before awaiting `changed()`;
+/// `watch` replays the latest value, so a shutdown that raced with the loop is
+/// observed on the next iteration.
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow_and_update() {
+        return;
+    }
+    let _ = shutdown_rx.changed().await;
 }
 
 async fn handle_http(stream: tokio::net::TcpStream) -> Result<(), Box<dyn std::error::Error>> {
@@ -458,7 +1068,18 @@ async fn handle_http(stream: tokio::net::TcpStream) -> Result<(), Box<dyn std::e
     }
 
     let addr = stream.local_addr()?;
-    let ws_url = format!("ws://127.0.0.1:{}", addr.port());
+    let ws_root = format!("ws://127.0.0.1:{}", addr.port());
+    let browser_ws = format!("{ws_root}/devtools/browser");
+    let page_ws = format!("{ws_root}/devtools/page/target-1");
+    let target = serde_json::json!({
+        "description": "",
+        "devtoolsFrontendUrl": "",
+        "id": "target-1",
+        "title": "",
+        "type": "page",
+        "url": "about:blank",
+        "webSocketDebuggerUrl": page_ws,
+    });
 
     let body = match path {
         "/hello" => {
@@ -466,28 +1087,19 @@ async fn handle_http(stream: tokio::net::TcpStream) -> Result<(), Box<dyn std::e
             stream.write_all(resp.as_bytes()).await?;
             return Ok(());
         }
-        "/json/version" => serde_json::json!({
+        "/json/version" | "/devtools/browser" => serde_json::json!({
             "Browser": "hpx-browser/0.1.0",
             "Protocol-Version": "1.3",
             "User-Agent": "hpx-browser/0.1.0",
             "V8-Version": "12.x",
             "WebKit-Version": "0",
-            "webSocketDebuggerUrl": ws_url,
+            "webSocketDebuggerUrl": browser_ws,
         })
         .to_string(),
-        "/json" | "/json/list" => {
-            // ponytail: per-connection pages, no shared state to list
-            serde_json::json!([{
-                "description": "",
-                "devtoolsFrontendUrl": "",
-                "id": "page-1",
-                "title": "",
-                "type": "page",
-                "url": "about:blank",
-                "webSocketDebuggerUrl": ws_url,
-            }])
-            .to_string()
-        }
+        "/json" | "/json/list" => serde_json::json!([target]).to_string(),
+        path if path.starts_with("/devtools/page/") => target.to_string(),
+        "/json/new" => target.to_string(),
+        path if path.starts_with("/json/close/") => "Target is closing".to_string(),
         _ => {
             let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             stream.write_all(resp.as_bytes()).await?;
@@ -740,7 +1352,9 @@ mod tests {
                     let navigate_msg = serde_json::json!({
                         "id": 1,
                         "method": "Page.navigate",
-                        "params": { "url": format!("https://example.com/page{}", i) }
+                        // Use a data URL: this test is about concurrent
+                        // connection handling, not live-network reachability.
+                        "params": { "url": format!("data:text/html,<html><body>page{}</body></html>", i) }
                     })
                     .to_string();
 

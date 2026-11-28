@@ -45,6 +45,18 @@ pub(crate) struct Cli {
     #[arg(long = "block", value_delimiter = ',')]
     pub(crate) block: Vec<String>,
 
+    /// Allow loopback / private-network navigations
+    #[arg(long, default_value_t = false, env = "HPXLESS_ALLOW_PRIVATE_NETWORK")]
+    pub(crate) allow_private_network: bool,
+
+    /// Maximum simultaneous CDP connections
+    #[arg(long, default_value_t = 64, env = "HPXLESS_MAX_CONNECTIONS")]
+    pub(crate) max_connections: usize,
+
+    /// Per-CDP-command timeout in seconds
+    #[arg(long, default_value_t = 30, env = "HPXLESS_COMMAND_TIMEOUT_SECS")]
+    pub(crate) command_timeout: u64,
+
     /// URL to navigate on connect
     #[arg(long)]
     pub(crate) url: Option<String>,

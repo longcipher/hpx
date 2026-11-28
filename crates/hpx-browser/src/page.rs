@@ -11,8 +11,9 @@ use crate::js_runtime::runtime::BrowserJsRuntime;
 use crate::{
     challenge::{ChallengeVerdict, EngineClass, engine_classify, engine_classify_lower},
     dom::{Dom, NodeId},
+    js_value::ScriptResult,
     net::{
-        HttpClient, NetConfig, RedirectPolicy, SharedNetConfig,
+        HttpClient, NetConfig, RedirectPolicy, SharedNetConfig, SharedSession,
         csp::{Directive, PolicySet},
     },
     resource_loader::{
@@ -27,6 +28,8 @@ const DEFAULT_NAV_BUDGET: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_ITERATIONS: u8 = 3;
 /// Default budget for draining the JS event loop after scripts run.
 const DEFAULT_JS_EVENT_LOOP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Default wall-clock budget for one synchronous page script.
+const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Common interface for browser page types.
 ///
@@ -40,6 +43,12 @@ pub trait PageLike {
     fn content(&self) -> &str;
     /// The current URL.
     fn url(&self) -> &str;
+}
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    url: String,
+    html: String,
 }
 
 /// A browser page/tab.
@@ -74,6 +83,35 @@ pub struct Page {
     /// timers and `fetch()` continuations only run while the event loop is
     /// polled. This bounds how long the page waits for that work to settle.
     js_event_loop_timeout: std::time::Duration,
+    /// Wall-clock budget for one synchronous script. Enforced by the V8
+    /// termination watchdog in [`BrowserJsRuntime`].
+    script_timeout: std::time::Duration,
+    /// HTTP status of the last main-document response.
+    last_status: u16,
+    /// Response headers of the last main-document response.
+    last_headers: Vec<(String, String)>,
+    /// MIME type of the last main-document response.
+    last_mime_type: String,
+    /// Scripts injected by `Page.addScriptToEvaluateOnNewDocument`.
+    init_scripts: Vec<String>,
+    /// Whether `init_scripts` have run for the current document.
+    init_scripts_ran: bool,
+    /// Shared cookie / Client Hints / H1-memory session for every request this
+    /// page makes. Keeping one session per page is what makes cookies survive
+    /// navigations and lets CDP read/write them.
+    session: Arc<SharedSession>,
+    /// Layout viewport used by Stylo/Taffy and screenshots.
+    viewport: crate::layout::Viewport,
+    /// Extra HTTP headers applied to every request this page makes.
+    extra_headers: Vec<(String, String)>,
+    /// CDP user-agent override (`Emulation.setUserAgentOverride`).
+    user_agent_override: Option<String>,
+    /// Bounded session history (URL + serialized document).
+    history: Vec<HistoryEntry>,
+    /// Index of the entry currently displayed; `-1` before the first entry.
+    history_index: isize,
+    /// Whether the document's inline scripts have run.
+    inline_scripts_ran: bool,
     #[cfg(feature = "v8")]
     js_runtime: Option<BrowserJsRuntime>,
 }
@@ -111,6 +149,19 @@ impl Page {
             csp_meta: PolicySet::default(),
             csp_enforced: true,
             js_event_loop_timeout: DEFAULT_JS_EVENT_LOOP_TIMEOUT,
+            script_timeout: DEFAULT_SCRIPT_TIMEOUT,
+            last_status: 200,
+            last_headers: Vec::new(),
+            last_mime_type: "text/html".to_string(),
+            init_scripts: Vec::new(),
+            init_scripts_ran: false,
+            session: Arc::new(SharedSession::new()),
+            viewport: crate::layout::Viewport::default(),
+            extra_headers: Vec::new(),
+            user_agent_override: None,
+            history: Vec::new(),
+            history_index: -1,
+            inline_scripts_ran: false,
             #[cfg(feature = "v8")]
             js_runtime: None,
         }
@@ -144,6 +195,19 @@ impl Page {
             csp_meta: PolicySet::default(),
             csp_enforced: true,
             js_event_loop_timeout: DEFAULT_JS_EVENT_LOOP_TIMEOUT,
+            script_timeout: DEFAULT_SCRIPT_TIMEOUT,
+            last_status: 200,
+            last_headers: Vec::new(),
+            last_mime_type: "text/html".to_string(),
+            init_scripts: Vec::new(),
+            init_scripts_ran: false,
+            session: Arc::new(SharedSession::new()),
+            viewport: crate::layout::Viewport::default(),
+            extra_headers: Vec::new(),
+            user_agent_override: None,
+            history: Vec::new(),
+            history_index: -1,
+            inline_scripts_ran: false,
             #[cfg(feature = "v8")]
             js_runtime: None,
         };
@@ -175,6 +239,19 @@ impl Page {
             csp_meta: PolicySet::default(),
             csp_enforced: true,
             js_event_loop_timeout: DEFAULT_JS_EVENT_LOOP_TIMEOUT,
+            script_timeout: DEFAULT_SCRIPT_TIMEOUT,
+            last_status: 200,
+            last_headers: Vec::new(),
+            last_mime_type: "text/html".to_string(),
+            init_scripts: Vec::new(),
+            init_scripts_ran: false,
+            session: Arc::new(SharedSession::new()),
+            viewport: crate::layout::Viewport::default(),
+            extra_headers: Vec::new(),
+            user_agent_override: None,
+            history: Vec::new(),
+            history_index: -1,
+            inline_scripts_ran: false,
             #[cfg(feature = "v8")]
             js_runtime: None,
         };
@@ -207,6 +284,11 @@ impl Page {
         self.html = html.to_string();
         self.title = extract_title_lower(&lowered_html, html);
         self.challenge_class = engine_classify_lower(&lowered_html);
+        self.last_status = 200;
+        self.last_headers.clear();
+        self.last_mime_type = "text/html".to_string();
+        self.init_scripts_ran = false;
+        self.inline_scripts_ran = false;
         self.refresh_meta_csp();
         #[cfg(feature = "v8")]
         {
@@ -219,8 +301,12 @@ impl Page {
                 }
             } else {
                 let rt_dom = crate::html_parser::parse_html(html);
-                match BrowserJsRuntime::with_net_config(rt_dom, None, Arc::clone(&self.net_config))
-                {
+                match BrowserJsRuntime::with_net_config_and_session(
+                    rt_dom,
+                    None,
+                    Arc::clone(&self.net_config),
+                    Arc::clone(&self.session),
+                ) {
                     Ok(rt) => self.js_runtime = Some(rt),
                     Err(e) => tracing::error!("BrowserJsRuntime init failed in reload_html: {e}"),
                 }
@@ -340,7 +426,20 @@ impl Page {
     /// Build a [`HttpClient`] honoring this page's proxy and SSRF settings.
     fn make_client(&self) -> Result<HttpClient, PageError> {
         // ponytail: always Chrome profile; per-profile routing via tls_impersonate
-        HttpClient::from_net_config(&self.net_config.load()).map_err(PageError::Net)
+        let config = self.net_config.load();
+        let mut client = HttpClient::with_session_and_proxy(
+            Arc::clone(&self.session),
+            hpx::BrowserProfile::Chrome,
+            config.proxy.clone(),
+        )
+        .map_err(PageError::Net)?;
+        client.set_allow_private_network(config.allow_private_network);
+        let mut headers = self.extra_headers.clone();
+        if let Some(user_agent) = &self.user_agent_override {
+            headers.push(("user-agent".to_string(), user_agent.clone()));
+        }
+        client.set_default_headers(headers);
+        Ok(client)
     }
 
     /// Navigate to a URL with challenge-aware retry loop.
@@ -385,7 +484,24 @@ impl Page {
         let resp_url = resp.url.clone();
 
         self.reload_html(&html, &resp_url);
+        self.apply_response_meta(&resp);
+        self.load_subresources().await?;
         Ok(())
+    }
+
+    /// Copy main-document response metadata onto the page for CDP events.
+    fn apply_response_meta(&mut self, resp: &crate::net::Response) {
+        self.last_status = resp.status;
+        self.last_headers = resp
+            .headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        self.last_mime_type = resp
+            .headers
+            .get("content-type")
+            .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
+            .unwrap_or_else(|| "text/html".to_string());
     }
 
     /// Core navigate loop with budget and cookie-diff retry.
@@ -412,6 +528,11 @@ impl Page {
         let t0 = Instant::now();
         let iterations = max_iterations.max(1);
 
+        let previous_url = self.url.clone();
+        let previous_html = self.html.clone();
+        if previous_url != "about:blank" && !previous_url.is_empty() {
+            self.push_history_entry(previous_url, previous_html);
+        }
         let resp = client
             .request("GET", url, None, &[], RedirectPolicy::Follow(10))
             .await
@@ -419,6 +540,7 @@ impl Page {
         // The response's Content-Security-Policy governs the document's
         // subresource loads; the report-only variant is parsed but never
         // blocks.
+        self.apply_response_meta(&resp);
         self.set_csp_headers(
             resp.headers
                 .get("content-security-policy")
@@ -448,6 +570,7 @@ impl Page {
             // Clean page — no challenge markers, load sub-resources and return.
             if !challenge.verdict.is_challenge() {
                 self.load_subresources().await?;
+                self.push_history_entry(self.url.clone(), self.html.clone());
                 return Ok(());
             }
 
@@ -501,6 +624,7 @@ impl Page {
 
         // Load sub-resources (CSS, scripts) after HTML is settled.
         self.load_subresources().await?;
+        self.push_history_entry(self.url.clone(), self.html.clone());
 
         Ok(())
     }
@@ -516,7 +640,7 @@ impl Page {
             self.ensure_js_runtime();
             if let Some(ref mut rt) = self.js_runtime {
                 let result = rt
-                    .execute_script_async(script, self.js_event_loop_timeout)
+                    .execute_script_async(script, self.js_event_loop_timeout, self.script_timeout)
                     .await
                     .map_err(|e| PageError::Evaluation(e.to_string()))?;
                 return Ok(serde_json::Value::String(result));
@@ -536,6 +660,89 @@ impl Page {
         self.js_event_loop_timeout = timeout;
     }
 
+    /// Register a script that runs at the start of every new document.
+    ///
+    /// This backs CDP `Page.addScriptToEvaluateOnNewDocument`. Scripts run
+    /// before the document's own inline and external scripts, matching Chrome.
+    pub fn add_init_script(&mut self, source: String) {
+        self.init_scripts.push(source);
+        self.init_scripts_ran = false;
+    }
+
+    /// Run registered init scripts once for the current document.
+    fn execute_init_scripts(&mut self) {
+        if self.init_scripts_ran {
+            return;
+        }
+        self.init_scripts_ran = true;
+        if self.init_scripts.is_empty() {
+            return;
+        }
+        #[cfg(feature = "v8")]
+        {
+            self.ensure_js_runtime();
+            let timeout = self.script_timeout;
+            let scripts = self.init_scripts.clone();
+            if let Some(ref mut rt) = self.js_runtime {
+                for script in &scripts {
+                    if let Err(error) = rt.execute_script_with_timeout(script, timeout) {
+                        tracing::warn!(error = %error, "init script execution failed");
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "v8"))]
+        {
+            self.init_scripts.clear();
+        }
+    }
+
+    /// Override the user agent used by requests and `navigator.userAgent`.
+    pub fn set_user_agent_override(&mut self, user_agent: Option<String>) {
+        self.user_agent_override = user_agent;
+        #[cfg(feature = "v8")]
+        {
+            if let Some(user_agent) = self.user_agent_override.clone() {
+                self.ensure_js_runtime();
+                if let Some(ref mut rt) = self.js_runtime {
+                    rt.set_user_agent(&user_agent);
+                    rt.run_page_init();
+                }
+            }
+        }
+    }
+
+    /// Set headers appended to every navigation and subresource request.
+    pub fn set_extra_headers(&mut self, headers: Vec<(String, String)>) {
+        self.extra_headers = headers;
+    }
+
+    /// Set the layout viewport used by CDP `Emulation.setDeviceMetricsOverride`.
+    pub fn set_viewport(&mut self, width: f32, height: f32, device_pixel_ratio: f32) {
+        self.viewport = crate::layout::Viewport {
+            width: width.max(1.0),
+            height: height.max(1.0),
+            device_pixel_ratio: device_pixel_ratio.max(0.1),
+        };
+    }
+
+    /// The current layout viewport.
+    #[must_use]
+    pub fn viewport(&self) -> crate::layout::Viewport {
+        self.viewport
+    }
+
+    /// Set the wall-clock budget for one synchronous script.
+    pub fn set_script_timeout(&mut self, timeout: Duration) {
+        self.script_timeout = timeout;
+    }
+
+    /// The current per-script wall-clock budget.
+    #[must_use]
+    pub fn script_timeout(&self) -> Duration {
+        self.script_timeout
+    }
+
     /// Evaluate JavaScript — uses V8 when available, stub otherwise.
     pub fn evaluate(&mut self, script: &str) -> Result<String, PageError> {
         #[cfg(feature = "v8")]
@@ -543,12 +750,92 @@ impl Page {
             self.ensure_js_runtime();
             if let Some(ref mut rt) = self.js_runtime {
                 return rt
-                    .execute_script(script)
+                    .execute_script_with_timeout(script, self.script_timeout)
                     .map_err(|e| PageError::Evaluation(e.to_string()));
             }
         }
         let _ = script;
         Ok("undefined".to_string())
+    }
+
+    /// Evaluate JavaScript and return a structured result for CDP.
+    ///
+    /// Unlike [`Page::evaluate`], objects and arrays are preserved as JSON
+    /// instead of being flattened by `Value::to_string`.
+    pub fn evaluate_result(&mut self, script: &str) -> Result<ScriptResult, PageError> {
+        #[cfg(feature = "v8")]
+        {
+            self.ensure_js_runtime();
+            if let Some(ref mut rt) = self.js_runtime {
+                return rt
+                    .execute_script_result_with_timeout(script, self.script_timeout)
+                    .map_err(|e| PageError::Evaluation(e.to_string()));
+            }
+        }
+        let _ = script;
+        Err(PageError::Evaluation(
+            "evaluate_result requires v8 feature".into(),
+        ))
+    }
+
+    /// Evaluate an expression that may return a Promise and wait for it to
+    /// settle before reading the result.
+    ///
+    /// `Runtime.evaluate` with `awaitPromise: true` routes here. The wrapper
+    /// keeps the resolved value in a global so the synchronous result reader
+    /// can serialise it with the same rules as [`Page::evaluate_result`].
+    pub async fn evaluate_await_result(
+        &mut self,
+        expression: &str,
+    ) -> Result<ScriptResult, PageError> {
+        #[cfg(feature = "v8")]
+        {
+            self.ensure_js_runtime();
+            let event_loop_timeout = self.js_event_loop_timeout;
+            let script_timeout = self.script_timeout;
+            let wrapped = format!(
+                "globalThis.__hpx_await_result = {{ state: 'pending' }};\n\
+                 (async () => {{\n\
+                   try {{ globalThis.__hpx_await_result = {{ state: 'fulfilled', value: await ({expression}) }}; }}\n\
+                   catch (error) {{ globalThis.__hpx_await_result = {{ state: 'rejected', error: String(error && error.stack || error) }}; }}\n\
+                 }})();"
+            );
+            if let Some(ref mut rt) = self.js_runtime {
+                rt.execute_script_async(&wrapped, event_loop_timeout, script_timeout)
+                    .await
+                    .map_err(|e| PageError::Evaluation(e.to_string()))?;
+                let state = rt
+                    .execute_script_result_with_timeout(
+                        "globalThis.__hpx_await_result.state",
+                        script_timeout,
+                    )
+                    .map_err(|e| PageError::Evaluation(e.to_string()))?;
+                if state.value.as_ref().and_then(serde_json::Value::as_str) == Some("rejected") {
+                    let error = rt
+                        .execute_script_result_with_timeout(
+                            "globalThis.__hpx_await_result.error",
+                            script_timeout,
+                        )
+                        .map_err(|e| PageError::Evaluation(e.to_string()))?;
+                    return Err(PageError::Evaluation(
+                        error
+                            .value
+                            .and_then(|v| v.as_str().map(ToString::to_string))
+                            .unwrap_or_else(|| "promise rejected".into()),
+                    ));
+                }
+                return rt
+                    .execute_script_result_with_timeout(
+                        "globalThis.__hpx_await_result.value",
+                        script_timeout,
+                    )
+                    .map_err(|e| PageError::Evaluation(e.to_string()));
+            }
+        }
+        let _ = expression;
+        Err(PageError::Evaluation(
+            "evaluate_await_result requires v8 feature".into(),
+        ))
     }
 
     /// Lazily create the V8 runtime from current page HTML.
@@ -558,8 +845,19 @@ impl Page {
             return;
         }
         let rt_dom = crate::html_parser::parse_html(&self.html);
-        match BrowserJsRuntime::with_net_config(rt_dom, None, Arc::clone(&self.net_config)) {
-            Ok(rt) => self.js_runtime = Some(rt),
+        match BrowserJsRuntime::with_net_config_and_session(
+            rt_dom,
+            None,
+            Arc::clone(&self.net_config),
+            Arc::clone(&self.session),
+        ) {
+            Ok(mut rt) => {
+                if let Some(user_agent) = &self.user_agent_override {
+                    rt.set_user_agent(user_agent);
+                    rt.run_page_init();
+                }
+                self.js_runtime = Some(rt);
+            }
             Err(e) => tracing::error!("BrowserJsRuntime init failed in ensure_js_runtime: {e}"),
         }
         self.sync_runtime_csp();
@@ -570,6 +868,10 @@ impl Page {
     /// With the `v8` feature, scripts run in the page's persistent `BrowserJsRuntime`
     /// so globals set by inline scripts are accessible via `evaluate()`.
     pub fn execute_inline_scripts(&mut self) -> Result<(), PageError> {
+        if self.inline_scripts_ran {
+            return Ok(());
+        }
+        self.inline_scripts_ran = true;
         let scripts = self.collect_inline_scripts();
         if scripts.is_empty() {
             return Ok(());
@@ -578,9 +880,10 @@ impl Page {
         #[cfg(feature = "v8")]
         {
             self.ensure_js_runtime();
+            let timeout = self.script_timeout;
             if let Some(ref mut rt) = self.js_runtime {
                 for script in &scripts {
-                    if let Err(e) = rt.execute_script(script) {
+                    if let Err(e) = rt.execute_script_with_timeout(script, timeout) {
                         tracing::warn!(error = %e, "inline script execution failed");
                     }
                 }
@@ -617,8 +920,9 @@ impl Page {
             #[cfg(feature = "v8")]
             {
                 self.ensure_js_runtime();
+                let timeout = self.script_timeout;
                 if let Some(ref mut rt) = self.js_runtime {
-                    if let Err(e) = rt.execute_script(&script.content) {
+                    if let Err(e) = rt.execute_script_with_timeout(&script.content, timeout) {
                         tracing::warn!(url = %script.url, error = %e, "external script execution failed");
                     }
                 }
@@ -650,6 +954,24 @@ impl Page {
     /// Current URL.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// HTTP status of the last main-document response.
+    #[must_use]
+    pub fn status_code(&self) -> u16 {
+        self.last_status
+    }
+
+    /// Response headers of the last main-document response.
+    #[must_use]
+    pub fn response_headers(&self) -> &[(String, String)] {
+        &self.last_headers
+    }
+
+    /// MIME type of the last main-document response.
+    #[must_use]
+    pub fn mime_type(&self) -> &str {
+        &self.last_mime_type
     }
 
     /// Whether stealth globals are enabled for this page.
@@ -715,6 +1037,64 @@ impl Page {
         Ok(self.dom.text_content(self.dom.document()))
     }
 
+    /// Convert the current document HTML to Markdown.
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        crate::markdown::html_to_markdown(&self.html)
+    }
+
+    /// Cookies visible to `url` from the page's persistent session.
+    pub async fn cookies_for(&self, url: &str) -> Vec<crate::net::cookies::CookieSnapshot> {
+        let Ok(url) = url::Url::parse(url) else {
+            return Vec::new();
+        };
+        let jar = self.session.cookies.lock().await;
+        jar.snapshots_for(&url)
+    }
+
+    /// All cookies in the page's persistent session.
+    pub async fn all_cookies(&self) -> Vec<crate::net::cookies::CookieSnapshot> {
+        let jar = self.session.cookies.lock().await;
+        jar.all_snapshots()
+    }
+
+    /// Inject a Set-Cookie-style header into the page's cookie jar.
+    pub async fn set_cookie(&self, url: &str, cookie: &str) {
+        let Ok(url) = url::Url::parse(url) else {
+            return;
+        };
+        let mut jar = self.session.cookies.lock().await;
+        jar.set_cookies(&url, &[cookie.to_string()]);
+    }
+
+    /// Console messages captured by the page runtime so far.
+    #[cfg(feature = "v8")]
+    pub fn console_messages(&mut self) -> Vec<crate::js_runtime::state::ConsoleMessage> {
+        self.ensure_js_runtime();
+        self.js_runtime
+            .as_mut()
+            .map(BrowserJsRuntime::console_output)
+            .unwrap_or_default()
+    }
+
+    /// Visible text after applying `policy` to the resolved layout.
+    pub fn visible_text(&mut self, policy: crate::visibility::VisibilityPolicy) -> String {
+        crate::visibility::visible_text_with_layout(
+            &mut self.dom,
+            crate::layout::Viewport::default(),
+            policy,
+        )
+    }
+
+    /// Readability-style article extraction over the rendered HTML.
+    #[cfg(feature = "extract")]
+    pub fn extract_article(
+        &self,
+        options: &crate::article::ExtractOptions,
+    ) -> Result<crate::article::Article, crate::article::ExtractError> {
+        crate::article::extract_article(&self.html, &self.url, options)
+    }
+
     pub async fn text_of(&self, selector: &str) -> Result<String, PageError> {
         if let Some(id) = query_selector(&self.dom, selector) {
             Ok(self.dom.text_content(id))
@@ -742,6 +1122,293 @@ impl Page {
         &self.dom
     }
 
+    /// Bounding client rect of a DOM node, resolved through Stylo/Taffy.
+    pub fn node_rect(&mut self, node: NodeId) -> crate::layout::DOMRect {
+        let mut engine = crate::layout::LayoutEngine::new(self.viewport);
+        engine.get_bounding_rect(&mut self.dom, node)
+    }
+
+    /// Render the page to PNG with the pure-Rust paint pipeline.
+    #[cfg(feature = "render")]
+    pub fn capture_png(&mut self, full_page: bool, scale: f64) -> Result<Vec<u8>, PageError> {
+        crate::render::capture_png(self.dom.inner_mut(), self.viewport, full_page, scale)
+            .map_err(PageError::Render)
+    }
+
+    /// Render the page to JPEG with the pure-Rust paint pipeline.
+    #[cfg(feature = "render")]
+    pub fn capture_jpeg(
+        &mut self,
+        full_page: bool,
+        scale: f64,
+        quality: u8,
+    ) -> Result<Vec<u8>, PageError> {
+        crate::render::capture_jpeg(
+            self.dom.inner_mut(),
+            self.viewport,
+            full_page,
+            scale,
+            quality,
+        )
+        .map_err(PageError::Render)
+    }
+
+    /// Render the page and wrap it in a single-page PDF.
+    #[cfg(feature = "pdf")]
+    pub fn print_to_pdf(&mut self, full_page: bool, scale: f64) -> Result<Vec<u8>, PageError> {
+        let png = self.capture_png(full_page, scale)?;
+        crate::render::png_to_pdf(&png).map_err(PageError::Render)
+    }
+
+    /// Find the deepest laid-out element containing a viewport point.
+    ///
+    /// This is a linear walk over the DOM with the layout engine resolving
+    /// once; CDP input tests use it to turn `Input.dispatchMouseEvent`
+    /// coordinates into a real DOM target. The node count is capped so a
+    /// hostile document cannot make a click unbounded.
+    pub fn element_at_point(&mut self, x: f64, y: f64) -> Option<NodeId> {
+        const MAX_NODES: usize = 20_000;
+        let mut engine = crate::layout::LayoutEngine::new(self.viewport);
+        let mut best = None;
+        let mut best_depth = 0usize;
+        let mut visited = 0usize;
+        let mut stack = vec![(self.dom.document(), 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if visited >= MAX_NODES {
+                break;
+            }
+            visited += 1;
+            let rect = engine.get_bounding_rect(&mut self.dom, node);
+            if rect.width > 0.0
+                && rect.height > 0.0
+                && x >= rect.x
+                && x <= rect.right
+                && y >= rect.y
+                && y <= rect.bottom
+                && depth >= best_depth
+            {
+                best = Some(node);
+                best_depth = depth;
+            }
+            for child in self.dom.child_elements(node) {
+                stack.push((child, depth + 1));
+            }
+        }
+        best
+    }
+
+    /// Dispatch a DOM mouse event at viewport coordinates.
+    pub fn dispatch_mouse_event(
+        &mut self,
+        event_type: &str,
+        x: f64,
+        y: f64,
+        button: u8,
+        click_count: u32,
+    ) -> Result<bool, PageError> {
+        let node = self
+            .element_at_point(x, y)
+            .unwrap_or_else(|| self.dom.document());
+        let dom_type = match event_type {
+            "mousePressed" => "mousedown",
+            "mouseReleased" => "mouseup",
+            "mouseMoved" => "mousemove",
+            "mouseWheel" => "wheel",
+            other => other,
+        };
+        let init = serde_json::json!({
+            "bubbles": true,
+            "cancelable": true,
+            "clientX": x,
+            "clientY": y,
+            "button": button,
+            "buttons": if event_type == "mousePressed" { 1 } else { 0 },
+            "detail": click_count,
+        });
+        let dom_type_json = format!("\"{dom_type}\"");
+        let script = format!(
+            "globalThis.__hpx_dispatch({}, {dom_type_json}, {init})",
+            node.to_f64(),
+        );
+        let dispatched = self.evaluate(&script)?;
+        if event_type == "mouseReleased" && button == 0 {
+            let click = format!(
+                r#"globalThis.__hpx_dispatch({}, "click", {})"#,
+                node.to_f64(),
+                init
+            );
+            let _ = self.evaluate(&click)?;
+        }
+        Ok(dispatched == "true")
+    }
+
+    /// Dispatch a keyboard event to the active element.
+    pub fn dispatch_key_event(
+        &mut self,
+        event_type: &str,
+        key: &str,
+        code: &str,
+        key_code: u32,
+        text: Option<&str>,
+    ) -> Result<bool, PageError> {
+        let active = self.evaluate("globalThis.__hpx_active_element()")?;
+        let node_id: i64 = active.parse().unwrap_or(-1);
+        if node_id < 0 {
+            return Ok(false);
+        }
+        let dom_type = match event_type {
+            "keyDown" | "rawKeyDown" => "keydown",
+            "keyUp" => "keyup",
+            other => other,
+        };
+        let init = serde_json::json!({
+            "bubbles": true,
+            "cancelable": true,
+            "key": key,
+            "code": code,
+            "keyCode": key_code,
+            "which": key_code,
+        });
+        let dom_type_json = format!("\"{dom_type}\"");
+        let script = format!("globalThis.__hpx_dispatch_key({node_id}, {dom_type_json}, {init})");
+        let dispatched = self.evaluate(&script)?;
+        if let Some(text) = text
+            && !text.is_empty()
+        {
+            let insert = format!(
+                "globalThis.__hpx_insert_text({node_id}, {})",
+                serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+            );
+            self.evaluate(&insert)?;
+        }
+        Ok(dispatched == "true")
+    }
+
+    /// Insert text into the focused element and fire `input`.
+    pub fn insert_text(&mut self, text: &str) -> Result<bool, PageError> {
+        let active = self.evaluate("globalThis.__hpx_active_element()")?;
+        let node_id: i64 = active.parse().unwrap_or(-1);
+        if node_id < 0 {
+            return Ok(false);
+        }
+        let script = format!(
+            "globalThis.__hpx_insert_text({node_id}, {})",
+            serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+        );
+        Ok(self.evaluate(&script)? == "true")
+    }
+
+    /// Record the current document as a history entry.
+    pub fn record_history(&mut self) {
+        let url = self.url.clone();
+        let html = self.html.clone();
+        self.push_history_entry(url, html);
+    }
+
+    /// Bounded session history entries as `(url, index)`.
+    #[must_use]
+    pub fn history(&self) -> Vec<(String, bool)> {
+        self.history
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.url.clone(), index as isize == self.history_index))
+            .collect()
+    }
+
+    /// Reload the previous history entry.
+    pub async fn go_back(&mut self) -> Result<bool, PageError> {
+        if self.history_index <= 0 {
+            return Ok(false);
+        }
+        self.history_index -= 1;
+        self.restore_history_entry().await?;
+        Ok(true)
+    }
+
+    /// Reload the next history entry.
+    pub async fn go_forward(&mut self) -> Result<bool, PageError> {
+        let next = self.history_index + 1;
+        if next < 0 || next as usize >= self.history.len() {
+            return Ok(false);
+        }
+        self.history_index = next;
+        self.restore_history_entry().await?;
+        Ok(true)
+    }
+
+    /// Switch to a specific history index.
+    pub async fn navigate_history_index(&mut self, index: usize) -> Result<bool, PageError> {
+        if index >= self.history.len() {
+            return Ok(false);
+        }
+        self.history_index = index as isize;
+        self.restore_history_entry().await?;
+        Ok(true)
+    }
+
+    async fn restore_history_entry(&mut self) -> Result<(), PageError> {
+        let Some(entry) = self
+            .history
+            .get(self.history_index.max(0) as usize)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.reload_html(&entry.html, &entry.url);
+        self.load_subresources().await
+    }
+
+    fn push_history_entry(&mut self, url: String, html: String) {
+        if url.is_empty() {
+            return;
+        }
+        // Do not duplicate the entry already at the cursor (a reload or a
+        // second push for the same navigation).
+        if self
+            .history
+            .get(self.history_index.max(0) as usize)
+            .is_some_and(|entry| entry.url == url && entry.html == html)
+        {
+            return;
+        }
+        let keep = (self.history_index + 1).max(0) as usize;
+        self.history.truncate(keep);
+        self.history.push(HistoryEntry { url, html });
+        if self.history.len() > 50 {
+            self.history.remove(0);
+        }
+        self.history_index = self.history.len() as isize - 1;
+    }
+
+    /// CSS pixel size of the laid-out document, used by `Page.getLayoutMetrics`.
+    #[must_use]
+    pub fn content_size(&mut self) -> (f64, f64) {
+        let root = self.dom.document();
+        let root_element = self
+            .dom
+            .child_elements(root)
+            .into_iter()
+            .next()
+            .unwrap_or(root);
+        let rect = self.node_rect(root_element);
+        (rect.width, rect.height)
+    }
+
+    /// A CDP box-model quad for a node, in `[x1,y1,x2,y2,x3,y3,x4,y4]` order.
+    pub fn node_quad(&mut self, node: NodeId) -> Vec<f64> {
+        let rect = self.node_rect(node);
+        vec![
+            rect.x,
+            rect.y,
+            rect.right,
+            rect.y,
+            rect.right,
+            rect.bottom,
+            rect.x,
+            rect.bottom,
+        ]
+    }
+
     /// Apply external stylesheets by injecting them as `<style>` tags in `<head>`.
     pub fn apply_stylesheets(&mut self, styles: &[crate::resource_loader::LoadedResource]) {
         use crate::resource_loader::ResourceType;
@@ -762,6 +1429,7 @@ impl Page {
     /// Orchestrate the full subresource loading pipeline:
     /// discover → filter → fetch → apply CSS → execute scripts.
     pub async fn load_subresources(&mut self) -> Result<(), PageError> {
+        self.execute_init_scripts();
         let resources = extract_resource_urls(&self.dom);
         let filtered = filter_by_block_types(resources, &self.subresource_block_types);
         let filtered = self.filter_by_csp(filtered);
@@ -1032,6 +1700,8 @@ pub enum PageError {
     NotLoaded,
     #[error("network error: {0}")]
     Net(#[from] crate::net::NetError),
+    #[error("render error: {0}")]
+    Render(String),
 }
 
 #[cfg(test)]
@@ -1066,6 +1736,57 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn capture_png_renders_a_non_blank_page() {
+        let mut page = Page::from_html(
+            "<html><body><div style='width:120px;height:60px;background:#3366cc'>hello</div></body></html>",
+            false,
+        )
+        .await
+        .unwrap();
+        let png = page.capture_png(false, 1.0).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+        let reader = decoder.read_info().unwrap();
+        let info = reader.info();
+        assert!(info.width > 0 && info.height > 0);
+    }
+
+    #[cfg(feature = "pdf")]
+    #[tokio::test]
+    async fn print_to_pdf_wraps_the_render() {
+        let mut page = Page::from_html("<html><body><p>pdf</p></body></html>", false)
+            .await
+            .unwrap();
+        let pdf = page.print_to_pdf(false, 1.0).unwrap();
+        assert_eq!(&pdf[..4], b"%PDF");
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn evaluate_await_result_resolves_promises_and_objects() {
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let result = page
+            .evaluate_await_result("Promise.resolve({ answer: 42, list: [1, 2] })")
+            .await
+            .unwrap();
+        assert_eq!(result.js_type, "object");
+        assert_eq!(
+            result.value,
+            Some(serde_json::json!({ "answer": 42, "list": [1, 2] }))
+        );
+
+        let error = page
+            .evaluate_await_result("Promise.reject(new Error('boom'))")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("boom"), "{error}");
+    }
+
     #[cfg(feature = "v8")]
     #[tokio::test]
     async fn evaluate_async_runs_timers() {
@@ -1081,6 +1802,29 @@ mod tests {
             page.evaluate("globalThis.__timer").unwrap(),
             "fired",
             "the timer callback must have run while the event loop was drained"
+        );
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn init_scripts_run_before_page_scripts_once_per_document() {
+        let html = r#"<html><body><script>globalThis.__order.push('page');</script></body></html>"#;
+        let mut page = Page::from_html(html, false).await.unwrap();
+        page.add_init_script(
+            "globalThis.__order = ['init']; globalThis.__injected = 'yes';".to_string(),
+        );
+        page.load_subresources().await.unwrap();
+        assert_eq!(
+            page.evaluate("globalThis.__order.join(',')").unwrap(),
+            "init,page"
+        );
+        assert_eq!(page.evaluate("globalThis.__injected").unwrap(), "yes");
+
+        // A second load_subresources call must not re-run init scripts.
+        page.load_subresources().await.unwrap();
+        assert_eq!(
+            page.evaluate("globalThis.__order.join(',')").unwrap(),
+            "init,page"
         );
     }
 

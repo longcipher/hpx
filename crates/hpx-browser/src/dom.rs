@@ -545,6 +545,60 @@ impl Dom {
         self.inner.mutate().remove_node(id.to_blitz());
     }
 
+    /// Set an attribute through blitz-dom's mutator.
+    pub fn set_attribute(&mut self, id: NodeId, name: &str, value: &str) {
+        if self.inner.get_node(id.to_blitz()).is_none() {
+            return;
+        }
+        self.inner
+            .mutate()
+            .set_attribute(id.to_blitz(), QualName::new(name).to_h5(), value);
+    }
+
+    /// Remove an attribute through blitz-dom's mutator.
+    pub fn remove_attribute(&mut self, id: NodeId, name: &str) {
+        if self.inner.get_node(id.to_blitz()).is_none() {
+            return;
+        }
+        self.inner
+            .mutate()
+            .clear_attribute(id.to_blitz(), QualName::new(name).to_h5());
+    }
+
+    /// Replace a node's children with parsed HTML.
+    pub fn set_inner_html(&mut self, id: NodeId, html: &str) {
+        if self.inner.get_node(id.to_blitz()).is_none() {
+            return;
+        }
+        self.inner.mutate().set_inner_html(id.to_blitz(), html);
+    }
+
+    /// Resolve a CSS selector against a subtree with Stylo's selector engine.
+    ///
+    /// Returns `Err` for a syntactically invalid selector so the JS layer can
+    /// throw `SyntaxError` instead of silently returning null.
+    pub fn query_selector(&self, root: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
+        self.inner
+            .query_selector_in(root.to_blitz(), selector)
+            .map(|id| id.map(NodeId::from_blitz))
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Resolve all matches for a CSS selector against a subtree.
+    pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
+        self.inner
+            .query_selector_all_in(root.to_blitz(), selector)
+            .map(|ids| ids.into_iter().map(NodeId::from_blitz).collect())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Test whether a node matches a CSS selector.
+    pub fn matches_selector(&self, node: NodeId, selector: &str) -> Result<bool, String> {
+        self.inner
+            .matches_selector(node.to_blitz(), selector)
+            .map_err(|e| format!("{e:?}"))
+    }
+
     /// Maximum recursion depth for `remove` to prevent stack overflow on
     /// malicious or pathological DOM trees.
     const MAX_REMOVE_DEPTH: usize = 10_000;

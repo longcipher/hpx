@@ -27,7 +27,7 @@ hpx = { workspace = true, features = [
     "stealth",
     "socks",
 ] }
-hpx-browser = { workspace = true, features = ["v8", "cdp", "socks"] }
+hpx-browser = { workspace = true, features = ["v8", "cdp", "socks", "render", "pdf", "extract"] }
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "macros",
@@ -37,6 +37,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+base64-simd = { workspace = true }
 futures-util = { workspace = true }
 hpx-yawc = { workspace = true }
 serde_json = { workspace = true }
