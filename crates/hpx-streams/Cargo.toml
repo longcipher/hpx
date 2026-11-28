@@ -23,10 +23,25 @@ arrow = ["dep:arrow", "dep:bytes", "dep:tokio-util", "dep:hpx", "hpx/stream"]
 # Not part of the `hft`/`stealth` presets: those are `hpx` crate presets and
 # `hpx` does not depend on `hpx-streams`, so this is enabled per consumer.
 borrowed-json = ["dep:simd-json"]
-csv = ["dep:csv", "dep:serde", "dep:bytes", "dep:tokio-util", "dep:hpx", "hpx/stream"]
+csv = [
+    "dep:csv",
+    "dep:serde",
+    "dep:bytes",
+    "dep:tokio-util",
+    "dep:hpx",
+    "hpx/stream",
+]
 default = []
 hotpath = ["dep:hotpath"]
-json = ["dep:serde", "dep:serde_json", "dep:bytes", "dep:hpx", "hpx/json", "hpx/stream", "dep:tokio-util"]
+json = [
+    "dep:serde",
+    "dep:serde_json",
+    "dep:bytes",
+    "dep:hpx",
+    "hpx/json",
+    "hpx/stream",
+    "dep:tokio-util",
+]
 protobuf = ["dep:prost", "dep:bytes", "dep:tokio-util", "dep:hpx", "hpx/stream"]
 # Enable zero-copy FIX SBE streaming (length-prefixed envelopes).
 # Not part of `hft`/`stealth`: those are `hpx` presets and `hpx` does not
