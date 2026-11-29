@@ -41,6 +41,10 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = false)]
     pub(crate) stealth: bool,
 
+    /// Run the stdio MCP server instead of the CDP server
+    #[arg(long, default_value_t = false)]
+    pub(crate) mcp: bool,
+
     /// Browser profile to emulate
     #[arg(long, value_enum, default_value_t)]
     pub(crate) profile: ProfileArg,

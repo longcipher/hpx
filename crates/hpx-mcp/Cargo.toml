@@ -1,0 +1,32 @@
+[package]
+name = "hpx-mcp"
+description = "Model Context Protocol server for hpx-browser"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "hpx-mcp"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+base64-simd = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+hpx-browser = { workspace = true, features = ["a11y", "extract", "pdf", "render", "v8"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[dev-dependencies]
+axum = { workspace = true }
+
+[lints]
+workspace = true

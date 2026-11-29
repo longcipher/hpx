@@ -24,6 +24,9 @@ hpxless --proxy socks5://127.0.0.1:1080
 
 # Local dev server / test fixture
 hpxless --url http://127.0.0.1:3000 --allow-private-network
+
+# Stdio MCP server instead of CDP
+hpxless --mcp
 ```
 
 ## CLI Flags
@@ -38,6 +41,7 @@ hpxless --url http://127.0.0.1:3000 --allow-private-network
 | `--url` | — | Navigate the first target to this URL on connect (http(s) or `data:text/html,...`) |
 | `--allow-private-network` | `false` | Permit loopback/RFC1918 navigations (local dev servers and tests) |
 | `--workers` | `1` | Worker processes behind a TCP load balancer (process isolation) |
+| `--mcp` | `false` | Run the stdio MCP server (hpx-mcp tool surface) |
 | `--max-connections` | `64` | Maximum simultaneous CDP WebSocket connections per worker |
 | `--worker-max-connections` | — | Recycle a worker after N cumulative CDP connections |
 | `--worker-max-rss` | — | Recycle a worker above this resident memory (MB) |

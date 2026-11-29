@@ -28,6 +28,7 @@ hpx = { workspace = true, features = [
     "socks",
 ] }
 hpx-browser = { workspace = true, features = ["v8", "cdp", "socks", "render", "pdf", "extract", "a11y"] }
+hpx-mcp = { workspace = true }
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "macros",

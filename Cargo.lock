@@ -3929,6 +3929,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hpx-mcp"
+version = "2.6.1"
+dependencies = [
+ "axum",
+ "base64-simd",
+ "clap",
+ "hpx-browser",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hpx-streams"
 version = "2.6.1"
 dependencies = [
@@ -4008,6 +4024,7 @@ dependencies = [
  "futures-util",
  "hpx",
  "hpx-browser",
+ "hpx-mcp",
  "hpx-yawc",
  "serde_json",
  "tokio",

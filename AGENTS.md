@@ -10,7 +10,7 @@
 
 ## Scope
 
-- `crates/hpx` is the core HTTP client; `crates/hpx-browser` the headless browser engine; `crates/hpx-dl` the segmented download engine; `crates/hpx-emulation` the browser fingerprint profiles; `crates/hpx-h3` a vendored `hyperium/h3` fork; `crates/hpx-streams` the response-stream codecs; `crates/hpx-transport` the exchange transport governance layer (quota pools, dynamic auth, order-book resync); `crates/yawc` (package `hpx-yawc`) the WebSocket client/server.
+- `crates/hpx` is the core HTTP client; `crates/hpx-browser` the headless browser engine; `crates/hpx-mcp` the stdio MCP server; `crates/hpx-dl` the segmented download engine; `crates/hpx-emulation` the browser fingerprint profiles; `crates/hpx-h3` a vendored `hyperium/h3` fork; `crates/hpx-streams` the response-stream codecs; `crates/hpx-transport` the exchange transport governance layer (quota pools, dynamic auth, order-book resync); `crates/yawc` (package `hpx-yawc`) the WebSocket client/server.
 - `bin/hpx-cli` is the CLI; `bin/hpxless` is the standalone CDP-compatible browser server.
 - `crates/yawc/yawcc` is its own workspace root and is not part of this workspace.
 - The `fuzz` directories under `crates/*/fuzz` are excluded from the workspace on purpose: they pin their own graph, need nightly, and use `libfuzzer-sys`.

@@ -72,6 +72,21 @@ fn main() -> eyre::Result<()> {
         .with_max_level(level_filter)
         .init();
 
+    if cli.mcp {
+        let options = hpx_mcp::McpOptions {
+            stealth: cli.stealth,
+            profile: cli.stealth_profile(),
+            allow_private_network: cli.allow_private_network,
+            navigation_timeout: std::time::Duration::from_secs(cli.command_timeout),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime
+            .block_on(hpx_mcp::run_stdio(options))
+            .map_err(|error| eyre::eyre!("{error}"));
+    }
+
     if cli.workers > 1 && !cli.worker {
         return pool::run(&cli);
     }
