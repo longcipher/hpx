@@ -728,6 +728,16 @@ impl Page {
         self.js_event_loop_timeout = timeout;
     }
 
+    /// Drain pending JavaScript work (promise callbacks, timers, `fetch()`
+    /// continuations) without evaluating a new script.
+    ///
+    /// Asynchronous test harnesses such as WPT's `testharness.js` complete
+    /// their work in timers and promises, so a runner that only re-evaluates a
+    /// probe expression would never observe completion.
+    pub async fn pump_javascript(&mut self) {
+        self.drain_js_event_loop().await;
+    }
+
     /// Register a script that runs at the start of every new document.
     ///
     /// This backs CDP `Page.addScriptToEvaluateOnNewDocument`. Scripts run
@@ -1014,6 +1024,109 @@ impl Page {
     /// in document order.
     pub fn collect_inline_scripts(&self) -> Vec<String> {
         self.dom.collect_inline_scripts()
+    }
+
+    /// Resolve subresource URLs that are relative to the document.
+    ///
+    /// The HTML parser leaves `<script src="/app.js">` untouched, while the
+    /// network layer only accepts absolute URLs; resolve them against the
+    /// page URL before fetching, like a browser does.
+    fn resolve_resource_urls(
+        &self,
+        resources: Vec<crate::resource_loader::ResourceUrl>,
+    ) -> Vec<crate::resource_loader::ResourceUrl> {
+        let Ok(base) = url::Url::parse(&self.url) else {
+            return resources;
+        };
+        resources
+            .into_iter()
+            .map(|mut resource| {
+                if url::Url::parse(&resource.url).is_err()
+                    && let Ok(resolved) = base.join(&resource.url)
+                {
+                    resource.url = resolved.to_string();
+                }
+                resource
+            })
+            .collect()
+    }
+
+    /// Execute inline and external scripts in document order.
+    ///
+    /// Browsers run scripts in the order the parser reaches them, and pages
+    /// depend on that: an inline script that calls a function defined by an
+    /// earlier `<script src>` fails if inline scripts are hoisted above
+    /// external ones.
+    fn execute_document_scripts(
+        &mut self,
+        external_scripts: &[crate::resource_loader::LoadedResource],
+    ) -> Result<(), PageError> {
+        use crate::resource_loader::ResourceType;
+
+        enum ScriptSource {
+            Inline(String),
+            External(String),
+        }
+
+        let base = url::Url::parse(&self.url).ok();
+        let script_ids = self
+            .dom
+            .get_elements_by_tag_name(self.dom.document(), "script");
+        let mut sources = Vec::with_capacity(script_ids.len());
+        for script_id in script_ids {
+            let Some(element) = crate::dom::DomElement::new(&self.dom, script_id) else {
+                continue;
+            };
+            if let Some(src) = element.attr("src").map(str::to_string) {
+                let resolved = base
+                    .as_ref()
+                    .and_then(|base| base.join(&src).ok())
+                    .map_or_else(|| src.clone(), |url| url.to_string());
+                sources.push(ScriptSource::External(resolved));
+            } else {
+                let content = self.dom.text_content(script_id);
+                if !content.is_empty() {
+                    sources.push(ScriptSource::Inline(content));
+                }
+            }
+        }
+
+        for source in sources {
+            let (code, url) = match source {
+                ScriptSource::Inline(code) => (code, None),
+                ScriptSource::External(url) => {
+                    let Some(resource) = external_scripts.iter().find(|resource| {
+                        resource.resource_type == ResourceType::Script && resource.url == url
+                    }) else {
+                        continue;
+                    };
+                    (resource.content.clone(), Some(resource.url.clone()))
+                }
+            };
+            #[cfg(feature = "v8")]
+            {
+                self.ensure_js_runtime();
+                let timeout = self.script_timeout;
+                if let Some(ref mut rt) = self.js_runtime
+                    && let Err(error) = rt.execute_script_with_timeout(&code, timeout)
+                {
+                    match &url {
+                        Some(url) => {
+                            tracing::warn!(url = %url, error = %error, "external script execution failed");
+                        }
+                        None => {
+                            tracing::warn!(error = %error, "inline script execution failed");
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "v8"))]
+            {
+                let _ = code;
+                tracing::debug!(url = ?url, "script skipped (no v8)");
+            }
+        }
+        Ok(())
     }
 
     pub async fn title_async(&self) -> Result<String, PageError> {
@@ -1602,6 +1715,7 @@ impl Page {
     pub async fn load_subresources(&mut self) -> Result<(), PageError> {
         self.execute_init_scripts();
         let resources = extract_resource_urls(&self.dom);
+        let resources = self.resolve_resource_urls(resources);
         let filtered = filter_by_block_types(resources, &self.subresource_block_types);
         let filtered = self.filter_by_csp(filtered);
         if filtered.is_empty() {
@@ -1640,7 +1754,7 @@ impl Page {
         let ran_scripts = !scripts.is_empty() || !self.collect_inline_scripts().is_empty();
 
         self.apply_stylesheets(&styles);
-        self.execute_scripts(&scripts)?;
+        self.execute_document_scripts(&scripts)?;
         if ran_scripts {
             self.drain_js_event_loop().await;
         }
@@ -2453,5 +2567,57 @@ Checking your browser before accessing the site...
             content_type: Some("text/css".to_string()),
         }];
         page.execute_scripts(&resources).unwrap();
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn document_scripts_run_in_parser_order() {
+        use crate::resource_loader::{LoadedResource, ResourceType};
+
+        let html = r#"<!DOCTYPE html>
+<html><head>
+<script>window.order = ['inline-start'];</script>
+<script src="http://example.com/mid.js"></script>
+<script>window.order.push('inline-end');</script>
+</head><body></body></html>"#;
+        let mut page = Page::from_html(html, false).await.unwrap();
+        let scripts = vec![LoadedResource {
+            url: "http://example.com/mid.js".to_string(),
+            resource_type: ResourceType::Script,
+            content: "window.order.push('external');".to_string(),
+            content_type: Some("application/javascript".to_string()),
+        }];
+        page.execute_document_scripts(&scripts).unwrap();
+        assert_eq!(
+            page.evaluate("window.order.join(',')").unwrap(),
+            "inline-start,external,inline-end"
+        );
+    }
+
+    #[tokio::test]
+    async fn relative_resource_urls_resolve_against_page_url() {
+        use crate::resource_loader::{ResourceType, ResourceUrl};
+
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+        page.url = "https://example.com/dir/page.html".to_string();
+        let resolved = page.resolve_resource_urls(vec![
+            ResourceUrl {
+                resource_type: ResourceType::Script,
+                url: "/app.js".to_string(),
+            },
+            ResourceUrl {
+                resource_type: ResourceType::Image,
+                url: "logo.png".to_string(),
+            },
+            ResourceUrl {
+                resource_type: ResourceType::Stylesheet,
+                url: "https://cdn.example.com/site.css".to_string(),
+            },
+        ]);
+        assert_eq!(resolved[0].url, "https://example.com/app.js");
+        assert_eq!(resolved[1].url, "https://example.com/dir/logo.png");
+        assert_eq!(resolved[2].url, "https://cdn.example.com/site.css");
     }
 }
