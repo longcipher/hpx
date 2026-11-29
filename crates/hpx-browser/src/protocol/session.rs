@@ -399,6 +399,23 @@ impl CdpSession {
                         }
                     }),
                 ));
+                for index in 0..page.frame_count() {
+                    events.push(CdpEvent::new(
+                        "Runtime.executionContextCreated",
+                        serde_json::json!({
+                            "context": {
+                                "id": index + 2,
+                                "origin": page.url(),
+                                "name": format!("frame-{}", index + 1),
+                                "auxData": {
+                                    "isDefault": true,
+                                    "type": "default",
+                                    "frameId": format!("{}-frame-{}", self.frame_id, index + 1)
+                                }
+                            }
+                        }),
+                    ));
+                }
                 Ok(serde_json::json!({}))
             }
             "Runtime.callFunctionOn" => {
@@ -1021,6 +1038,52 @@ impl CdpSession {
             .get("awaitPromise")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        let context_id = req
+            .params
+            .get("contextId")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1);
+        if context_id > 1 {
+            #[cfg(feature = "v8")]
+            {
+                let result = page
+                    .evaluate_in_frame((context_id - 2) as usize, expression)
+                    .await;
+                return match result {
+                    Ok(value) => (
+                        to_json(&serde_json::json!({
+                            "id": req.id,
+                            "result": { "result": { "type": "string", "value": value } }
+                        })),
+                        Vec::new(),
+                    ),
+                    Err(error) => (
+                        to_json(&serde_json::json!({
+                            "id": req.id,
+                            "result": {
+                                "exceptionDetails": {
+                                    "text": error.to_string(),
+                                    "lineNumber": 0,
+                                    "columnNumber": 0,
+                                }
+                            }
+                        })),
+                        Vec::new(),
+                    ),
+                };
+            }
+            #[cfg(not(feature = "v8"))]
+            {
+                return (
+                    to_json(&CdpError::internal(
+                        req.id,
+                        "child frame evaluation requires the v8 feature",
+                    )),
+                    Vec::new(),
+                );
+            }
+        }
 
         let result = if await_promise {
             page.evaluate_await_result(expression).await

@@ -1400,3 +1400,43 @@ async fn network_get_response_body_returns_the_document() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn iframe_srcdoc_gets_an_independent_js_realm() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<html><body><iframe srcdoc=\"<html><body><script>window.child='yes'</script></body></html>\"></iframe></body></html>" }),
+        )
+        .await;
+
+    client.send("Runtime.enable", json!({})).await;
+    let events = client.take_events();
+    assert!(
+        events.iter().any(|event| {
+            event["method"] == "Runtime.executionContextCreated"
+                && event["params"]["context"]["id"] == 2
+                && event["params"]["context"]["auxData"]["frameId"] == "frame-1-frame-1"
+        }),
+        "missing child execution context: {events:?}"
+    );
+
+    let child = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "contextId": 2, "expression": "window.child", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(child["result"]["result"]["value"], "yes", "{child}");
+
+    let parent = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "typeof window.child", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(parent["result"]["result"]["value"], "undefined", "{parent}");
+}

@@ -105,6 +105,9 @@ pub struct Page {
     /// CDP `Fetch` interception broker, when the page is driven by hpxless.
     #[cfg(feature = "cdp")]
     fetch_broker: Option<Arc<crate::protocol::intercept::FetchBroker>>,
+    /// Child iframe realms, in document order.
+    #[cfg(feature = "v8")]
+    iframes: Vec<crate::iframe::ChildIframe>,
     /// Layout viewport used by Stylo/Taffy and screenshots.
     viewport: crate::layout::Viewport,
     /// Extra HTTP headers applied to every request this page makes.
@@ -164,6 +167,8 @@ impl Page {
             session: Arc::new(SharedSession::new()),
             #[cfg(feature = "cdp")]
             fetch_broker: None,
+            #[cfg(feature = "v8")]
+            iframes: Vec::new(),
             viewport: crate::layout::Viewport::default(),
             extra_headers: Vec::new(),
             user_agent_override: None,
@@ -213,6 +218,8 @@ impl Page {
             session: Arc::new(SharedSession::new()),
             #[cfg(feature = "cdp")]
             fetch_broker: None,
+            #[cfg(feature = "v8")]
+            iframes: Vec::new(),
             viewport: crate::layout::Viewport::default(),
             extra_headers: Vec::new(),
             user_agent_override: None,
@@ -260,6 +267,8 @@ impl Page {
             session: Arc::new(SharedSession::new()),
             #[cfg(feature = "cdp")]
             fetch_broker: None,
+            #[cfg(feature = "v8")]
+            iframes: Vec::new(),
             viewport: crate::layout::Viewport::default(),
             extra_headers: Vec::new(),
             user_agent_override: None,
@@ -1245,6 +1254,83 @@ impl Page {
         crate::render::png_to_pdf(&png).map_err(PageError::Render)
     }
 
+    /// Number of child iframe realms.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        #[cfg(feature = "v8")]
+        {
+            self.iframes.len()
+        }
+        #[cfg(not(feature = "v8"))]
+        {
+            0
+        }
+    }
+
+    /// Evaluate JavaScript in a child iframe realm by document-order index.
+    #[cfg(feature = "v8")]
+    pub async fn evaluate_in_frame(
+        &mut self,
+        frame_index: usize,
+        script: &str,
+    ) -> Result<String, PageError> {
+        let frame = self.iframes.get_mut(frame_index).ok_or_else(|| {
+            PageError::Evaluation(format!("frame index {frame_index} does not exist"))
+        })?;
+        frame
+            .evaluate(script)
+            .await
+            .map_err(|error| PageError::Evaluation(error.to_string()))
+    }
+
+    /// Load child iframe documents into independent JS realms.
+    #[cfg(feature = "v8")]
+    async fn load_iframes(&mut self) -> Result<(), PageError> {
+        self.iframes.clear();
+        let iframes = crate::iframe::find_iframes(&self.dom);
+        if iframes.is_empty() {
+            return Ok(());
+        }
+        let client = self.make_client()?;
+        let profile = self
+            .profile
+            .clone()
+            .unwrap_or_else(crate::stealth::StealthProfile::default);
+        for iframe in iframes {
+            let child = if let Some(srcdoc) = iframe.srcdoc.as_deref() {
+                crate::iframe::ChildIframe::from_srcdoc(iframe.node_id, srcdoc, &profile).await
+            } else if let Some(src) = iframe.src.as_deref() {
+                let resolved = url::Url::parse(&self.url)
+                    .ok()
+                    .and_then(|base| base.join(src).ok())
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|| src.to_string());
+                crate::iframe::ChildIframe::from_url(
+                    iframe.node_id,
+                    &resolved,
+                    &client,
+                    Some(&profile),
+                )
+                .await
+            } else {
+                continue;
+            };
+            match child {
+                Ok(child) => self.iframes.push(child),
+                Err(error) => {
+                    tracing::warn!(error = %error, "iframe realm initialization failed");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// No-op without V8: iframe elements stay as DOM children.
+    #[cfg(not(feature = "v8"))]
+    async fn load_iframes(&mut self) -> Result<(), PageError> {
+        Ok(())
+    }
+
     /// Find the deepest laid-out element containing a viewport point.
     ///
     /// This is a linear walk over the DOM with the layout engine resolving
@@ -1528,6 +1614,7 @@ impl Page {
                 self.drain_js_event_loop().await;
             }
             self.html = self.dom.serialize_html(self.dom.document());
+            self.load_iframes().await?;
             return Ok(());
         }
         // Route subresources through the SSRF-guarded client so private
@@ -1560,6 +1647,7 @@ impl Page {
 
         // Sync html field with DOM state (stylesheets injected as <style> tags).
         self.html = self.dom.serialize_html(self.dom.document());
+        self.load_iframes().await?;
 
         Ok(())
     }
