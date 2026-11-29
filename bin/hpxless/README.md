@@ -39,12 +39,18 @@ hpxless --url http://127.0.0.1:3000 --allow-private-network
 | `--allow-private-network` | `false` | Permit loopback/RFC1918 navigations (local dev servers and tests) |
 | `--workers` | `1` | Worker processes behind a TCP load balancer (process isolation) |
 | `--max-connections` | `64` | Maximum simultaneous CDP WebSocket connections per worker |
+| `--worker-max-connections` | — | Recycle a worker after N cumulative CDP connections |
+| `--worker-max-rss` | — | Recycle a worker above this resident memory (MB) |
+| `--worker-max-age` | — | Recycle a worker after this many seconds |
+| `--worker-drain-timeout` | `120` | Seconds a replaced worker may keep serving live connections |
 | `--command-timeout` | `30` | Per-CDP-command timeout in seconds |
 | `--log-level` | `info` | Log level: `trace`, `debug`, `info`, `warn`, `error` |
 
 Environment variables: `HPXLESS_PORT`, `HPXLESS_PROXY`, `HPXLESS_LOG_LEVEL`,
 `HPXLESS_ALLOW_PRIVATE_NETWORK`, `HPXLESS_WORKERS`,
-`HPXLESS_MAX_CONNECTIONS`, `HPXLESS_COMMAND_TIMEOUT_SECS`.
+`HPXLESS_MAX_CONNECTIONS`, `HPXLESS_COMMAND_TIMEOUT_SECS`,
+`HPXLESS_WORKER_MAX_CONNECTIONS`, `HPXLESS_WORKER_MAX_RSS`,
+`HPXLESS_WORKER_MAX_AGE`, `HPXLESS_WORKER_DRAIN_TIMEOUT`.
 
 ## CDP coverage
 

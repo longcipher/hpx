@@ -60,10 +60,6 @@ use hpx_browser::protocol::CdpServer;
 fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
 
-    if cli.workers > 1 && !cli.worker {
-        return pool::run(&cli);
-    }
-
     let level_filter = match cli.log_level.to_lowercase().as_str() {
         "trace" => tracing::level_filters::LevelFilter::TRACE,
         "debug" => tracing::level_filters::LevelFilter::DEBUG,
@@ -75,6 +71,10 @@ fn main() -> eyre::Result<()> {
     tracing_subscriber::fmt()
         .with_max_level(level_filter)
         .init();
+
+    if cli.workers > 1 && !cli.worker {
+        return pool::run(&cli);
+    }
 
     // `data:` URLs are parsed directly; http(s) URLs are navigated by the
     // initial target actor before the client sends its first command.

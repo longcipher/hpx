@@ -69,9 +69,25 @@ pub(crate) struct Cli {
     #[arg(long, hide = true)]
     pub(crate) advertise_port: Option<u16>,
 
-    /// Maximum simultaneous CDP connections
+    /// Maximum simultaneous CDP connections per worker
     #[arg(long, default_value_t = 64, env = "HPXLESS_MAX_CONNECTIONS")]
     pub(crate) max_connections: usize,
+
+    /// Recycle a worker after N connections (requires --workers > 1)
+    #[arg(long, env = "HPXLESS_WORKER_MAX_CONNECTIONS")]
+    pub(crate) worker_max_connections: Option<usize>,
+
+    /// Recycle a worker above this resident memory in MB (requires --workers > 1)
+    #[arg(long, env = "HPXLESS_WORKER_MAX_RSS")]
+    pub(crate) worker_max_rss: Option<u64>,
+
+    /// Recycle a worker after this many seconds (requires --workers > 1)
+    #[arg(long, env = "HPXLESS_WORKER_MAX_AGE")]
+    pub(crate) worker_max_age: Option<u64>,
+
+    /// Seconds a replaced worker may drain live connections before it is killed
+    #[arg(long, default_value_t = 120, env = "HPXLESS_WORKER_DRAIN_TIMEOUT")]
+    pub(crate) worker_drain_timeout: u64,
 
     /// Per-CDP-command timeout in seconds
     #[arg(long, default_value_t = 30, env = "HPXLESS_COMMAND_TIMEOUT_SECS")]
