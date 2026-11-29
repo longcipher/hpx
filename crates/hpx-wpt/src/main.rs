@@ -25,6 +25,9 @@ struct Cli {
     /// Report path.
     #[arg(long, default_value = "target/wpt-report.json")]
     report: PathBuf,
+    /// Markdown report path.
+    #[arg(long, default_value = "target/wpt-report.md")]
+    markdown_report: PathBuf,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -45,6 +48,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&cli.report, serde_json::to_string_pretty(&report)?)?;
+    if let Some(parent) = cli.markdown_report.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&cli.markdown_report, report.to_markdown())?;
     println!(
         "WPT {}: {}/{} subtests ({:.1}%), {} tests",
         report.revision,

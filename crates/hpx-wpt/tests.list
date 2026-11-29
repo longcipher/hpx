@@ -1,11 +1,19 @@
 # Curated classic DOM/URL/HTML testharness files.
 # Missing files are skipped so the list can survive WPT renames.
+#
+# Tier 1: DOM tree and mutation
 dom/nodes/Node-cloneNode.html
 dom/nodes/Node-childNodes.html
 dom/nodes/Document-createElement.html
+#
+# Tier 2: selectors and collections
 dom/nodes/Element-getElementsByClassName.html
 dom/nodes/Element-querySelectorAll.html
 dom/collections/HTMLCollection-supported-property-indices.html
+#
+# Tier 3: events and document accessors
 dom/events/Event-constructors.html
 html/dom/documents/dom-tree-accessors/document.title-01.html
+#
+# Tier 4: URL parsing
 url/url-origin.html

@@ -79,6 +79,81 @@ pub struct WptReport {
     pub pass_rate: f64,
 }
 
+impl WptReport {
+    /// Render a Markdown summary with a per-file table and failing subtests.
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        let files_passed = self
+            .tests
+            .iter()
+            .filter(|test| test.status == "PASS")
+            .count();
+        let mut out = String::new();
+        out.push_str("# Web Platform Tests report\n\n");
+        out.push_str(&format!("- Revision: `{}`\n", self.revision));
+        out.push_str(&format!(
+            "- Subtests: {}/{} ({:.1}%)\n",
+            self.subtests_passed,
+            self.subtests_total,
+            self.pass_rate * 100.0
+        ));
+        out.push_str(&format!(
+            "- Files: {files_passed} passed, {} total\n\n",
+            self.tests.len()
+        ));
+        out.push_str("| File | Status | Subtests | Error |\n");
+        out.push_str("| --- | --- | --- | --- |\n");
+        for test in &self.tests {
+            let passed = test
+                .subtests
+                .iter()
+                .filter(|subtest| subtest.status == 0)
+                .count();
+            out.push_str(&format!(
+                "| `{}` | {} | {}/{} | {} |\n",
+                escape_markdown(&test.path),
+                test.status,
+                passed,
+                test.subtests.len(),
+                test.error.as_deref().map_or(String::new(), escape_markdown)
+            ));
+        }
+        let failures: Vec<_> = self
+            .tests
+            .iter()
+            .flat_map(|test| {
+                test.subtests
+                    .iter()
+                    .filter(|subtest| subtest.status != 0)
+                    .map(move |subtest| (test, subtest))
+            })
+            .collect();
+        if !failures.is_empty() {
+            out.push_str("\n## Failures\n\n");
+            for (test, subtest) in failures {
+                out.push_str(&format!(
+                    "- `{}` — {} (status {}){}\n",
+                    escape_markdown(&test.path),
+                    escape_markdown(&subtest.name),
+                    subtest.status,
+                    subtest
+                        .message
+                        .as_deref()
+                        .map_or(String::new(), |message| format!(
+                            ": {}",
+                            escape_markdown(message)
+                        ))
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn escape_markdown(value: &str) -> String {
+    value.replace('|', "\\|").replace('\n', " ")
+}
+
 /// Run a curated list of WPT test paths against `root`.
 pub async fn run(root: &Path, tests: &[String], timeout: Duration) -> Result<WptReport, WptError> {
     if !root.is_dir() {
@@ -348,6 +423,38 @@ mod tests {
         let list = read_list(&path).unwrap();
         assert_eq!(list, vec!["dom/a.html", "url/b.html"]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn markdown_report_lists_files_and_failures() {
+        let report = summarize(vec![
+            TestResult {
+                path: "dom/pass.html".into(),
+                status: "PASS".into(),
+                subtests: vec![Subtest {
+                    name: "ok".into(),
+                    status: 0,
+                    message: None,
+                }],
+                error: None,
+            },
+            TestResult {
+                path: "dom/fail.html".into(),
+                status: "FAIL".into(),
+                subtests: vec![Subtest {
+                    name: "bad | name".into(),
+                    status: 1,
+                    message: Some("boom\nnext line".into()),
+                }],
+                error: None,
+            },
+        ]);
+        let markdown = report.to_markdown();
+        assert!(markdown.contains("- Subtests: 1/2 (50.0%)"));
+        assert!(markdown.contains("- Files: 1 passed, 2 total"));
+        assert!(markdown.contains("| `dom/fail.html` | FAIL | 0/1 |  |"));
+        assert!(markdown.contains("## Failures"));
+        assert!(markdown.contains("bad \\| name (status 1): boom next line"));
     }
 
     #[test]
