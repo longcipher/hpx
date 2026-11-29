@@ -161,7 +161,10 @@ fn reliability_sweep() {
 
     let total = rows.len();
     let passed = rows.iter().filter(|row| row.1 == "PASS").count();
-    let rate = if total == 0 { 0 } else { passed * 100 / total };
+    let rate = passed
+        .checked_mul(100)
+        .and_then(|value| value.checked_div(total))
+        .unwrap_or(0);
     let mut report = String::from("# Reliability sweep\n\n");
     report.push_str(&format!(
         "URLs: {total} · PASS: {passed} · pass rate: {rate}% · crashes: {crashes} · timeouts: {timeouts}\n\n"
