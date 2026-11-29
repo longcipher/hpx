@@ -1360,11 +1360,22 @@ impl Page {
         .map_err(PageError::Render)
     }
 
-    /// Render the page and wrap it in a single-page PDF.
+    /// Render the page and paginate it into an A4 PDF.
     #[cfg(feature = "pdf")]
     pub fn print_to_pdf(&mut self, full_page: bool, scale: f64) -> Result<Vec<u8>, PageError> {
+        self.print_to_pdf_with_options(full_page, scale, crate::render::PdfOptions::default())
+    }
+
+    /// Render the page and paginate it with explicit paper options.
+    #[cfg(feature = "pdf")]
+    pub fn print_to_pdf_with_options(
+        &mut self,
+        full_page: bool,
+        scale: f64,
+        options: crate::render::PdfOptions,
+    ) -> Result<Vec<u8>, PageError> {
         let png = self.capture_png(full_page, scale)?;
-        crate::render::png_to_pdf(&png).map_err(PageError::Render)
+        crate::render::png_to_pdf_with_options(&png, options).map_err(PageError::Render)
     }
 
     /// Number of child iframe realms.
@@ -2042,12 +2053,26 @@ mod tests {
 
     #[cfg(feature = "pdf")]
     #[tokio::test]
-    async fn print_to_pdf_wraps_the_render() {
+    async fn print_to_pdf_paginates_onto_a4() {
         let mut page = Page::from_html("<html><body><p>pdf</p></body></html>", false)
             .await
             .unwrap();
         let pdf = page.print_to_pdf(false, 1.0).unwrap();
         assert_eq!(&pdf[..4], b"%PDF");
+        let document = lopdf::Document::load_mem(&pdf).unwrap();
+        let page_id = *document.get_pages().values().next().unwrap();
+        let media = document
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"MediaBox")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let width = media[2].as_float().unwrap();
+        let height = media[3].as_float().unwrap();
+        assert!((width - 595.28).abs() < 0.5, "{width}");
+        assert!((height - 841.89).abs() < 0.5, "{height}");
     }
 
     #[cfg(feature = "v8")]

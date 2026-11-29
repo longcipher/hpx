@@ -790,6 +790,64 @@ async fn page_print_to_pdf_returns_a_pdf() {
     assert_eq!(&bytes[..4], b"%PDF", "not a PDF: {pdf}");
 }
 
+#[tokio::test]
+async fn page_print_to_pdf_paginates_tall_documents() {
+    let server = CdpServer::start(
+        "<html><body><div style='height:6000px;background:#eeeeee'></div></body></html>",
+        0,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    let pdf = client.send("Page.printToPDF", json!({})).await;
+    let bytes = base64_decode(pdf["result"]["data"].as_str().expect("pdf data"));
+    let document = lopdf::Document::load_mem(&bytes).expect("valid PDF");
+    let pages = document.get_pages();
+    assert!(
+        pages.len() >= 2,
+        "expected a paginated PDF, got {} pages: {pdf}",
+        pages.len()
+    );
+    let page_id = *pages.values().next().expect("page");
+    let dict = document.get_dictionary(page_id).expect("page dict");
+    let media = dict
+        .get(b"MediaBox")
+        .expect("MediaBox")
+        .as_array()
+        .expect("array");
+    let width = media[2].as_float().expect("width");
+    let height = media[3].as_float().expect("height");
+    assert!((width - 595.28).abs() < 0.5, "A4 width was {width}");
+    assert!((height - 841.89).abs() < 0.5, "A4 height was {height}");
+}
+
+#[tokio::test]
+async fn page_print_to_pdf_honours_paper_size() {
+    let server =
+        CdpServer::start("<html><body><p>poster</p></body></html>", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    let pdf = client
+        .send(
+            "Page.printToPDF",
+            json!({ "paperWidth": 5.0, "paperHeight": 7.0, "marginTop": 0.5 }),
+        )
+        .await;
+    let bytes = base64_decode(pdf["result"]["data"].as_str().expect("pdf data"));
+    let document = lopdf::Document::load_mem(&bytes).expect("valid PDF");
+    let page_id = *document.get_pages().values().next().expect("page");
+    let dict = document.get_dictionary(page_id).expect("page dict");
+    let media = dict
+        .get(b"MediaBox")
+        .expect("MediaBox")
+        .as_array()
+        .expect("array");
+    let width = media[2].as_float().expect("width");
+    let height = media[3].as_float().expect("height");
+    assert!((width - 360.0).abs() < 0.5, "5in width was {width}");
+    assert!((height - 504.0).abs() < 0.5, "7in height was {height}");
+}
+
 fn base64_decode(input: &str) -> Vec<u8> {
     use base64_simd::STANDARD;
     STANDARD.decode_to_vec(input).expect("valid base64")

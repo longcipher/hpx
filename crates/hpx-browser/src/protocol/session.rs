@@ -1288,7 +1288,7 @@ impl CdpSession {
         }
     }
 
-    /// Handle `Page.printToPDF` (raster PNG wrapped in a PDF page).
+    /// Handle `Page.printToPDF` (full-page raster paginated onto paper).
     fn handle_print_to_pdf(
         &mut self,
         page: &mut Page,
@@ -1301,13 +1301,30 @@ impl CdpSession {
         }
         #[cfg(feature = "pdf")]
         {
-            let full_page = req
+            let mut options = crate::render::PdfOptions::default();
+            if let Some(width) = req
                 .params
-                .get("printBackground")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(true);
+                .get("paperWidth")
+                .and_then(|value| value.as_f64())
+            {
+                options.width_mm = (width * 25.4) as f32;
+            }
+            if let Some(height) = req
+                .params
+                .get("paperHeight")
+                .and_then(|value| value.as_f64())
+            {
+                options.height_mm = (height * 25.4) as f32;
+            }
+            // Chrome has four independent margins; the raster slicer uses one
+            // uniform margin, so take the largest requested value.
+            for key in ["marginTop", "marginBottom", "marginLeft", "marginRight"] {
+                if let Some(margin) = req.params.get(key).and_then(|value| value.as_f64()) {
+                    options.margin_mm = options.margin_mm.max((margin * 25.4) as f32);
+                }
+            }
             let pdf = page
-                .print_to_pdf(full_page, 1.0)
+                .print_to_pdf_with_options(true, 1.0, options)
                 .map_err(|error| error.to_string())?;
             Ok(serde_json::json!({
                 "data": base64_simd::STANDARD.encode_to_string(&pdf),

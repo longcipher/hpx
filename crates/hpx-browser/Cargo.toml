@@ -103,6 +103,7 @@ winnow = { workspace = true }
 axum = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 libc = { workspace = true }
+lopdf = "0.47.0"
 proptest = { workspace = true }
 sha1 = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

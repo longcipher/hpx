@@ -111,31 +111,109 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
-/// Wrap a PNG in a single-page PDF whose page has the image's aspect ratio.
+/// PDF paper and margin options.
+#[derive(Debug, Clone, Copy)]
+pub struct PdfOptions {
+    /// Paper width in millimetres.
+    pub width_mm: f32,
+    /// Paper height in millimetres.
+    pub height_mm: f32,
+    /// Uniform margin in millimetres.
+    pub margin_mm: f32,
+    /// Hard cap on generated pages; protects against a pathologically tall
+    /// document exhausting memory.
+    pub max_pages: usize,
+}
+
+impl Default for PdfOptions {
+    fn default() -> Self {
+        // A4 portrait with a 10 mm margin.
+        Self {
+            width_mm: 210.0,
+            height_mm: 297.0,
+            margin_mm: 10.0,
+            max_pages: 100,
+        }
+    }
+}
+
+/// Wrap a full-page PNG in a paginated A4 PDF.
 #[cfg(feature = "pdf")]
 pub fn png_to_pdf(png: &[u8]) -> Result<Vec<u8>, String> {
-    use printpdf::{Mm, Op, PdfDocument, PdfPage, RawImage, XObjectTransform};
+    png_to_pdf_with_options(png, PdfOptions::default())
+}
+
+/// Wrap a long PNG in a PDF, slicing it into page-sized bands.
+///
+/// Each band is scaled to the printable width and placed at the top margin of
+/// its own page. This keeps text legible and gives consumers a normal page
+/// count instead of one arbitrarily tall page.
+#[cfg(feature = "pdf")]
+pub fn png_to_pdf_with_options(png: &[u8], options: PdfOptions) -> Result<Vec<u8>, String> {
+    use printpdf::{Mm, Op, PdfDocument, PdfPage, Pt, RawImage, XObjectTransform};
+
+    let image = image::load_from_memory(png)
+        .map_err(|error| format!("PDF image decode failed: {error}"))?
+        .to_rgba8();
+    let (image_width, image_height) = image.dimensions();
+    if image_width == 0 || image_height == 0 {
+        return Err("PDF image dimensions must be non-zero".into());
+    }
+
+    let content_width_mm = options.width_mm - 2.0 * options.margin_mm;
+    let content_height_mm = options.height_mm - 2.0 * options.margin_mm;
+    if content_width_mm <= 0.0 || content_height_mm <= 0.0 {
+        return Err("PDF margins leave no printable area".into());
+    }
+
+    const PT_PER_MM: f32 = 72.0 / 25.4;
+    // 96 dpi → the default XObject mapping is 1 px = 0.75 pt.
+    let image_width_pt = f64::from(image_width) * 0.75;
+    let content_width_pt = f64::from(content_width_mm) * f64::from(PT_PER_MM);
+    // Never upscale a small capture; print it at its natural 96 dpi size and
+    // centre it within the printable width.
+    let scale = (content_width_pt / image_width_pt).min(1.0);
+    let offset_x_pt = (content_width_pt - image_width_pt * scale) / 2.0;
+    let drawn_height_pt = f64::from(content_height_mm) * f64::from(PT_PER_MM);
+    let rows_per_page = (drawn_height_pt / (0.75 * scale)).floor().max(1.0) as u32;
+    let page_count = image_height.div_ceil(rows_per_page) as usize;
+    if page_count > options.max_pages {
+        return Err(format!(
+            "PDF would need {page_count} pages, above the {} page limit",
+            options.max_pages
+        ));
+    }
 
     let mut warnings = Vec::new();
-    let image = RawImage::decode_from_bytes(png, &mut warnings)
-        .map_err(|error| format!("PDF image decode failed: {error}"))?;
-    let (image_width, image_height) = (image.width, image.height);
     let mut document = PdfDocument::new("hpx-browser");
-    let image_id = document.add_image(&image);
-    // 96 dpi → 1 CSS px ≈ 0.2646 mm.
-    let mm_per_px = 0.264_583_33_f32;
-    let page = PdfPage::new(
-        Mm(image_width as f32 * mm_per_px),
-        Mm(image_height as f32 * mm_per_px),
-        vec![Op::UseXobject {
+    let margin_pt = options.margin_mm * PT_PER_MM;
+    for start in (0..image_height).step_by(rows_per_page as usize) {
+        let rows = (image_height - start).min(rows_per_page);
+        let band = image::imageops::crop_imm(&image, 0, start, image_width, rows).to_image();
+        let band_png = encode_png(band.as_raw(), image_width, rows)?;
+        let raw = RawImage::decode_from_bytes(&band_png, &mut warnings)
+            .map_err(|error| format!("PDF image decode failed: {error}"))?;
+        let image_id = document.add_image(&raw);
+        let band_height_pt = f64::from(rows) * 0.75 * scale;
+        let ops = vec![Op::UseXobject {
             id: image_id,
             transform: XObjectTransform {
                 dpi: Some(96.0),
+                translate_x: Some(Pt(margin_pt + offset_x_pt as f32)),
+                translate_y: Some(Pt(options.height_mm * PT_PER_MM
+                    - margin_pt
+                    - band_height_pt as f32)),
+                scale_x: Some(scale as f32),
+                scale_y: Some(scale as f32),
                 ..Default::default()
             },
-        }],
-    );
-    document.pages.push(page);
+        }];
+        document.pages.push(PdfPage::new(
+            Mm(options.width_mm),
+            Mm(options.height_mm),
+            ops,
+        ));
+    }
     Ok(document.save(&Default::default(), &mut warnings))
 }
 
@@ -148,5 +226,54 @@ mod tests {
         let rgba = vec![255u8; 4 * 4 * 4];
         let png = encode_png(&rgba, 4, 4).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[cfg(feature = "pdf")]
+    fn tall_png(width: u32, height: u32) -> Vec<u8> {
+        let rgba = vec![255u8; (width * height * 4) as usize];
+        encode_png(&rgba, width, height).unwrap()
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_slices_a_tall_image_into_a4_pages() {
+        let png = tall_png(100, 3000);
+        let pdf = png_to_pdf(&png).unwrap();
+        let document = lopdf::Document::load_mem(&pdf).unwrap();
+        let pages: Vec<_> = document.get_pages().values().copied().collect();
+        // A4 content height is 277 mm; at the fitted scale this is 1166 rows.
+        assert_eq!(pages.len(), 3);
+        for page_id in pages {
+            let dict = document.get_dictionary(page_id).unwrap();
+            let media = dict.get(b"MediaBox").unwrap().as_array().unwrap();
+            let width = media[2].as_float().unwrap();
+            let height = media[3].as_float().unwrap();
+            assert!((width - 595.28).abs() < 0.5, "{width}");
+            assert!((height - 841.89).abs() < 0.5, "{height}");
+        }
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_rejects_documents_above_the_page_limit() {
+        let png = tall_png(100, 3000);
+        let options = PdfOptions {
+            max_pages: 1,
+            ..Default::default()
+        };
+        let error = png_to_pdf_with_options(&png, options).unwrap_err();
+        assert_eq!(error, "PDF would need 3 pages, above the 1 page limit");
+    }
+
+    #[cfg(feature = "pdf")]
+    #[test]
+    fn pdf_rejects_margins_without_printable_area() {
+        let png = tall_png(10, 10);
+        let options = PdfOptions {
+            margin_mm: 150.0,
+            ..Default::default()
+        };
+        let error = png_to_pdf_with_options(&png, options).unwrap_err();
+        assert_eq!(error, "PDF margins leave no printable area");
     }
 }
