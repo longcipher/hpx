@@ -53,8 +53,8 @@ The server implements the browser/target lifecycle (`Target.createTarget`,
 `Network` events, `Fetch.enable/continueRequest/fulfillRequest/failRequest`
 for main-document interception, `Runtime.evaluate`/`callFunctionOn` with
 structured `value`/`unserializableValue`, DOM queries and box models, cookies,
-input dispatch, `Emulation.setDeviceMetricsOverride`, screenshots/PDF, and
-history.
+input dispatch, `Emulation.setDeviceMetricsOverride`, screenshots/PDF,
+`Accessibility.getFullAXTree`, and history.
 
 It also exposes an agent-oriented `HPX` domain:
 

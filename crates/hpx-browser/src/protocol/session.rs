@@ -661,6 +661,45 @@ impl CdpSession {
             }
             "Emulation.setTouchEmulationEnabled" => Ok(serde_json::json!({})),
 
+            // --- Accessibility domain ---
+            "Accessibility.enable" | "Accessibility.disable" => Ok(serde_json::json!({})),
+            "Accessibility.getFullAXTree" => {
+                #[cfg(feature = "a11y")]
+                {
+                    let update = page.accessibility_tree_update();
+                    let nodes = update
+                        .nodes
+                        .iter()
+                        .map(|(id, node)| {
+                            let children = node
+                                .children()
+                                .iter()
+                                .map(|child| child.0.to_string())
+                                .collect::<Vec<_>>();
+                            serde_json::json!({
+                                "nodeId": id.0.to_string(),
+                                "ignored": false,
+                                "role": {
+                                    "type": "role",
+                                    "value": format!("{:?}", node.role()).to_ascii_lowercase(),
+                                },
+                                "name": {
+                                    "type": "computedString",
+                                    "value": node.label().unwrap_or(""),
+                                },
+                                "childIds": children,
+                                "backendDOMNodeId": id.0,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(serde_json::json!({ "nodes": nodes }))
+                }
+                #[cfg(not(feature = "a11y"))]
+                {
+                    Err("Accessibility.getFullAXTree requires the `a11y` feature".to_string())
+                }
+            }
+
             // --- HPX domain (Agent extensions) ---
             "HPX.getMarkdown" => Ok(serde_json::json!({
                 "markdown": page.to_markdown(),

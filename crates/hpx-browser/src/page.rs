@@ -1131,11 +1131,16 @@ impl Page {
 
     /// Build the AccessKit accessibility tree for the resolved document.
     #[cfg(feature = "a11y")]
-    pub fn accessibility_tree(&mut self) -> serde_json::Value {
+    pub fn accessibility_tree_update(&mut self) -> accesskit::TreeUpdate {
         let mut engine = crate::layout::LayoutEngine::new(self.viewport);
         engine.compute(&mut self.dom);
-        serde_json::to_value(self.dom.inner().build_accessibility_tree())
-            .unwrap_or(serde_json::Value::Null)
+        self.dom.inner().build_accessibility_tree()
+    }
+
+    /// Build the AccessKit accessibility tree as JSON.
+    #[cfg(feature = "a11y")]
+    pub fn accessibility_tree(&mut self) -> serde_json::Value {
+        serde_json::to_value(self.accessibility_tree_update()).unwrap_or(serde_json::Value::Null)
     }
 
     /// Visible text after applying `policy` to the resolved layout.

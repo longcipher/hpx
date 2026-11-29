@@ -1326,3 +1326,27 @@ async fn fetch_fail_request_fails_the_navigation() {
         "{response}"
     );
 }
+
+#[tokio::test]
+async fn accessibility_full_tree_exposes_roles_and_names() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Page.navigate",
+            json!({ "url": "data:text/html,<html><body><button aria-label='Save'>Save</button></body></html>" }),
+        )
+        .await;
+    let tree = client.send("Accessibility.getFullAXTree", json!({})).await;
+    let nodes = tree["result"]["nodes"].as_array().expect("nodes");
+    assert!(!nodes.is_empty(), "{tree}");
+    assert!(
+        nodes.iter().any(|node| {
+            node["role"]["value"]
+                .as_str()
+                .is_some_and(|role| role.contains("button"))
+        }),
+        "{tree}"
+    );
+}
