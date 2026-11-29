@@ -1387,7 +1387,10 @@ async fn network_get_response_body_returns_the_document() {
     client.send("Page.navigate", json!({ "url": url })).await;
 
     let body = client
-        .send("Network.getResponseBody", json!({ "requestId": "loader-1" }))
+        .send(
+            "Network.getResponseBody",
+            json!({ "requestId": "loader-1" }),
+        )
         .await;
     let encoded = body["result"]["body"].as_str().expect("body");
     let decoded = base64_decode(encoded);
