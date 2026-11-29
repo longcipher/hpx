@@ -618,8 +618,8 @@ impl CdpSession {
                 Ok(serde_json::json!({}))
             }
             "Network.getResponseBody" => Ok(serde_json::json!({
-                "body": "",
-                "base64Encoded": false,
+                "body": base64_simd::STANDARD.encode_to_string(page.last_response_body()),
+                "base64Encoded": true,
             })),
             "Network.clearBrowserCache" => Ok(serde_json::json!({})),
             "Network.clearBrowserCookies" => Ok(serde_json::json!({})),

@@ -92,6 +92,8 @@ pub struct Page {
     last_headers: Vec<(String, String)>,
     /// MIME type of the last main-document response.
     last_mime_type: String,
+    /// Body of the last main-document response.
+    last_response_body: Vec<u8>,
     /// Scripts injected by `Page.addScriptToEvaluateOnNewDocument`.
     init_scripts: Vec<String>,
     /// Whether `init_scripts` have run for the current document.
@@ -156,6 +158,7 @@ impl Page {
             last_status: 200,
             last_headers: Vec::new(),
             last_mime_type: "text/html".to_string(),
+            last_response_body: Vec::new(),
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
@@ -204,6 +207,7 @@ impl Page {
             last_status: 200,
             last_headers: Vec::new(),
             last_mime_type: "text/html".to_string(),
+            last_response_body: Vec::new(),
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
@@ -250,6 +254,7 @@ impl Page {
             last_status: 200,
             last_headers: Vec::new(),
             last_mime_type: "text/html".to_string(),
+            last_response_body: Vec::new(),
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
@@ -296,6 +301,7 @@ impl Page {
         self.last_status = 200;
         self.last_headers.clear();
         self.last_mime_type = "text/html".to_string();
+        self.last_response_body.clear();
         self.init_scripts_ran = false;
         self.inline_scripts_ran = false;
         self.refresh_meta_csp();
@@ -511,6 +517,7 @@ impl Page {
             .get("content-type")
             .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
             .unwrap_or_else(|| "text/html".to_string());
+        self.last_response_body.clone_from(&resp.body);
     }
 
     /// Core navigate loop with budget and cookie-diff retry.
@@ -561,6 +568,7 @@ impl Page {
                             value.split(';').next().unwrap_or(value).trim().to_string()
                         })
                         .unwrap_or_else(|| "text/html".to_string());
+                    self.last_response_body = body.clone();
                     let html = String::from_utf8_lossy(&body).to_string();
                     self.reload_html(&html, url);
                     self.load_subresources().await?;
@@ -616,6 +624,7 @@ impl Page {
             // Clean page — no challenge markers, load sub-resources and return.
             if !challenge.verdict.is_challenge() {
                 self.load_subresources().await?;
+                self.last_response_body.clone_from(&resp.body);
                 self.push_history_entry(self.url.clone(), self.html.clone());
                 return Ok(());
             }
@@ -670,6 +679,10 @@ impl Page {
 
         // Load sub-resources (CSS, scripts) after HTML is settled.
         self.load_subresources().await?;
+        // `reload_html` clears the body while the challenge loop re-parses the
+        // document; restore the actual main-document bytes for CDP
+        // `Network.getResponseBody`.
+        self.last_response_body.clone_from(&resp.body);
         self.push_history_entry(self.url.clone(), self.html.clone());
 
         Ok(())
@@ -1018,6 +1031,12 @@ impl Page {
     #[must_use]
     pub fn response_headers(&self) -> &[(String, String)] {
         &self.last_headers
+    }
+
+    /// Body of the last main-document response.
+    #[must_use]
+    pub fn last_response_body(&self) -> &[u8] {
+        &self.last_response_body
     }
 
     /// MIME type of the last main-document response.

@@ -1350,3 +1350,50 @@ async fn accessibility_full_tree_exposes_roles_and_names() {
         "{tree}"
     );
 }
+
+#[tokio::test]
+async fn network_get_response_body_returns_the_document() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf).await;
+        let body = "<html><body>RESPONSE-BODY</body></html>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+    let url = format!("http://{addr}/");
+
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Network.enable", json!({})).await;
+    client.send("Page.navigate", json!({ "url": url })).await;
+
+    let body = client
+        .send("Network.getResponseBody", json!({ "requestId": "loader-1" }))
+        .await;
+    let encoded = body["result"]["body"].as_str().expect("body");
+    let decoded = base64_decode(encoded);
+    assert!(
+        String::from_utf8_lossy(&decoded).contains("RESPONSE-BODY"),
+        "{body}"
+    );
+    server.abort();
+}
