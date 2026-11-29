@@ -1,0 +1,11 @@
+# Curated classic DOM/URL/HTML testharness files.
+# Missing files are skipped so the list can survive WPT renames.
+dom/nodes/Node-cloneNode.html
+dom/nodes/Node-childNodes.html
+dom/nodes/Document-createElement.html
+dom/nodes/Element-getElementsByClassName.html
+dom/nodes/Element-querySelectorAll.html
+dom/collections/HTMLCollection-supported-property-indices.html
+dom/events/Event-constructors.html
+html/dom/documents/dom-tree-accessors/document.title-01.html
+url/url-origin.html

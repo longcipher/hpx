@@ -1,0 +1,28 @@
+[package]
+name = "hpx-wpt"
+description = "Fixed-revision Web Platform Tests runner for hpx-browser"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "hpx-wpt"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+axum = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+hpx-browser = { workspace = true, features = ["v8"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt", "time"] }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

@@ -3970,6 +3970,20 @@ name = "hpx-transport"
 version = "2.6.1"
 
 [[package]]
+name = "hpx-wpt"
+version = "2.6.1"
+dependencies = [
+ "axum",
+ "clap",
+ "hpx-browser",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hpx-yawc"
 version = "2.6.1"
 dependencies = [

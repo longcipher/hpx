@@ -118,6 +118,10 @@ doctest:
 # Full test suite: fast path, slow path, and doctests
 test-all: test test-slow doctest
 
+# Run the pinned Web Platform Tests subset (opt-in; needs a WPT checkout)
+wpt root="wpt":
+  cargo run -p hpx-wpt -- --root {{root}}
+
 # Run the hpx tests against the rustls backend.
 #
 # `--all-features` enables `boring-tls`, which compiles `tls/rustls.rs` out, so

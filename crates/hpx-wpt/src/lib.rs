@@ -1,0 +1,376 @@
+//! Fixed-revision Web Platform Tests runner.
+//!
+//! The runner serves a local WPT checkout, injects a completion report into
+//! each testharness page, drives it through [`hpx_browser::page::Page`], and
+//! reports subtest results. It is intentionally opt-in: WPT needs a pinned
+//! checkout and is not part of the default unit-test suite.
+
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    body::Body,
+    http::{StatusCode, header},
+    response::Response,
+    routing::get,
+};
+use hpx_browser::page::Page;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// WPT revision this runner is pinned to.
+pub const WPT_REVISION: &str = "03f14d4780c4d981bc84c65679b18e9327a1affe";
+
+/// Runner error.
+#[derive(Debug, Error)]
+pub enum WptError {
+    /// WPT checkout path does not exist.
+    #[error("WPT root does not exist: {0}")]
+    MissingRoot(PathBuf),
+    /// Filesystem error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Browser navigation/evaluation error.
+    #[error("browser error: {0}")]
+    Browser(String),
+}
+
+/// One subtest result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Subtest {
+    /// Subtest name.
+    pub name: String,
+    /// WPT status code (0 = PASS).
+    pub status: u8,
+    /// Failure message, if any.
+    pub message: Option<String>,
+}
+
+/// One test file result.
+#[derive(Debug, Clone, Serialize)]
+pub struct TestResult {
+    /// Relative WPT test path.
+    pub path: String,
+    /// Runner classification (PASS/FAIL/TIMEOUT/MISSING/ERROR).
+    pub status: String,
+    /// Subtest results parsed from testharness.
+    pub subtests: Vec<Subtest>,
+    /// Runner-level error, if any.
+    pub error: Option<String>,
+}
+
+/// Aggregate report.
+#[derive(Debug, Clone, Serialize)]
+pub struct WptReport {
+    /// Pinned WPT revision.
+    pub revision: String,
+    /// Per-file results.
+    pub tests: Vec<TestResult>,
+    /// Number of passing subtests.
+    pub subtests_passed: usize,
+    /// Total subtests observed.
+    pub subtests_total: usize,
+    /// `subtests_passed / subtests_total`.
+    pub pass_rate: f64,
+}
+
+/// Run a curated list of WPT test paths against `root`.
+pub async fn run(root: &Path, tests: &[String], timeout: Duration) -> Result<WptReport, WptError> {
+    if !root.is_dir() {
+        return Err(WptError::MissingRoot(root.to_path_buf()));
+    }
+    let root = root.canonicalize().map_err(WptError::Io)?;
+    let test_set: HashSet<String> = tests.iter().cloned().collect();
+    let state = Arc::new(ServerState {
+        root: root.clone(),
+        tests: test_set,
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = axum::Router::new()
+        .fallback(get(serve))
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut page = Page::from_html("<html><body></body></html>", false)
+        .await
+        .map_err(|error| WptError::Browser(error.to_string()))?;
+    page.set_allow_private_network(true);
+
+    let mut results = Vec::with_capacity(tests.len());
+    for path in tests {
+        if !root.join(path).is_file() {
+            results.push(TestResult {
+                path: path.clone(),
+                status: "MISSING".to_string(),
+                subtests: Vec::new(),
+                error: Some("test file not found in checkout".to_string()),
+            });
+            continue;
+        }
+        let url = format!("http://{addr}/{path}");
+        let result = run_one(&mut page, &url, path, timeout).await;
+        results.push(result);
+    }
+
+    server.abort();
+    Ok(summarize(results))
+}
+
+async fn run_one(page: &mut Page, url: &str, path: &str, timeout: Duration) -> TestResult {
+    let navigation = tokio::time::timeout(timeout, page.navigate(url)).await;
+    if navigation.is_err() {
+        return TestResult {
+            path: path.to_string(),
+            status: "TIMEOUT".to_string(),
+            subtests: Vec::new(),
+            error: Some("navigation timed out".to_string()),
+        };
+    }
+    if let Ok(Err(error)) = navigation {
+        return TestResult {
+            path: path.to_string(),
+            status: "ERROR".to_string(),
+            subtests: Vec::new(),
+            error: Some(error.to_string()),
+        };
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        page.pump_javascript().await;
+        let done = page
+            .evaluate("window.__hpx_wpt && window.__hpx_wpt.done === true")
+            .unwrap_or_default();
+        if done == "true" {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return TestResult {
+                path: path.to_string(),
+                status: "TIMEOUT".to_string(),
+                subtests: Vec::new(),
+                error: Some("testharness did not finish".to_string()),
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let raw = page
+        .evaluate("JSON.stringify(window.__hpx_wpt.tests || [])")
+        .unwrap_or_else(|_| "[]".to_string());
+    let subtests: Vec<Subtest> = serde_json::from_str(&raw).unwrap_or_default();
+    let failed = subtests.iter().any(|subtest| subtest.status != 0);
+    TestResult {
+        path: path.to_string(),
+        status: if failed {
+            "FAIL".to_string()
+        } else {
+            "PASS".to_string()
+        },
+        subtests,
+        error: None,
+    }
+}
+
+fn summarize(tests: Vec<TestResult>) -> WptReport {
+    let subtests_total = tests.iter().map(|test| test.subtests.len()).sum();
+    let subtests_passed = tests
+        .iter()
+        .flat_map(|test| &test.subtests)
+        .filter(|subtest| subtest.status == 0)
+        .count();
+    let pass_rate = if subtests_total == 0 {
+        0.0
+    } else {
+        subtests_passed as f64 / subtests_total as f64
+    };
+    WptReport {
+        revision: WPT_REVISION.to_string(),
+        tests,
+        subtests_passed,
+        subtests_total,
+        pass_rate,
+    }
+}
+
+struct ServerState {
+    root: PathBuf,
+    tests: HashSet<String>,
+}
+
+async fn serve(
+    uri: axum::http::Uri,
+    axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
+) -> Response {
+    let relative = uri.path().trim_start_matches('/');
+    if relative.split('/').any(|part| part == "..") {
+        return status(StatusCode::FORBIDDEN, "path traversal");
+    }
+    let full = state.root.join(relative);
+    let Ok(bytes) = tokio::fs::read(&full).await else {
+        return status(StatusCode::NOT_FOUND, "not found");
+    };
+    let content_type = mime_for(relative);
+    let body = if relative.ends_with(".html") && state.tests.contains(relative) {
+        Body::from(inject_report(&String::from_utf8_lossy(&bytes)))
+    } else {
+        Body::from(bytes)
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(body)
+        .unwrap_or_else(|_| status(StatusCode::INTERNAL_SERVER_ERROR, "response"))
+}
+
+fn status(code: StatusCode, message: &str) -> Response {
+    Response::builder()
+        .status(code)
+        .body(Body::from(message.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn mime_for(path: &str) -> &'static str {
+    match Path::new(path).extension().and_then(|value| value.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Replace WPT's report script with one that records results on `window`.
+#[must_use]
+pub fn inject_report(html: &str) -> String {
+    let report = r"<script>
+window.__hpx_wpt = { done: false, tests: [] };
+add_completion_callback(function(tests, status) {
+  window.__hpx_wpt = {
+    done: true,
+    status: status.status,
+    tests: tests.map(function(t) {
+      return { name: t.name, status: t.status, message: t.message || null };
+    })
+  };
+});
+</script>";
+    let without_report = html
+        .replace(
+            r#"<script src="/resources/testharnessreport.js"></script>"#,
+            "",
+        )
+        .replace(
+            r"<script src='/resources/testharnessreport.js'></script>",
+            "",
+        );
+    if let Some(index) = without_report.find("</head>") {
+        let mut out = String::with_capacity(without_report.len() + report.len());
+        out.push_str(&without_report[..index]);
+        out.push_str(report);
+        out.push_str(&without_report[index..]);
+        out
+    } else {
+        format!("{report}{without_report}")
+    }
+}
+
+/// Read a test list, ignoring comments and blanks.
+pub fn read_list(path: &Path) -> Result<Vec<String>, WptError> {
+    let content = std::fs::read_to_string(path)?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToString::to_string)
+        .collect())
+}
+
+/// Read the checkout's git HEAD, when available.
+#[must_use]
+pub fn checkout_revision(root: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["-C", root.to_str()?, "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Start a local WPT server and return its address (used by tests).
+pub async fn serve_root(root: &Path, tests: &[String]) -> Result<SocketAddr, WptError> {
+    let root = root.canonicalize().map_err(WptError::Io)?;
+    let state = Arc::new(ServerState {
+        root,
+        tests: tests.iter().cloned().collect(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = axum::Router::new().fallback(get(serve)).with_state(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(addr)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests may unwrap")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injects_report_and_removes_original() {
+        let html = r#"<html><head><script src="/resources/testharness.js"></script><script src="/resources/testharnessreport.js"></script></head><body></body></html>"#;
+        let out = inject_report(html);
+        assert!(!out.contains("testharnessreport.js"));
+        assert!(out.contains("__hpx_wpt"));
+        assert!(out.contains("add_completion_callback"));
+    }
+
+    #[test]
+    fn list_reader_ignores_comments() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("hpx-wpt-list-test.txt");
+        std::fs::write(&path, "# c\n\ndom/a.html\nurl/b.html\n").unwrap();
+        let list = read_list(&path).unwrap();
+        assert_eq!(list, vec!["dom/a.html", "url/b.html"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn summary_counts_subtests() {
+        let report = summarize(vec![TestResult {
+            path: "a".into(),
+            status: "FAIL".into(),
+            subtests: vec![
+                Subtest {
+                    name: "pass".into(),
+                    status: 0,
+                    message: None,
+                },
+                Subtest {
+                    name: "fail".into(),
+                    status: 1,
+                    message: None,
+                },
+            ],
+            error: None,
+        }]);
+        assert_eq!(report.subtests_total, 2);
+        assert_eq!(report.subtests_passed, 1);
+        assert!((report.pass_rate - 0.5).abs() < f64::EPSILON);
+    }
+}
