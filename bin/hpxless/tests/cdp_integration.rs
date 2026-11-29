@@ -80,6 +80,30 @@ impl CdpClient {
         self.send_with_session(None, method, params).await
     }
 
+    async fn start(&mut self, method: &str, params: serde_json::Value) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let msg = json!({"id": id, "method": method, "params": params});
+        self.ws
+            .send(Frame::text(msg.to_string()))
+            .await
+            .expect(&format!("start {method}"));
+        id
+    }
+
+    async fn next_message(&mut self) -> serde_json::Value {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), self.ws.next())
+            .await
+            .expect("CDP message timeout")
+            .expect("CDP connection closed");
+        let text = frame.as_str().expect("text frame");
+        let value: serde_json::Value = serde_json::from_str(text).expect("valid CDP JSON");
+        if value.get("id").is_none() {
+            self.events.push(value.clone());
+        }
+        value
+    }
+
     async fn send_with_session(
         &mut self,
         session_id: Option<&str>,
@@ -1182,4 +1206,123 @@ async fn hpx_accessibility_tree_contains_nodes() {
     let tree = client.send("HPX.getAccessibilityTree", json!({})).await;
     let nodes = tree["result"]["nodes"].as_array().expect("nodes");
     assert!(!nodes.is_empty(), "{tree}");
+}
+
+#[tokio::test]
+async fn fetch_fulfill_intercepts_main_document_navigation() {
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*" }] }),
+        )
+        .await;
+
+    client
+        .start(
+            "Page.navigate",
+            json!({ "url": "http://127.0.0.1:9/intercepted" }),
+        )
+        .await;
+
+    let paused = loop {
+        let message = client.next_message().await;
+        if message["method"] == "Fetch.requestPaused" {
+            break message;
+        }
+    };
+    let request_id = paused["params"]["requestId"]
+        .as_str()
+        .expect("requestId")
+        .to_string();
+    client
+        .send(
+            "Fetch.fulfillRequest",
+            json!({
+                "requestId": request_id,
+                "responseCode": 200,
+                "responseHeaders": [{ "name": "content-type", "value": "text/html" }],
+                "body": base64_encode("<html><body>INTERCEPTED</body></html>"),
+            }),
+        )
+        .await;
+
+    let text = client
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "document.body.textContent", "returnByValue": true }),
+        )
+        .await;
+    assert_eq!(text["result"]["result"]["value"], "INTERCEPTED", "{text}");
+}
+
+fn base64_encode(input: &str) -> String {
+    use base64_simd::STANDARD;
+    STANDARD.encode_to_string(input.as_bytes())
+}
+
+#[tokio::test]
+async fn fetch_fail_request_fails_the_navigation() {
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*" }] }),
+        )
+        .await;
+    let nav_id = client
+        .start("Page.navigate", json!({ "url": "http://127.0.0.1:9/fail" }))
+        .await;
+
+    let paused = loop {
+        let message = client.next_message().await;
+        if message["method"] == "Fetch.requestPaused" {
+            break message;
+        }
+    };
+    let request_id = paused["params"]["requestId"].as_str().unwrap();
+    client
+        .send(
+            "Fetch.failRequest",
+            json!({ "requestId": request_id, "errorReason": "Aborted" }),
+        )
+        .await;
+
+    let response = loop {
+        let message = client.next_message().await;
+        if message["id"].as_u64() == Some(nav_id) {
+            break message;
+        }
+    };
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Fetch.failRequest"),
+        "{response}"
+    );
 }

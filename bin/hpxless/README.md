@@ -50,9 +50,11 @@ Environment variables: `HPXLESS_PORT`, `HPXLESS_PROXY`, `HPXLESS_LOG_LEVEL`,
 
 The server implements the browser/target lifecycle (`Target.createTarget`,
 `attachToTarget`, `setAutoAttach`, flat sessions), navigation with real
-`Network` events, `Runtime.evaluate`/`callFunctionOn` with structured
-`value`/`unserializableValue`, DOM queries and box models, cookies, input
-dispatch, `Emulation.setDeviceMetricsOverride`, screenshots/PDF, and history.
+`Network` events, `Fetch.enable/continueRequest/fulfillRequest/failRequest`
+for main-document interception, `Runtime.evaluate`/`callFunctionOn` with
+structured `value`/`unserializableValue`, DOM queries and box models, cookies,
+input dispatch, `Emulation.setDeviceMetricsOverride`, screenshots/PDF, and
+history.
 
 It also exposes an agent-oriented `HPX` domain:
 

@@ -100,6 +100,9 @@ pub struct Page {
     /// page makes. Keeping one session per page is what makes cookies survive
     /// navigations and lets CDP read/write them.
     session: Arc<SharedSession>,
+    /// CDP `Fetch` interception broker, when the page is driven by hpxless.
+    #[cfg(feature = "cdp")]
+    fetch_broker: Option<Arc<crate::protocol::intercept::FetchBroker>>,
     /// Layout viewport used by Stylo/Taffy and screenshots.
     viewport: crate::layout::Viewport,
     /// Extra HTTP headers applied to every request this page makes.
@@ -156,6 +159,8 @@ impl Page {
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
+            #[cfg(feature = "cdp")]
+            fetch_broker: None,
             viewport: crate::layout::Viewport::default(),
             extra_headers: Vec::new(),
             user_agent_override: None,
@@ -202,6 +207,8 @@ impl Page {
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
+            #[cfg(feature = "cdp")]
+            fetch_broker: None,
             viewport: crate::layout::Viewport::default(),
             extra_headers: Vec::new(),
             user_agent_override: None,
@@ -246,6 +253,8 @@ impl Page {
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
+            #[cfg(feature = "cdp")]
+            fetch_broker: None,
             viewport: crate::layout::Viewport::default(),
             extra_headers: Vec::new(),
             user_agent_override: None,
@@ -533,8 +542,45 @@ impl Page {
         if previous_url != "about:blank" && !previous_url.is_empty() {
             self.push_history_entry(previous_url, previous_html);
         }
+        #[cfg(feature = "cdp")]
+        let request_url = if let Some(broker) = self.fetch_broker.clone() {
+            match broker.pause(url, "GET", "Document").await {
+                crate::protocol::intercept::FetchDecision::Continue { url: Some(url), .. } => url,
+                crate::protocol::intercept::FetchDecision::Continue { .. } => url.to_string(),
+                crate::protocol::intercept::FetchDecision::Fulfill {
+                    status,
+                    headers,
+                    body,
+                } => {
+                    self.last_status = status;
+                    self.last_headers = headers.clone();
+                    self.last_mime_type = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, value)| {
+                            value.split(';').next().unwrap_or(value).trim().to_string()
+                        })
+                        .unwrap_or_else(|| "text/html".to_string());
+                    let html = String::from_utf8_lossy(&body).to_string();
+                    self.reload_html(&html, url);
+                    self.load_subresources().await?;
+                    self.push_history_entry(self.url.clone(), self.html.clone());
+                    return Ok(());
+                }
+                crate::protocol::intercept::FetchDecision::Fail(reason) => {
+                    return Err(PageError::Navigation(format!(
+                        "Fetch.failRequest: {reason}"
+                    )));
+                }
+            }
+        } else {
+            url.to_string()
+        };
+        #[cfg(not(feature = "cdp"))]
+        let request_url = url.to_string();
+
         let resp = client
-            .request("GET", url, None, &[], RedirectPolicy::Follow(10))
+            .request("GET", &request_url, None, &[], RedirectPolicy::Follow(10))
             .await
             .map_err(PageError::Net)?;
         // The response's Content-Security-Policy governs the document's
@@ -710,6 +756,12 @@ impl Page {
                 }
             }
         }
+    }
+
+    /// Attach the CDP `Fetch` broker used to pause navigations.
+    #[cfg(feature = "cdp")]
+    pub fn set_fetch_broker(&mut self, broker: Arc<crate::protocol::intercept::FetchBroker>) {
+        self.fetch_broker = Some(broker);
     }
 
     /// Set headers appended to every navigation and subresource request.

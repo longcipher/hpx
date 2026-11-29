@@ -14,7 +14,11 @@ use hpx_yawc::{Frame, frame::OpCode};
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
-    protocol::{session::CdpSession, types::*},
+    protocol::{
+        intercept::{FetchBroker, SharedFetchBroker},
+        session::CdpSession,
+        types::*,
+    },
     resource_loader::ResourceType,
     stealth::StealthProfile,
 };
@@ -510,16 +514,29 @@ struct TargetActor {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+struct TargetSpec {
+    html: String,
+    initial_url: Option<String>,
+    frame_id: String,
+    stealth: bool,
+    profile: Option<StealthProfile>,
+    options: ServerOptions,
+    info: Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
+    broker: SharedFetchBroker,
+}
+
 impl TargetActor {
-    async fn spawn(
-        html: String,
-        initial_url: Option<String>,
-        frame_id: String,
-        stealth: bool,
-        profile: Option<StealthProfile>,
-        options: ServerOptions,
-        info: Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
-    ) -> Result<Self, String> {
+    async fn spawn(spec: TargetSpec) -> Result<Self, String> {
+        let TargetSpec {
+            html,
+            initial_url,
+            frame_id,
+            stealth,
+            profile,
+            options,
+            info,
+            broker,
+        } = spec;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<ActorCommand>(32);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let thread_info = Arc::clone(&info);
@@ -544,6 +561,7 @@ impl TargetActor {
                     }
                 };
                 apply_page_options(&mut page, &options, profile.as_ref());
+                page.set_fetch_broker(Arc::clone(&broker));
                 if let Some(url) = initial_url.as_deref()
                     && let Err(error) = navigate_page(&mut page, url).await
                 {
@@ -611,13 +629,20 @@ struct TargetState {
     session_id: String,
     browser_context_id: String,
     info: Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
-    actor: TargetActor,
+    actor: Arc<TargetActor>,
     attached: bool,
-    event_session: Option<String>,
+    event_session: Arc<parking_lot::Mutex<Option<String>>>,
+}
+
+#[derive(Clone)]
+struct TargetHandle {
+    actor: Arc<TargetActor>,
+    event_session: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 struct BrowserConnection {
     targets: Vec<TargetState>,
+    broker: SharedFetchBroker,
     next_target: u64,
     next_session: u64,
     next_context: u64,
@@ -633,28 +658,31 @@ impl BrowserConnection {
         stealth: bool,
         profile: Option<StealthProfile>,
         options: ServerOptions,
+        broker: SharedFetchBroker,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let info = Arc::new(parking_lot::Mutex::new(TargetInfoSnapshot::default()));
-        let actor = TargetActor::spawn(
-            html.to_string(),
-            options.initial_url.clone(),
-            "frame-1".to_string(),
+        let actor = TargetActor::spawn(TargetSpec {
+            html: html.to_string(),
+            initial_url: options.initial_url.clone(),
+            frame_id: "frame-1".to_string(),
             stealth,
-            profile.clone(),
-            options.clone(),
-            Arc::clone(&info),
-        )
+            profile: profile.clone(),
+            options: options.clone(),
+            info: Arc::clone(&info),
+            broker: Arc::clone(&broker),
+        })
         .await
         .map_err(std::io::Error::other)?;
         Ok(Self {
+            broker,
             targets: vec![TargetState {
                 target_id: "target-1".to_string(),
                 session_id: "session-1".to_string(),
                 browser_context_id: "context-1".to_string(),
                 info,
-                actor,
+                actor: Arc::new(actor),
                 attached: false,
-                event_session: None,
+                event_session: Arc::new(parking_lot::Mutex::new(None)),
             }],
             next_target: 2,
             next_session: 2,
@@ -687,6 +715,18 @@ impl BrowserConnection {
                 .iter()
                 .position(|target| target.session_id == session_id),
         }
+    }
+
+    fn target_handle(&self, index: usize) -> TargetHandle {
+        TargetHandle {
+            actor: Arc::clone(&self.targets[index].actor),
+            event_session: Arc::clone(&self.targets[index].event_session),
+        }
+    }
+
+    fn handle_for_session(&self, session_id: Option<&str>) -> Option<TargetHandle> {
+        self.session_index(session_id)
+            .map(|index| self.target_handle(index))
     }
 
     fn target_info(&self, index: usize) -> serde_json::Value {
@@ -727,15 +767,16 @@ impl BrowserConnection {
         let target_id = format!("target-{target_number}");
         let session_id = format!("session-{session_number}");
         let info = Arc::new(parking_lot::Mutex::new(TargetInfoSnapshot::default()));
-        let actor = TargetActor::spawn(
-            String::new(),
-            Some(url.to_string()),
-            format!("frame-{target_number}"),
-            self.stealth,
-            self.profile.clone(),
-            self.options.clone(),
-            Arc::clone(&info),
-        )
+        let actor = TargetActor::spawn(TargetSpec {
+            html: String::new(),
+            initial_url: Some(url.to_string()),
+            frame_id: format!("frame-{target_number}"),
+            stealth: self.stealth,
+            profile: self.profile.clone(),
+            options: self.options.clone(),
+            info: Arc::clone(&info),
+            broker: Arc::clone(&self.broker),
+        })
         .await?;
 
         self.targets.push(TargetState {
@@ -743,9 +784,9 @@ impl BrowserConnection {
             session_id,
             browser_context_id: browser_context_id.unwrap_or_else(|| self.default_context()),
             info,
-            actor,
+            actor: Arc::new(actor),
             attached: false,
-            event_session: None,
+            event_session: Arc::new(parking_lot::Mutex::new(None)),
         });
         let index = self.targets.len() - 1;
         let created = CdpEvent::new(
@@ -808,7 +849,7 @@ impl BrowserConnection {
                 if self.auto_attach {
                     for index in 0..self.targets.len() {
                         self.targets[index].attached = true;
-                        self.targets[index].event_session =
+                        *self.targets[index].event_session.lock() =
                             Some(self.targets[index].session_id.clone());
                         events.push(self.attached_event(index));
                     }
@@ -827,7 +868,8 @@ impl BrowserConnection {
                     ));
                 };
                 self.targets[index].attached = true;
-                self.targets[index].event_session = Some(self.targets[index].session_id.clone());
+                *self.targets[index].event_session.lock() =
+                    Some(self.targets[index].session_id.clone());
                 let session_id = self.targets[index].session_id.clone();
                 events.push(self.attached_event(index));
                 Some((ok(serde_json::json!({ "sessionId": session_id })), events))
@@ -841,7 +883,7 @@ impl BrowserConnection {
                     self.session_index(params.get("sessionId").and_then(|value| value.as_str()))
                 {
                     self.targets[index].attached = false;
-                    self.targets[index].event_session = None;
+                    *self.targets[index].event_session.lock() = None;
                 }
                 Some((ok(serde_json::json!({})), events))
             }
@@ -860,7 +902,7 @@ impl BrowserConnection {
                         if self.auto_attach {
                             let index = self.targets.len() - 1;
                             self.targets[index].attached = true;
-                            self.targets[index].event_session =
+                            *self.targets[index].event_session.lock() =
                                 Some(self.targets[index].session_id.clone());
                             events.push(self.attached_event(index));
                         }
@@ -922,16 +964,14 @@ impl BrowserConnection {
         }
     }
 
-    async fn dispatch(&mut self, req: &CdpRequest) -> (String, Vec<CdpEvent>) {
-        let index = self.session_index(req.session_id.as_deref()).unwrap_or(0);
-        let target = &mut self.targets[index];
-        let Some((response, mut events)) = target.actor.request(req.clone()).await else {
+    async fn dispatch_handle(handle: TargetHandle, req: CdpRequest) -> (String, Vec<CdpEvent>) {
+        let Some((response, mut events)) = handle.actor.request(req.clone()).await else {
             return (
                 to_json(&CdpError::internal(req.id, "target actor is unavailable")),
                 Vec::new(),
             );
         };
-        if let Some(session_id) = target.event_session.clone() {
+        if let Some(session_id) = handle.event_session.lock().clone() {
             for event in &mut events {
                 if event.session_id.is_none() {
                     event.session_id = Some(session_id.clone());
@@ -981,45 +1021,79 @@ async fn handle_ws_connection(
     options: ServerOptions,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut connection = BrowserConnection::new(html, stealth, profile, options).await?;
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let broker = Arc::new(FetchBroker::new(event_tx));
+    let mut connection =
+        BrowserConnection::new(html, stealth, profile, options, Arc::clone(&broker)).await?;
+    let (completion_tx, mut completion_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, Vec<CdpEvent>)>();
 
     loop {
-        let frame = tokio::select! {
-            frame = ws.next() => frame,
-            () = wait_for_shutdown(&mut shutdown_rx) => break,
-        };
-        let Some(frame) = frame else { break };
-        match frame.opcode() {
-            OpCode::Text => {
+        tokio::select! {
+            frame = ws.next() => {
+                let Some(frame) = frame else { break };
+                if frame.opcode() == OpCode::Close {
+                    break;
+                }
+                if frame.opcode() != OpCode::Text {
+                    continue;
+                }
                 let text = frame.as_str()?;
                 let req: CdpRequest = match serde_json::from_str(text) {
-                    Ok(r) => r,
-                    Err(e) => {
+                    Ok(request) => request,
+                    Err(error) => {
                         let err_msg = format!(
                             r#"{{"error":{{"code":-32700,"message":"Parse error: {}"}}}}"#,
-                            e.to_string().replace('"', "'")
+                            error.to_string().replace('"', "'")
                         );
                         ws.send(Frame::text(err_msg)).await?;
                         continue;
                     }
                 };
 
-                let (response, events) = if req.method.starts_with("Target.") {
-                    match connection.handle_target(&req).await {
-                        Some(result) => result,
-                        None => connection.dispatch(&req).await,
+                if req.method.starts_with("Fetch.") {
+                    let (response, events) = broker.handle_command(&req).await;
+                    for event in events {
+                        ws.send(Frame::text(to_json(&event))).await?;
                     }
-                } else {
-                    connection.dispatch(&req).await
-                };
+                    ws.send(Frame::text(response)).await?;
+                    continue;
+                }
 
+                if req.method.starts_with("Target.") {
+                    if let Some(result) = connection.handle_target(&req).await {
+                        let (response, events) = result;
+                        for event in events {
+                            ws.send(Frame::text(to_json(&event))).await?;
+                        }
+                        ws.send(Frame::text(response)).await?;
+                        continue;
+                    }
+                }
+
+                let Some(handle) = connection.handle_for_session(req.session_id.as_deref()) else {
+                    let error = to_json(&CdpError::internal(req.id, "unknown session id"));
+                    ws.send(Frame::text(error)).await?;
+                    continue;
+                };
+                let completion_tx = completion_tx.clone();
+                tokio::spawn(async move {
+                    let result = BrowserConnection::dispatch_handle(handle, req).await;
+                    let _ = completion_tx.send(result);
+                });
+            }
+            Some((response, events)) = completion_rx.recv() => {
                 for event in events {
                     ws.send(Frame::text(to_json(&event))).await?;
                 }
                 ws.send(Frame::text(response)).await?;
             }
-            OpCode::Close => break,
-            _ => {}
+            Some(event) = event_rx.recv() => {
+                // Asynchronous events (e.g. Fetch.requestPaused) must reach
+                // the client while the originating command is still pending.
+                ws.send(Frame::text(to_json(&event))).await?;
+            }
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
         }
     }
 
