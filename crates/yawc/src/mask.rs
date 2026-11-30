@@ -43,7 +43,7 @@ unsafe fn apply_mask_avx2(buf: &mut [u8], mask: [u8; 4]) {
         __m256i, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_storeu_si256, _mm256_xor_si256,
     };
 
-    let vmask: __m256i = unsafe { _mm256_set1_epi32(i32::from_ne_bytes(mask)) };
+    let vmask: __m256i = _mm256_set1_epi32(i32::from_ne_bytes(mask));
     let ptr = buf.as_mut_ptr();
     let chunks = buf.len() / 32;
     for index in 0..chunks {

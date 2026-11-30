@@ -33,15 +33,16 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
 
+      # RUSTFLAGS enables mold, so install it before any cargo install step.
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev mold
+
       - uses: taiki-e/install-action@v2
         with:
           tool: just,rumdl,cargo-nextest,cargo-workspace-inheritance-check,sccache
 
       - name: Install cargo-sort
         run: cargo install cargo-sort
-
-      - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev mold
 
       - name: Lint
         run: just ci
@@ -91,6 +92,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       RUSTC_WRAPPER: ""
+      # Fuzz crates have no committed lockfile, so a fresh resolve can pick a
+      # dependency published less than two days ago despite the workspace
+      # cooldown policy. Allow it for these isolated graphs only.
+      CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
