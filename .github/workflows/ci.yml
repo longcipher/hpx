@@ -33,20 +33,12 @@ jobs:
       - name: Install the pinned toolchain
         run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
 
-      # Tool installation must not use sccache: cargo install feeds it the
-      # pinned nightly's -Zpolonius=next flags, which the wrapper cannot cache.
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+      - uses: taiki-e/install-action@v2
         with:
           tool: just,rumdl,cargo-nextest,cargo-workspace-inheritance-check,sccache
-        env:
-          RUSTC_WRAPPER: ""
-          CARGO_BUILD_RUSTC_WRAPPER: ""
 
       - name: Install cargo-sort
         run: cargo install cargo-sort
-        env:
-          RUSTC_WRAPPER: ""
-          CARGO_BUILD_RUSTC_WRAPPER: ""
 
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev mold
@@ -64,9 +56,6 @@ jobs:
 
       - name: Install zepter
         run: cargo install zepter --locked
-        env:
-          RUSTC_WRAPPER: ""
-          CARGO_BUILD_RUSTC_WRAPPER: ""
 
       - name: Check feature propagation
         run: just check-feature-propagation
