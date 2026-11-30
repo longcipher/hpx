@@ -39,6 +39,7 @@ impl SpeedLimiter {
     ///
     /// ponytail: identical to `new` — governor's GCRA starts with zero burst
     /// capacity by default, which matches "depleted" behavior.
+    #[cfg(feature = "http")]
     #[must_use]
     pub(crate) fn depleted(bytes_per_second: u64) -> Self {
         Self::new(bytes_per_second)

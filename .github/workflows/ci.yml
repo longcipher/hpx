@@ -39,7 +39,7 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: just,rumdl,cargo-nextest,cargo-workspace-inheritance-check,sccache
+          tool: just,rumdl@0.3.2,cargo-nextest,cargo-workspace-inheritance-check,sccache
 
       - name: Install cargo-sort
         run: cargo install cargo-sort

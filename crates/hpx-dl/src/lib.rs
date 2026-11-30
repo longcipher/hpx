@@ -65,6 +65,7 @@ pub mod error;
 pub mod event;
 pub mod metalink;
 pub mod parse;
+#[cfg(feature = "http")]
 mod persistence;
 pub mod queue;
 #[cfg(feature = "http")]
