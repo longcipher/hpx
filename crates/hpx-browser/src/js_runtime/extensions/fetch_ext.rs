@@ -1,6 +1,6 @@
 //! JS `fetch()` backing ops.
 //!
-//! Requests are issued through the page's [`HttpClient`], built from the
+//! Requests are issued through the page's [`HttpClient`](crate::net::HttpClient), built from the
 //! shared [`FetchState::net_config`], so JS-initiated traffic honors the same
 //! outbound proxy and SSRF policy as navigations and subresource loads.
 

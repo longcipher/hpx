@@ -1,6 +1,6 @@
 //! Small, dependency-free site crawler and sitemap discovery.
 //!
-//! Crawling reuses [`Page`](crate::page::Page) so every page goes through the
+//! Crawling reuses [`Page`] so every page goes through the
 //! same navigation, subresource and challenge pipeline as a normal fetch.
 
 use std::collections::{HashSet, VecDeque};
