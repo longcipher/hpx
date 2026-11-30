@@ -36,6 +36,8 @@
 
 #[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::{
     fmt, io,
     pin::Pin,
@@ -439,6 +441,10 @@ fn is_unsupported_option(error: &io::Error) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "setsockopt takes a raw pointer to the option value"
+)]
 fn set_socket_option(
     fd: std::os::fd::BorrowedFd<'_>,
     level: i32,
