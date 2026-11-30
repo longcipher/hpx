@@ -85,7 +85,8 @@ Fuzz crates pin their own dependency versions rather than using
 ### Requirements and gotchas
 
 - **Nightly + `cargo-fuzz`** (`taiki-e/install-action` in CI).
-- **`libxml2` must be installed.** libFuzzer uses `llvm-symbolizer` to render
+- **`libxml2-dev` must be installed** (the `libxml2` runtime package was
+  renamed in Ubuntu 26.04). libFuzzer uses `llvm-symbolizer` to render
   stack traces; if it cannot start, the target dies with `SIGPIPE` *before
   fuzzing a single input*, which looks like a crash but is not one. The `fuzz`
   CI job installs it.

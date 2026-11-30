@@ -35,7 +35,12 @@ jobs:
 
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
-          tool: just,rumdl,cargo-nextest,cargo-workspace-inheritance-check,sccache
+          tool: just,cargo-nextest,sccache
+
+      # These crates have no install-action manifest; install them directly
+      # instead of relying on the action's cargo-binstall fallback.
+      - name: Install lint tools
+        run: cargo install --locked rumdl cargo-workspace-inheritance-check
 
       - name: Install cargo-sort
         run: cargo install cargo-sort
@@ -109,7 +114,7 @@ jobs:
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfreetype-dev libfontconfig1-dev libxml2
+          sudo apt-get install -y libfreetype-dev libfontconfig1-dev libxml2-dev
 
       - name: Build fuzz targets
         run: just fuzz-build
