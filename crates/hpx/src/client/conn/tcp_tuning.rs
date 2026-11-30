@@ -436,7 +436,7 @@ fn record_option(first_error: &mut Option<io::Error>, result: io::Result<()>) {
 fn is_unsupported_option(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::ENOPROTOOPT) | Some(libc::EOPNOTSUPP)
+        Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP)
     )
 }
 
