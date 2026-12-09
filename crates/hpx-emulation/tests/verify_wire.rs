@@ -141,6 +141,7 @@ fn http2_fingerprint(kind: Emulation) -> Http2Signature {
             PseudoId::Path => ":path",
             PseudoId::Protocol => ":protocol",
             PseudoId::Status => ":status",
+            other => panic!("profile pins an unknown pseudo-header id: {other:?}"),
         })
         .collect();
 

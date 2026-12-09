@@ -369,14 +369,15 @@ async fn json_array_whitespace_only_array_yields_no_items() {
 }
 
 #[tokio::test]
-async fn json_array_missing_closing_bracket_drops_unterminated_tail() {
-    // The final object never closes, so it must not be emitted. The items
-    // before it are still valid and must survive.
+async fn json_array_missing_closing_bracket_is_a_codec_error() {
+    // The final object never closes: the stream is truncated, not clean.
+    // Items before the truncation still surface, and the EOF handler reports
+    // an error.
     let server = ChunkedServer::serve(
         br#"[{"name":"alice","value":1},{"name":"truncated""#,
         "application/json",
     );
-    let items: Vec<Item> = collect_ok(
+    let (items, errs) = partition_stream::<_, Item>(
         support::get_ok(&server.url("/t"))
             .await
             .json_array_stream(1024),
@@ -389,20 +390,28 @@ async fn json_array_missing_closing_bracket_drops_unterminated_tail() {
             value: 1
         }]
     );
+    assert!(
+        errs.contains(&StreamBodyKind::CodecError),
+        "expected a codec error for the unterminated tail, got {errs:?}"
+    );
 }
 
 #[tokio::test]
-async fn json_array_trailing_primitive_flushed_at_eof() {
-    // `42` has no trailing comma or bracket, so it is only emitted when the
-    // stream reaches EOF.
+async fn json_array_trailing_primitive_without_bracket_is_a_codec_error() {
+    // `42` has no trailing comma or bracket, so the payload is truncated and
+    // must not be accepted as a complete element.
     let server = ChunkedServer::serve(b"[1, 2, 42", "application/json");
-    let items: Vec<i64> = collect_ok(
+    let (items, errs) = partition_stream::<_, i64>(
         support::get_ok(&server.url("/p"))
             .await
             .json_array_stream(64),
     )
     .await;
-    assert_eq!(items, vec![1, 2, 42]);
+    assert_eq!(items, vec![1, 2]);
+    assert!(
+        errs.contains(&StreamBodyKind::CodecError),
+        "expected a codec error for the missing closing bracket, got {errs:?}"
+    );
 }
 
 #[tokio::test]

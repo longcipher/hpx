@@ -550,9 +550,13 @@ impl Dom {
         if self.inner.get_node(id.to_blitz()).is_none() {
             return;
         }
-        self.inner
-            .mutate()
-            .set_attribute(id.to_blitz(), QualName::new(name).to_h5(), value);
+        // HTML attributes have no namespace; using `ns!(html)` here appends a
+        // second attribute instead of replacing the parsed one.
+        self.inner.mutate().set_attribute(
+            id.to_blitz(),
+            H5QualName::new(None, ns!(), name.into()),
+            value,
+        );
     }
 
     /// Remove an attribute through blitz-dom's mutator.
@@ -562,7 +566,7 @@ impl Dom {
         }
         self.inner
             .mutate()
-            .clear_attribute(id.to_blitz(), QualName::new(name).to_h5());
+            .clear_attribute(id.to_blitz(), H5QualName::new(None, ns!(), name.into()));
     }
 
     /// Replace a node's children with parsed HTML.
@@ -1273,5 +1277,155 @@ mod tests {
         assert_eq!(dom.children(outer), vec![inner]);
         assert_eq!(dom.children(inner), vec![leaf]);
         assert_eq!(dom.node_ref(leaf).parent(), Some(inner));
+    }
+    #[test]
+    fn dom_node_kinds_attributes_and_queries() {
+        let mut dom = Dom::new();
+        let doc = dom.document();
+        let root = dom.create_element(QualName::new("div"), vec![]);
+        dom.append_child(doc, root);
+
+        let text = dom.create_text("hello".to_string());
+        let comment = dom.create_comment("note".to_string());
+        let fragment = dom.create_document_fragment();
+        let shadow = dom.create_shadow_root(root, ShadowRootMode::Open);
+        let pi = dom.allocate_pi("target".to_string(), "data".to_string());
+        let doctype = dom.create_doctype("html".to_string(), String::new(), String::new());
+        for node in [text, comment, fragment, shadow, pi, doctype] {
+            assert!(dom.get(node).is_some());
+        }
+
+        dom.append_child(root, text);
+        dom.append_child(root, comment);
+        assert!(dom.node_ref(root).is_element());
+        assert_eq!(dom.node_ref(root).tag_name(), Some("div"));
+        assert!(dom.node_ref(text).is_text());
+        assert_eq!(dom.node_ref(text).text(), Some("hello"));
+        assert!(dom.node_ref(comment).is_comment());
+        assert!(dom.node_ref(doc).is_document());
+        assert_eq!(dom.node_ref(root).node_type(), 1);
+        assert_eq!(dom.node_ref(text).node_type(), 3);
+        assert_eq!(dom.node_ref(comment).node_type(), 8);
+        assert_eq!(dom.node_ref(doc).node_type(), 9);
+
+        dom.set_attribute(root, "id", "root");
+        dom.set_attribute(root, "class", "a b");
+        assert_eq!(dom.node_ref(root).get_attr("id"), Some("root"));
+        assert!(dom.node_ref(root).has_class("a"));
+        assert!(!dom.node_ref(root).has_class("z"));
+        dom.remove_attribute(root, "class");
+        assert_eq!(dom.node_ref(root).get_attr("class"), None);
+
+        let child = dom.create_element(QualName::new("span"), vec![]);
+        dom.append_child(root, child);
+        assert_eq!(dom.node_ref(child).parent(), Some(root));
+        assert_eq!(dom.node_ref(root).first_child(), Some(text));
+        assert_eq!(dom.node_ref(text).next_sibling(), Some(comment));
+        assert_eq!(dom.children(root), vec![text, comment, child]);
+        assert_eq!(dom.child_elements(root), vec![child]);
+
+        assert_eq!(dom.get_element_by_id("root"), Some(root));
+        assert_eq!(dom.get_elements_by_tag_name(doc, "span"), vec![child]);
+        dom.set_attribute(child, "class", "x y");
+        assert_eq!(dom.get_elements_by_class_name(doc, "x"), vec![child]);
+
+        assert!(dom.query_selector(root, "span").expect("query").is_some());
+        assert!(
+            dom.query_selector(root, ".missing")
+                .expect("query")
+                .is_none()
+        );
+        assert_eq!(
+            dom.query_selector_all(doc, "div, span")
+                .expect("query all")
+                .len(),
+            2
+        );
+        assert!(dom.matches_selector(child, "span").expect("matches"));
+        assert!(!dom.matches_selector(child, "div").expect("matches"));
+
+        assert_eq!(dom.text_content(root), "hello");
+        dom.set_text_content(root, "replaced");
+        assert_eq!(dom.text_content(root), "replaced");
+        assert!(dom.serialize_html(root).contains("div"));
+        assert!(dom.serialize_inner_html(root).contains("replaced"));
+
+        let outer = dom.node_ref(root);
+        assert_eq!(outer.node_type(), 1);
+        assert!(outer.is_element());
+        assert_eq!(outer.id(), root);
+
+        let element = DomElement::new(&dom, root).expect("dom element");
+        assert_eq!(element.node_id(), root);
+        assert_eq!(element.local_name(), "div");
+        assert_eq!(element.id(), Some("root"));
+        assert!(!element.has_class("missing"));
+        assert!(element.has_attribute("id"));
+        assert_eq!(element.attr("id"), Some("root"));
+        assert!(format!("{element:?}").contains("div"));
+        assert!(DomElement::new(&dom, text).is_none());
+        assert!(format!("{:?}", dom).contains("Dom"));
+    }
+
+    #[test]
+    fn dom_mutation_reparent_remove_and_merge() {
+        let mut dom = Dom::new();
+        let doc = dom.document();
+        let a = dom.create_element(QualName::new("div"), vec![]);
+        let b = dom.create_element(QualName::new("section"), vec![]);
+        let c = dom.create_element(QualName::new("p"), vec![]);
+        dom.append_child(doc, a);
+        dom.append_child(a, b);
+        dom.append_child(a, c);
+
+        dom.insert_before(a, c, b);
+        assert_eq!(dom.children(a), vec![c, b]);
+
+        dom.detach(c);
+        assert_eq!(dom.node_ref(c).parent(), None);
+        dom.append_child(b, c);
+        assert_eq!(dom.node_ref(c).parent(), Some(b));
+
+        dom.reparent_children(b, a);
+        assert!(dom.children(a).contains(&c));
+        assert_eq!(dom.node_ref(c).parent(), Some(a));
+        assert!(dom.children(b).is_empty());
+        dom.remove(c);
+        assert!(!dom.children(a).contains(&c));
+
+        let mut source = Dom::new();
+        let source_root = source.create_element(QualName::new("article"), vec![]);
+        let source_child = source.create_text("merged".to_string());
+        source.append_child(source_root, source_child);
+        let merged = dom.merge_subtree(&source, source_root);
+        assert_eq!(dom.text_content(merged), "merged");
+        assert_eq!(dom.node_type(merged), 1);
+    }
+
+    #[test]
+    fn dom_inner_html_scripts_and_stylesheets() {
+        let mut dom = Dom::new();
+        let doc = dom.document();
+        let html = dom.create_element(QualName::new("html"), vec![]);
+        let head = dom.create_element(QualName::new("head"), vec![]);
+        let body = dom.create_element(QualName::new("body"), vec![]);
+        dom.append_child(doc, html);
+        dom.append_child(html, head);
+        dom.append_child(html, body);
+
+        // Exercise the mutation path even when the parser produces no nodes.
+        dom.set_inner_html(body, "<h1 id=\"h\">Title</h1>");
+
+        let script = dom.create_element(QualName::new("script"), vec![]);
+        let script_text = dom.create_text("globalThis.x=1".to_string());
+        dom.append_child(script, script_text);
+        dom.append_child(head, script);
+        let scripts = dom.collect_inline_scripts();
+        assert!(scripts.iter().any(|script| script.contains("globalThis.x")));
+
+        let before = dom.len();
+        dom.inject_stylesheets(&["body{margin:0}".to_string()]);
+        assert!(dom.len() > before);
+        assert!(dom.serialize_html(head).contains("script"));
     }
 }

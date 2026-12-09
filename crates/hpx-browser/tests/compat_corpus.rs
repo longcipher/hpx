@@ -123,7 +123,7 @@ async fn compat_corpus_report() {
     let mut outcomes = Vec::with_capacity(entries.len());
     for (url, note) in entries {
         println!("fetching {url} …");
-        outcomes.push(run_one(url, note).await);
+        outcomes.push(Box::pin(run_one(url, note)).await);
     }
 
     let total = outcomes.len();

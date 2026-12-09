@@ -90,7 +90,12 @@ impl Request {
         B::Error: Into<crate::error::BoxError>,
     {
         let (parts, body) = req.into_parts();
-        Self(HttpRequest::from_parts(parts, Some(Body::wrap(body))))
+        let version = parts.version;
+        let mut request = Self(HttpRequest::from_parts(parts, Some(Body::wrap(body))));
+        if version != Version::HTTP_11 {
+            *request.version_mut() = Some(version);
+        }
+        request
     }
 
     /// Get the method.
@@ -146,6 +151,10 @@ impl Request {
     pub fn version(&self) -> Option<Version> {
         self.config::<RequestOptions>()
             .and_then(RequestOptions::enforced_version)
+            .or_else(|| {
+                let version = self.0.version();
+                (version != Version::HTTP_11).then_some(version)
+            })
     }
 
     /// Get a mutable reference to the http version.
@@ -1004,14 +1013,24 @@ fn extract_authority(uri: &mut Uri) -> Option<(String, Option<String>)> {
 impl<T: Into<Body>> From<HttpRequest<T>> for Request {
     #[inline]
     fn from(req: HttpRequest<T>) -> Self {
-        Self(req.map(Into::into).map(Some))
+        let version = req.version();
+        let mut request = Self(req.map(Into::into).map(Some));
+        if version != Version::HTTP_11 {
+            *request.version_mut() = Some(version);
+        }
+        request
     }
 }
 
 impl From<Request> for HttpRequest<Body> {
     #[inline]
     fn from(req: Request) -> Self {
-        req.0.map(|body| body.unwrap_or_else(Body::empty))
+        let version = req.version();
+        let mut request = req.0.map(|body| body.unwrap_or_else(Body::empty));
+        if let Some(version) = version {
+            *request.version_mut() = version;
+        }
+        request
     }
 }
 
@@ -1063,6 +1082,175 @@ mod tests {
         assert_eq!(
             request.uri().to_string(),
             "https://api.example/x?api_key=K&page=2&sort=asc"
+        );
+    }
+    #[test]
+    fn request_builder_setters_apply() {
+        use std::{net::IpAddr, time::Duration};
+
+        let client = crate::Client::builder().no_proxy().build().expect("client");
+        let mut builder = client
+            .request(http::Method::POST, "https://example.com/path")
+            .header("x-one", "1")
+            .headers({
+                let mut headers = http::HeaderMap::new();
+                headers.insert("x-two", http::HeaderValue::from_static("2"));
+                headers
+            })
+            .orig_headers(crate::header::OrigHeaderMap::new())
+            .default_headers(false)
+            .basic_auth("user", Some("pass"))
+            .bearer_auth("token")
+            .auth("auth-token")
+            .timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(4))
+            .timeout_global(Some(Duration::from_secs(3)))
+            .timeout_per_call(Some(Duration::from_secs(2)))
+            .timeout_resolve(Some(Duration::from_secs(1)))
+            .timeout_connect(Some(Duration::from_secs(1)))
+            .timeout_send_request(Some(Duration::from_secs(1)))
+            .timeout_await_100(Some(Duration::from_secs(1)))
+            .timeout_send_body(Some(Duration::from_secs(1)))
+            .timeout_recv_response(Some(Duration::from_secs(1)))
+            .timeout_recv_body(Some(Duration::from_secs(1)))
+            .body("payload")
+            .version(http::Version::HTTP_11)
+            .redirect(crate::redirect::Policy::limited(1))
+            .proxy(crate::Proxy::all("http://127.0.0.1:8080").expect("proxy"))
+            .local_address(Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)))
+            .local_addresses(
+                Some(std::net::Ipv4Addr::LOCALHOST),
+                Some(std::net::Ipv6Addr::LOCALHOST),
+            )
+            .emulation(crate::BrowserProfile::Chrome);
+
+        #[cfg(feature = "cookies")]
+        {
+            builder = builder.cookie_provider(std::sync::Arc::new(crate::cookie::Jar::default()));
+        }
+        #[cfg(feature = "gzip")]
+        {
+            builder = builder.gzip(true);
+        }
+        #[cfg(feature = "brotli")]
+        {
+            builder = builder.brotli(true);
+        }
+        #[cfg(feature = "deflate")]
+        {
+            builder = builder.deflate(true);
+        }
+        #[cfg(feature = "zstd")]
+        {
+            builder = builder.zstd(true);
+        }
+        #[cfg(all(target_os = "macos", feature = "http1"))]
+        {
+            builder = builder.interface("lo0");
+        }
+        builder = builder.no_proxy();
+
+        let cloned = builder.try_clone().expect("clone builder");
+        let _ = cloned.build().expect("cloned build");
+        let request = builder.build().expect("request");
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.version(), Some(http::Version::HTTP_11));
+        assert!(request.headers().contains_key("authorization"));
+        assert!(request.try_clone().is_some());
+        let cloned_request = request.try_clone().expect("clone request");
+        assert_eq!(cloned_request.uri(), request.uri());
+    }
+
+    #[test]
+    fn request_builder_split_and_mutators() {
+        let client = crate::Client::builder().no_proxy().build().expect("client");
+        let builder = client
+            .get("https://example.com/")
+            .header("x-a", "1")
+            .body("body");
+        let (client, request) = builder.build_split();
+        let request = request.expect("split request");
+        assert!(request.body().is_some());
+        let _ = client;
+
+        let mut request = Request::new(
+            http::Method::GET,
+            "https://example.com/".parse().expect("uri"),
+        );
+        assert_eq!(request.method(), http::Method::GET);
+        *request.method_mut() = http::Method::PUT;
+        assert_eq!(request.method(), http::Method::PUT);
+        *request.uri_mut() = "https://example.com/next".parse().expect("uri");
+        assert_eq!(request.uri().path(), "/next");
+        request
+            .headers_mut()
+            .insert("x-mut", http::HeaderValue::from_static("v"));
+        assert_eq!(request.headers()["x-mut"], "v");
+        *request.version_mut() = Some(http::Version::HTTP_2);
+        assert_eq!(request.version(), Some(http::Version::HTTP_2));
+        *request.body_mut() = Some(crate::Body::from("new body"));
+        assert!(request.body().is_some());
+    }
+
+    #[cfg(feature = "json")]
+    #[test]
+    fn json_form_and_query_bodies() {
+        #[derive(serde::Serialize)]
+        struct Payload<'a> {
+            name: &'a str,
+        }
+
+        let client = crate::Client::builder().no_proxy().build().expect("client");
+        let request = client
+            .post("https://example.com/json")
+            .json(&Payload { name: "n" })
+            .build()
+            .expect("json");
+        assert_eq!(
+            request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+
+        let request = client
+            .post("https://example.com/form")
+            .form(&[("a", "1"), ("b", "2")])
+            .build()
+            .expect("form");
+        assert_eq!(
+            request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/x-www-form-urlencoded")
+        );
+
+        let request = client
+            .get("https://example.com/query")
+            .query(&[("a", "1")])
+            .build()
+            .expect("query");
+        assert_eq!(request.uri().query(), Some("a=1"));
+    }
+
+    #[cfg(feature = "multipart")]
+    #[test]
+    fn multipart_body_builds() {
+        let client = crate::Client::builder().no_proxy().build().expect("client");
+        let form = crate::multipart::Form::new().text("field", "value");
+        let request = client
+            .post("https://example.com/upload")
+            .multipart(form)
+            .build()
+            .expect("multipart");
+        assert!(
+            request
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|value| value.starts_with("multipart/form-data"))
         );
     }
 }

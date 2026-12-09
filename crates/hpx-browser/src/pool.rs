@@ -137,8 +137,8 @@ mod tests {
     #[tokio::test]
     async fn pool_acquire_creates_page() {
         let pool = PagePool::new(4);
-        let page = pool.acquire(None).await;
-        assert!(page.is_ok());
+        let page = pool.acquire(None).await.expect("page");
+        assert_eq!(page.url(), "about:blank");
     }
 
     #[tokio::test]
@@ -146,8 +146,8 @@ mod tests {
         let pool = PagePool::new(4);
         let page = pool.acquire(None).await.unwrap();
         drop(page);
-        let page2 = pool.acquire(None).await;
-        assert!(page2.is_ok());
+        let page2 = pool.acquire(None).await.expect("page");
+        assert_eq!(page2.url(), "about:blank");
     }
 
     #[tokio::test]

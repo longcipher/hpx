@@ -502,4 +502,154 @@ mod tests {
         let auth = AuthMethod::api_key("X-API-KEY", "key123");
         assert!(matches!(auth, AuthMethod::ApiKey { .. }));
     }
+    #[test]
+    fn static_bearer_api_key_and_custom_apply_headers() {
+        let mut req = Request::new(Body::empty());
+        apply_auth(&AuthMethod::bearer("static-token"), &mut req).expect("bearer");
+        assert_eq!(
+            req.headers()[http::header::AUTHORIZATION],
+            "Bearer static-token"
+        );
+
+        let mut req = Request::new(Body::empty());
+        apply_auth(
+            &AuthMethod::api_key_with_name(HeaderName::from_static("x-api-key"), "secret"),
+            &mut req,
+        )
+        .expect("api key");
+        assert_eq!(req.headers()["x-api-key"], "secret");
+
+        let mut req = Request::new(Body::empty());
+        apply_auth(
+            &AuthMethod::custom(|headers| {
+                headers.insert("x-custom", HeaderValue::from_static("yes"));
+                Ok(())
+            }),
+            &mut req,
+        )
+        .expect("custom");
+        assert_eq!(req.headers()["x-custom"], "yes");
+
+        let mut req = Request::new(Body::empty());
+        let err = apply_auth(
+            &AuthMethod::custom(|_| Err(Error::builder("custom failed"))),
+            &mut req,
+        )
+        .expect_err("custom error");
+        assert!(err.to_string().contains("custom failed"));
+
+        let mut req = Request::new(Body::empty());
+        let err = apply_auth(
+            &AuthMethod::ApiKey {
+                header_name: HeaderName::from_static("x-api-key"),
+                header_value: "bad\nvalue".to_string(),
+            },
+            &mut req,
+        )
+        .expect_err("invalid header value");
+        assert!(err.is_builder());
+
+        let mut req = Request::new(Body::empty());
+        let provider = Arc::new(CountingProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let err = apply_auth(&AuthMethod::bearer_provider(provider), &mut req)
+            .expect_err("provider is async");
+        assert!(err.is_builder());
+
+        assert!(AuthMethod::try_api_key(HeaderName::from_static("x-key"), "v").is_some());
+        assert!(AuthMethod::try_api_key("x-key", "v").is_some());
+        assert!(AuthMethod::try_api_key("bad header", "v").is_none());
+        assert!(format!("{:?}", AuthMethod::bearer("x")).contains("Bearer"));
+        assert!(format!("{:?}", AuthMethod::api_key("x-key", "v")).contains("ApiKey"));
+        assert!(format!("{:?}", AuthMethod::custom(|_| Ok(()))).contains("Custom"));
+        assert!(
+            format!(
+                "{:?}",
+                AuthMethod::bearer_provider(Arc::new(CountingProvider {
+                    calls: Arc::new(AtomicUsize::new(0))
+                }))
+            )
+            .contains("BearerProvider")
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_service_applies_static_api_key_and_custom_methods() {
+        for auth in [
+            AuthMethod::bearer("token"),
+            AuthMethod::api_key("x-api-key", "key"),
+            AuthMethod::custom(|headers| {
+                headers.insert("x-custom", HeaderValue::from_static("1"));
+                Ok(())
+            }),
+        ] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut service = AuthLayer::new(auth).layer(RecordingService { seen });
+            service.call(Request::new(Body::empty())).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_service_surfaces_provider_errors() {
+        struct FailingProvider;
+        #[async_trait::async_trait]
+        impl BearerTokenProvider for FailingProvider {
+            async fn get_token(&self) -> Result<Token, Error> {
+                Err(Error::builder("refresh failed"))
+            }
+        }
+        let mut service = AuthLayer::new(AuthMethod::bearer_provider(Arc::new(FailingProvider)))
+            .layer(RecordingService {
+                seen: Arc::new(Mutex::new(Vec::new())),
+            });
+        let err = service
+            .call(Request::new(Body::empty()))
+            .await
+            .expect_err("provider error");
+        assert!(err.to_string().contains("refresh failed"));
+    }
+
+    #[tokio::test]
+    async fn cached_provider_reuses_valid_tokens_and_refreshes_expired_ones() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_refresh = calls.clone();
+        let provider = cached_token_provider(move || {
+            let calls = calls_for_refresh.clone();
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Token::permanent("cached"))
+            }
+        });
+        assert_eq!(provider.get_token().await.expect("first").value, "cached");
+        assert_eq!(provider.get_token().await.expect("second").value, "cached");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(format!("{provider:?}").contains("CachedTokenProvider"));
+
+        let expiring = Arc::new(AtomicUsize::new(0));
+        let expiring_for_refresh = expiring.clone();
+        let provider = CachedTokenProvider::new(move || {
+            let expiring = expiring_for_refresh.clone();
+            async move {
+                expiring.fetch_add(1, Ordering::SeqCst);
+                Ok(Token::with_ttl("short", Duration::from_millis(1)))
+            }
+        });
+        assert_eq!(provider.get_token().await.expect("first").value, "short");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(provider.get_token().await.expect("second").value, "short");
+        assert_eq!(expiring.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn token_with_absolute_expiration() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let valid = Token::with_expires_at_secs("v", now + 3600);
+        assert!(!valid.is_expired());
+        let expired = Token::with_expires_at_secs("v", now.saturating_sub(1));
+        assert!(expired.is_expired());
+    }
 }

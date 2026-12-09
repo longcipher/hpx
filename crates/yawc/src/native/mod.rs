@@ -1667,11 +1667,30 @@ fn verify(
         return Err(WebSocketError::InvalidSecWebSocketAccept);
     }
 
-    let extensions = headers
+    let extensions = match headers
         .get(header::SEC_WEBSOCKET_EXTENSIONS)
         .and_then(|h| h.to_str().ok())
-        .map(WebSocketExtensions::from_str)
-        .and_then(std::result::Result::ok);
+    {
+        Some(value) => {
+            let offered = options
+                .compression
+                .as_ref()
+                .ok_or(WebSocketError::InvalidExtensions)?;
+            let offered = WebSocketExtensions::from(offered);
+            let parsed = WebSocketExtensions::from_str(value)
+                .map_err(|_| WebSocketError::InvalidExtensions)?;
+            // A server MUST NOT select an extension or parameter the client
+            // did not offer (RFC 6455 §4.1, RFC 7692 §7).
+            if parsed.server_max_window_bits.is_some() && offered.server_max_window_bits.is_none() {
+                return Err(WebSocketError::InvalidExtensions);
+            }
+            if parsed.client_max_window_bits.is_some() && offered.client_max_window_bits.is_none() {
+                return Err(WebSocketError::InvalidExtensions);
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
 
     // RFC 6455 §4.1: the server may select one of the offered subprotocols.
     // A server that selects a protocol the client did not offer must fail

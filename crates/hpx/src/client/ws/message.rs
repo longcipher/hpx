@@ -363,3 +363,220 @@ impl From<Message> for Vec<u8> {
         msg.into_data().to_vec()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn utf8_bytes_conversions() {
+        let value = Utf8Bytes::from_static("hello");
+        assert_eq!(value.as_str(), "hello");
+        assert_eq!(value.len(), 5);
+        assert_eq!(value.to_string(), "hello");
+        assert_eq!(value, "hello");
+        assert_eq!(value, "hello".to_string());
+
+        let from_string = Utf8Bytes::from(String::from("owned"));
+        assert_eq!(from_string.as_str(), "owned");
+        let by_ref = Utf8Bytes::from(&String::from("borrowed"));
+        assert_eq!(by_ref.as_str(), "borrowed");
+        let from_str: Utf8Bytes = "slice".into();
+        assert_eq!(from_str.as_str(), "slice");
+
+        let from_bytes = Utf8Bytes::try_from(Bytes::from_static(b"bytes")).expect("bytes");
+        assert_eq!(from_bytes.as_str(), "bytes");
+        assert!(Utf8Bytes::try_from(Bytes::from_static(&[0xff])).is_err());
+
+        let from_vec = Utf8Bytes::try_from(b"vector".to_vec()).expect("vector");
+        assert_eq!(from_vec.as_str(), "vector");
+        assert!(Utf8Bytes::try_from(vec![0xff]).is_err());
+
+        let raw: Bytes = Utf8Bytes::from_static("out").into();
+        assert_eq!(raw, Bytes::from_static(b"out"));
+
+        assert_eq!(Utf8Bytes::default(), "");
+    }
+
+    #[test]
+    fn close_code_conversions_and_constants() {
+        assert_eq!(u16::from(CloseCode::NORMAL), 1000);
+        assert_eq!(u16::from(CloseCode::AWAY), 1001);
+        assert_eq!(u16::from(CloseCode::PROTOCOL), 1002);
+        assert_eq!(u16::from(CloseCode::UNSUPPORTED), 1003);
+        assert_eq!(u16::from(CloseCode::STATUS), 1005);
+        assert_eq!(u16::from(CloseCode::ABNORMAL), 1006);
+        assert_eq!(u16::from(CloseCode::INVALID), 1007);
+        assert_eq!(u16::from(CloseCode::POLICY), 1008);
+        assert_eq!(u16::from(CloseCode::SIZE), 1009);
+        assert_eq!(u16::from(CloseCode::EXTENSION), 1010);
+        assert_eq!(u16::from(CloseCode::ERROR), 1011);
+        assert_eq!(u16::from(CloseCode::RESTART), 1012);
+        assert_eq!(u16::from(CloseCode::AGAIN), 1013);
+        assert_eq!(CloseCode::from(4321), CloseCode(4321));
+    }
+
+    #[test]
+    fn message_lengths_and_empty_flags() {
+        assert_eq!(Message::text("héllo").len(), 6);
+        assert!(!Message::text("x").is_empty());
+        assert!(Message::text("").is_empty());
+        assert_eq!(Message::binary(Bytes::from_static(b"abc")).len(), 3);
+        assert_eq!(Message::ping(Bytes::from_static(b"ab")).len(), 2);
+        assert_eq!(Message::pong(Bytes::from_static(b"a")).len(), 1);
+        assert_eq!(Message::close(None).len(), 0);
+        let frame = CloseFrame {
+            code: CloseCode::NORMAL,
+            reason: Utf8Bytes::from_static("bye"),
+        };
+        assert_eq!(Message::Close(Some(frame)).len(), 3);
+    }
+
+    #[test]
+    fn message_into_data_covers_all_variants() {
+        assert_eq!(Message::text("abc").into_data(), Bytes::from_static(b"abc"));
+        assert_eq!(
+            Message::binary(Bytes::from_static(b"bin")).into_data(),
+            Bytes::from_static(b"bin")
+        );
+        assert_eq!(
+            Message::ping(Bytes::from_static(b"ping")).into_data(),
+            Bytes::from_static(b"ping")
+        );
+        assert_eq!(
+            Message::pong(Bytes::from_static(b"pong")).into_data(),
+            Bytes::from_static(b"pong")
+        );
+        assert_eq!(Message::close(None).into_data(), Bytes::new());
+        let frame = CloseFrame {
+            code: CloseCode::AWAY,
+            reason: Utf8Bytes::from_static("reason"),
+        };
+        assert_eq!(
+            Message::Close(Some(frame)).into_data(),
+            Bytes::from_static(b"reason")
+        );
+    }
+
+    #[test]
+    fn message_into_text_covers_all_variants() {
+        assert_eq!(
+            Message::text("text").into_text().expect("text").as_str(),
+            "text"
+        );
+        assert_eq!(
+            Message::binary(Bytes::from_static(b"utf8"))
+                .into_text()
+                .expect("binary")
+                .as_str(),
+            "utf8"
+        );
+        assert!(
+            Message::binary(Bytes::from_static(&[0xff]))
+                .into_text()
+                .is_err()
+        );
+        assert!(
+            Message::ping(Bytes::from_static(&[0xff]))
+                .into_text()
+                .is_err()
+        );
+        assert!(
+            Message::pong(Bytes::from_static(&[0xff]))
+                .into_text()
+                .is_err()
+        );
+        assert_eq!(
+            Message::close(None).into_text().expect("close").as_str(),
+            ""
+        );
+        let frame = CloseFrame {
+            code: CloseCode::NORMAL,
+            reason: Utf8Bytes::from_static("closed"),
+        };
+        assert_eq!(
+            Message::Close(Some(frame))
+                .into_text()
+                .expect("close frame")
+                .as_str(),
+            "closed"
+        );
+    }
+
+    #[test]
+    fn message_to_text_covers_all_variants() {
+        assert_eq!(Message::text("text").to_text().expect("text"), "text");
+        assert_eq!(
+            Message::binary(Bytes::from_static(b"utf8"))
+                .to_text()
+                .expect("binary"),
+            "utf8"
+        );
+        assert!(
+            Message::binary(Bytes::from_static(&[0xff]))
+                .to_text()
+                .is_err()
+        );
+        assert!(
+            Message::ping(Bytes::from_static(&[0xff]))
+                .to_text()
+                .is_err()
+        );
+        assert!(
+            Message::pong(Bytes::from_static(&[0xff]))
+                .to_text()
+                .is_err()
+        );
+        assert_eq!(Message::close(None).to_text().expect("close"), "");
+        let frame = CloseFrame {
+            code: CloseCode::NORMAL,
+            reason: Utf8Bytes::from_static("closed"),
+        };
+        assert_eq!(
+            Message::Close(Some(frame)).to_text().expect("close frame"),
+            "closed"
+        );
+    }
+
+    #[test]
+    fn message_from_impls() {
+        assert_eq!(
+            Message::from(String::from("owned")),
+            Message::Text(Utf8Bytes::from_static("owned"))
+        );
+        assert_eq!(
+            Message::from("borrowed"),
+            Message::Text(Utf8Bytes::from_static("borrowed"))
+        );
+        assert_eq!(
+            Message::from(&b"raw"[..]),
+            Message::Binary(Bytes::from_static(b"raw"))
+        );
+        assert_eq!(
+            Message::from(vec![1u8, 2, 3]),
+            Message::Binary(Bytes::from_static(&[1, 2, 3]))
+        );
+        let raw: Vec<u8> = Message::text("bytes").into();
+        assert_eq!(raw, b"bytes");
+    }
+
+    #[test]
+    fn constructors_build_expected_variants() {
+        assert_eq!(Message::text("t"), Message::Text("t".into()));
+        assert_eq!(
+            Message::binary(&b"b"[..]),
+            Message::Binary(Bytes::from_static(b"b"))
+        );
+        assert_eq!(
+            Message::ping(&b"p"[..]),
+            Message::Ping(Bytes::from_static(b"p"))
+        );
+        assert_eq!(
+            Message::pong(&b"p"[..]),
+            Message::Pong(Bytes::from_static(b"p"))
+        );
+        assert_eq!(Message::close(None), Message::Close(None));
+    }
+}

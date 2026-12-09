@@ -226,6 +226,7 @@ impl Http1Transaction for Client {
             let mut headers = ctx.cached_headers.take().unwrap_or_default();
 
             let mut keep_alive = version == Version::HTTP_11;
+            let mut saw_connection_close = false;
 
             headers.reserve(headers_len);
             for header in &headers_indices[..headers_len] {
@@ -236,13 +237,17 @@ impl Http1Transaction for Client {
                 let value = header_value!(slice.slice(header.value.0..header.value.1));
 
                 if name == header::CONNECTION {
-                    // keep_alive was previously set to default for Version
-                    if keep_alive {
-                        // HTTP/1.1
-                        keep_alive = !headers::connection_close(&value);
-                    } else {
-                        // HTTP/1.0
-                        keep_alive = headers::connection_keep_alive(&value);
+                    // A later `keep-alive` must not undo an earlier `close`:
+                    // the server asked for the connection to be closed.
+                    if headers::connection_close(&value) {
+                        saw_connection_close = true;
+                        keep_alive = false;
+                    } else if !saw_connection_close {
+                        if version == Version::HTTP_11 {
+                            keep_alive = true;
+                        } else {
+                            keep_alive = headers::connection_keep_alive(&value);
+                        }
                     }
                 }
 
@@ -276,8 +281,12 @@ impl Http1Transaction for Client {
                 }));
             }
 
-            // We consumed a 1xx response, signal that a 100 Continue was received
-            *ctx.received_continue = true;
+            // We consumed a 1xx response; only 100 Continue releases a
+            // waiting request body (RFC 9110 §15.2). 102/103 are informational
+            // and must not be interpreted as consent to send the body.
+            if head.subject.as_u16() == 100 {
+                *ctx.received_continue = true;
+            }
             // Stash the interim header block so the final response can
             // surface it via `Response::informational()` (last one wins
             // when several 1xx responses arrive, e.g. multiple 103s).
@@ -752,7 +761,10 @@ mod tests {
 
     use super::{Client, write_headers_original_case, write_uri};
     use crate::{
-        client::core::proto::h1::{Http1Transaction, ParseContext},
+        client::core::proto::{
+            BodyLength, MessageHead, RequestHead, RequestLine,
+            h1::{Http1Transaction, ParseContext},
+        },
         header::OrigHeaderMap,
     };
 
@@ -805,6 +817,27 @@ mod tests {
     }
 
     #[test]
+    fn write_headers_original_case_follows_the_orig_map_order() {
+        let mut orig_headers = OrigHeaderMap::new();
+        orig_headers.insert("Z-Last");
+        orig_headers.insert("A-First");
+        orig_headers.insert("M-Middle");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("z-last", HeaderValue::from_static("z"));
+        headers.insert("a-first", HeaderValue::from_static("a"));
+        headers.insert("m-middle", HeaderValue::from_static("m"));
+
+        let mut dst = Vec::new();
+        write_headers_original_case(&headers, &orig_headers, &mut dst);
+
+        assert_eq!(
+            String::from_utf8(dst).unwrap(),
+            "Z-Last: z\r\nA-First: a\r\nM-Middle: m\r\n"
+        );
+    }
+
+    #[test]
     fn write_headers_original_case_skips_duplicate_normalized_original_names() {
         let mut orig_headers = OrigHeaderMap::new();
         orig_headers.insert("X-Test");
@@ -825,42 +858,113 @@ mod tests {
 
     #[test]
     fn request_smuggling_rejected() {
-        // Test that request smuggling vectors are rejected
-        // RFC 9112 §3.3: Transfer-Encoding and Content-Length both present
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::TRANSFER_ENCODING,
-            http::HeaderValue::from_static("chunked"),
+        // RFC 9112 §3.3.3: Transfer-Encoding and Content-Length together are
+        // rejected while parsing the response head.
+        let mut buf = BytesMut::from(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nTransfer-Encoding: chunked\r\n\r\n",
         );
-        headers.insert(
-            http::header::CONTENT_LENGTH,
-            http::HeaderValue::from_static("10"),
+        let mut received_continue = false;
+        let mut informational = None;
+        let error = Client::parse(
+            &mut buf,
+            ParseContext {
+                cached_headers: &mut None,
+                req_method: &mut None,
+                h1_parser_config: Default::default(),
+                h1_max_headers: None,
+                h09_responses: false,
+                received_continue: &mut received_continue,
+                informational: &mut informational,
+            },
+        )
+        .expect_err("smuggling must be rejected");
+        assert!(
+            matches!(
+                error,
+                crate::client::core::error::Parse::Header(
+                    crate::client::core::error::Header::TransferEncodingAndContentLength
+                )
+            ),
+            "unexpected error: {error:?}"
         );
-        // This combination should be rejected as it may indicate smuggling
-        assert!(headers.contains_key(http::header::TRANSFER_ENCODING));
-        assert!(headers.contains_key(http::header::CONTENT_LENGTH));
     }
 
     #[test]
     fn malformed_chunked_extensions_rejected() {
-        // Test that malformed chunked extensions are rejected
-        // RFC 9112 §3.3.2: Transfer-Encoding: chunked, chunked is invalid
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::TRANSFER_ENCODING,
-            http::HeaderValue::from_static("chunked, chunked"),
+        // RFC 9112 §3.3: "chunked" must not be applied twice.
+        let mut buf =
+            BytesMut::from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n");
+        let mut received_continue = false;
+        let mut informational = None;
+        let error = Client::parse(
+            &mut buf,
+            ParseContext {
+                cached_headers: &mut None,
+                req_method: &mut None,
+                h1_parser_config: Default::default(),
+                h1_max_headers: None,
+                h09_responses: false,
+                received_continue: &mut received_continue,
+                informational: &mut informational,
+            },
+        )
+        .expect_err("duplicate chunked must fail");
+        assert!(
+            matches!(
+                error,
+                crate::client::core::error::Parse::Header(
+                    crate::client::core::error::Header::DuplicateChunkedInTransferEncoding
+                )
+            ),
+            "unexpected error: {error:?}"
         );
-        // This should be rejected as chunked is applied twice
-        assert!(headers.contains_key(http::header::TRANSFER_ENCODING));
     }
 
     #[test]
     fn obsolete_line_folding_rejected() {
-        // Test that obs-fold (CRLF SP/HTAB) is rejected in header values
-        // RFC 9112 §2.3: obs-fold is deprecated and should be rejected
-        let obs_fold = "value\r\n continued";
-        // obs-fold contains CRLF followed by space/HTAB
-        assert!(obs_fold.contains("\r\n "));
+        // RFC 9112 §2.3: obs-fold is rejected in response headers.
+        let mut buf = BytesMut::from(
+            "HTTP/1.1 200 OK\r\nX-Test: value\r\n continued\r\nContent-Length: 0\r\n\r\n",
+        );
+        let mut received_continue = false;
+        let mut informational = None;
+        let result = Client::parse(
+            &mut buf,
+            ParseContext {
+                cached_headers: &mut None,
+                req_method: &mut None,
+                h1_parser_config: Default::default(),
+                h1_max_headers: None,
+                h09_responses: false,
+                received_continue: &mut received_continue,
+                informational: &mut informational,
+            },
+        );
+        assert!(result.is_err(), "obs-fold must be rejected: {result:?}");
+    }
+
+    #[test]
+    fn close_then_keep_alive_does_not_revive_the_connection() {
+        let mut buf = BytesMut::from(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+        );
+        let mut received_continue = false;
+        let mut informational = None;
+        let msg = Client::parse(
+            &mut buf,
+            ParseContext {
+                cached_headers: &mut None,
+                req_method: &mut None,
+                h1_parser_config: Default::default(),
+                h1_max_headers: None,
+                h09_responses: false,
+                received_continue: &mut received_continue,
+                informational: &mut informational,
+            },
+        )
+        .expect("parse")
+        .expect("head");
+        assert!(!msg.keep_alive, "a later keep-alive must not undo close");
     }
 
     #[test]
@@ -887,10 +991,179 @@ mod tests {
         .expect("parse")
         .expect("final head");
         assert_eq!(msg.head.subject, http::StatusCode::OK);
+        assert!(
+            !received_continue,
+            "a 103 Early Hints must not release a 100-continue body"
+        );
         let interim = informational.expect("103 headers captured");
         assert_eq!(
             interim.get("link").expect("link header"),
             "</style.css>; rel=preload"
         );
+    }
+    fn response_head(
+        status: u16,
+        version: http::Version,
+        headers: HeaderMap,
+    ) -> MessageHead<http::StatusCode> {
+        MessageHead {
+            version,
+            subject: http::StatusCode::from_u16(status).expect("status"),
+            headers,
+            extensions: http::Extensions::default(),
+        }
+    }
+
+    #[test]
+    fn decoder_handles_bodiless_responses() {
+        for status in [101, 100, 103, 204, 304] {
+            let head = response_head(status, http::Version::HTTP_11, HeaderMap::new());
+            let decoded = Client::decoder(&head, &Some(http::Method::GET)).expect("decoder");
+            match status {
+                101 => assert!(matches!(decoded, Some((_, true)))),
+                100 | 103 => assert!(decoded.is_none()),
+                _ => assert!(matches!(decoded, Some((_, false)))),
+            }
+        }
+        let head = response_head(200, http::Version::HTTP_11, HeaderMap::new());
+        assert!(matches!(
+            Client::decoder(&head, &Some(http::Method::HEAD)).expect("head"),
+            Some((_, false))
+        ));
+        let connect_err = response_head(400, http::Version::HTTP_11, HeaderMap::new());
+        assert!(matches!(
+            Client::decoder(&connect_err, &Some(http::Method::CONNECT)).expect("connect"),
+            Some((_, false))
+        ));
+        let connect_ok = response_head(200, http::Version::HTTP_11, HeaderMap::new());
+        assert!(matches!(
+            Client::decoder(&connect_ok, &Some(http::Method::CONNECT)).expect("connect ok"),
+            Some((_, true))
+        ));
+    }
+
+    #[test]
+    fn decoder_handles_transfer_encoding_and_lengths() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        let head = response_head(200, http::Version::HTTP_11, headers);
+        assert!(matches!(
+            Client::decoder(&head, &Some(http::Method::GET)).expect("chunked"),
+            Some((length, false)) if length.into_opt().is_none()
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        let head = response_head(200, http::Version::HTTP_11, headers);
+        assert!(matches!(
+            Client::decoder(&head, &Some(http::Method::GET)).expect("length"),
+            Some((length, false)) if length.into_opt() == Some(5)
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("bad"),
+        );
+        let head = response_head(200, http::Version::HTTP_11, headers);
+        assert!(Client::decoder(&head, &Some(http::Method::GET)).is_err());
+
+        let head = response_head(200, http::Version::HTTP_11, HeaderMap::new());
+        assert!(Client::decoder(&head, &None).is_ok());
+    }
+
+    fn request_head(method: http::Method, version: http::Version) -> RequestHead {
+        MessageHead {
+            version,
+            subject: RequestLine(method, http::Uri::from_static("/")),
+            headers: HeaderMap::new(),
+            extensions: http::Extensions::default(),
+        }
+    }
+
+    #[test]
+    fn set_length_respects_user_headers_and_version() {
+        // HTTP/1.0 cannot chunk: an illegal transfer-encoding is removed and
+        // an unknown body length becomes a zero-length body.
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_10);
+        head.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Unknown));
+        assert!(!encoder.is_chunked());
+        assert!(!head.headers.contains_key(http::header::TRANSFER_ENCODING));
+
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_10);
+        Client::set_length(&mut head, Some(BodyLength::Known(5)));
+        assert_eq!(head.headers[http::header::CONTENT_LENGTH], "5");
+
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_10);
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Unknown));
+        assert!(!encoder.is_chunked());
+
+        // A user-provided transfer-encoding is repaired to end in chunked.
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_11);
+        head.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Unknown));
+        assert!(encoder.is_chunked());
+        assert_eq!(
+            head.headers[http::header::TRANSFER_ENCODING],
+            "gzip, chunked"
+        );
+
+        // GET/HEAD/CONNECT with an unknown body length stay bodyless.
+        let mut head = request_head(http::Method::GET, http::Version::HTTP_11);
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Unknown));
+        assert!(!encoder.is_chunked());
+        assert!(!head.headers.contains_key(http::header::TRANSFER_ENCODING));
+
+        // Other methods with an unknown body length use chunked.
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_11);
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Unknown));
+        assert!(encoder.is_chunked());
+        assert_eq!(head.headers[http::header::TRANSFER_ENCODING], "chunked");
+
+        // A known length sets content-length.
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_11);
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Known(3)));
+        assert!(!encoder.is_chunked());
+        assert_eq!(head.headers[http::header::CONTENT_LENGTH], "3");
+
+        // An existing content-length wins over the body's known length.
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_11);
+        head.headers
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("2"));
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Known(5)));
+        assert!(!encoder.is_chunked());
+        assert_eq!(head.headers[http::header::CONTENT_LENGTH], "2");
+
+        // Chunked transfer-encoding drops the conflicting content-length.
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_11);
+        head.headers
+            .insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        head.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        let encoder = Client::set_length(&mut head, Some(BodyLength::Unknown));
+        assert!(encoder.is_chunked());
+        assert!(!head.headers.contains_key(http::header::CONTENT_LENGTH));
+
+        // No body information removes transfer-encoding.
+        let mut head = request_head(http::Method::POST, http::Version::HTTP_11);
+        head.headers.insert(
+            http::header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+        let encoder = Client::set_length(&mut head, None);
+        assert!(!encoder.is_chunked());
+        assert!(!head.headers.contains_key(http::header::TRANSFER_ENCODING));
     }
 }

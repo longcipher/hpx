@@ -783,4 +783,46 @@ data
             })))
         );
     }
+
+    #[test]
+    fn show_big_str_truncates_and_keeps_char_boundaries() {
+        let short = "hello";
+        assert_eq!(format!("{:?}", ShowBigStr(short)), "\"hello\"");
+
+        let long = "a".repeat(MAX_DEBUG_SIZE + 10);
+        let formatted = format!("{:?}", ShowBigStr(&long));
+        assert!(
+            formatted.ends_with("\"... (210 bytes total)"),
+            "{formatted}"
+        );
+
+        let multibyte = "é".repeat(MAX_DEBUG_SIZE);
+        let formatted = format!("{:?}", ShowBigStr(&multibyte));
+        assert!(formatted.ends_with("... (400 bytes total)"), "{formatted}");
+        assert!(formatted.is_char_boundary(formatted.len() - 1));
+    }
+
+    #[test]
+    fn show_big_buf_escapes_invalid_bytes_and_truncates() {
+        assert_eq!(format!("{:?}", ShowBigBuf(b"hello")), "\"hello\"");
+        let formatted = format!("{:?}", ShowBigBuf(b"a\xFFb"));
+        assert!(formatted.contains("\\xFF"), "{formatted}");
+
+        let big = vec![b'a'; MAX_DEBUG_SIZE + 5];
+        let formatted = format!("{:?}", ShowBigBuf(&big));
+        assert!(formatted.ends_with("... (205 bytes total)"), "{formatted}");
+
+        // The last invalid byte is the sliced start of a multi-byte
+        // character, so it is dropped rather than escaped.
+        let mut sliced = vec![b'a'; MAX_DEBUG_SIZE - 1];
+        sliced.extend_from_slice(&[0xE4, 0xBD]);
+        let formatted = format!("{:?}", ShowBigBuf(&sliced));
+        assert!(!formatted.contains("\\xE4"), "{formatted}");
+        assert!(formatted.ends_with("... (201 bytes total)"), "{formatted}");
+
+        let invalid = vec![0xFFu8; MAX_DEBUG_SIZE];
+        let formatted = format!("{:?}", ShowBigBuf(&invalid));
+        assert!(formatted.contains("\\xFF"), "{formatted}");
+        assert!(!formatted.contains("bytes total"));
+    }
 }

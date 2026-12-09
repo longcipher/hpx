@@ -694,20 +694,23 @@ mod tests {
 
         let mut server_builder = http2::server::Builder::new();
         server_builder.enable_connect_protocol();
-        let (client_handshake, server_handshake) = tokio::join!(
-            http2::client::handshake(client_io),
-            server_builder.handshake::<_, Bytes>(server_io)
-        );
-        let (mut send_request, client_conn) = client_handshake.expect("client handshake");
-        let mut server_conn = server_handshake.expect("server handshake");
+        // The vendored h2 fork writes the client preface from the connection
+        // driver, so start that driver before awaiting the server handshake.
+        let (mut send_request, client_conn) = http2::client::handshake(client_io)
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = client_conn.await;
+        });
+        let mut server_conn = server_builder
+            .handshake::<_, Bytes>(server_io)
+            .await
+            .expect("server handshake");
 
         // The server reports when it observes our end-of-stream.
         let saw_eos = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_eos_server = saw_eos.clone();
 
-        tokio::spawn(async move {
-            let _ = client_conn.await;
-        });
         tokio::spawn(async move {
             while let Some(accepted) = server_conn.accept().await {
                 let Ok((request, mut respond)) = accepted else {

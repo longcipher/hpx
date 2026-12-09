@@ -52,6 +52,7 @@ pub async fn compute_checksum(
         HashAlgorithm::Md5 => hash_file::<md5::Md5>(&mut file, &mut buf).await,
         HashAlgorithm::Sha1 => hash_file::<sha1::Sha1>(&mut file, &mut buf).await,
         HashAlgorithm::Sha256 => hash_file::<sha2::Sha256>(&mut file, &mut buf).await,
+        HashAlgorithm::Sha512 => hash_file::<sha2::Sha512>(&mut file, &mut buf).await,
     };
 
     BUF.with(|cell| {

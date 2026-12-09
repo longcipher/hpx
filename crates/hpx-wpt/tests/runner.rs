@@ -58,13 +58,17 @@ fn fixture_root() -> PathBuf {
 async fn runner_collects_subtests_and_reports_missing_files() {
     let root = fixture_root();
     let tests = vec!["dom/demo.html".to_string(), "dom/missing.html".to_string()];
-    let report = hpx_wpt::run(&root, &tests, Duration::from_secs(10))
+    let report = Box::pin(hpx_wpt::run(&root, &tests, Duration::from_secs(10)))
         .await
         .unwrap();
 
     assert_eq!(report.subtests_total, 2, "{report:?}");
     assert_eq!(report.subtests_passed, 1, "{report:?}");
-    assert!((report.pass_rate - 0.5).abs() < f64::EPSILON, "{report:?}");
+    // One of two subtests passed, and the missing file is a third unit.
+    assert!(
+        (report.pass_rate - 1.0 / 3.0).abs() < f64::EPSILON,
+        "{report:?}"
+    );
 
     let demo = report
         .tests

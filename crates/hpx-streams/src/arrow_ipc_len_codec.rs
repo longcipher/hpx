@@ -82,7 +82,18 @@ impl tokio_util::codec::Decoder for ArrowIpcCodec {
     }
 
     fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<RecordBatch>, StreamBodyError> {
-        self.decode(buf)
+        if let Some(record) = self.decode(buf)? {
+            return Ok(Some(record));
+        }
+        if buf.is_empty() {
+            Ok(None)
+        } else {
+            Err(StreamBodyError::new(
+                StreamBodyKind::CodecError,
+                None,
+                Some("Arrow IPC stream ended mid-record".into()),
+            ))
+        }
     }
 }
 

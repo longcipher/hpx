@@ -225,8 +225,11 @@ impl ClientBuilder {
                         config.dns.dns_overrides,
                     ));
                 }
-                DynResolver::new(resolver)
+                resolver
             };
+            #[cfg(feature = "http3")]
+            let quic_resolver = Arc::clone(&resolver);
+            let resolver = DynResolver::new(resolver);
 
             // Snapshot the client's TLS settings for the QUIC path before the
             // TCP connector's `.with_tls` closure below moves `cert_store`,
@@ -339,11 +342,12 @@ impl ClientBuilder {
                     #[cfg(all(feature = "socks", feature = "http3"))]
                     let socks5 = socks5_quic_proxy(&config.proxy.proxies);
                     #[cfg(all(feature = "socks", feature = "http3"))]
-                    match crate::tls::quic::default_quic_connector(
+                    match crate::tls::quic::default_quic_connector_with_resolver(
                         &h3_opts,
                         quic_tls_settings,
                         transport_override,
                         socks5,
+                        Some(quic_resolver.clone()),
                     ) {
                         Ok(conn) => builder = builder.h3_connector(conn),
                         Err(err) => {
@@ -351,10 +355,11 @@ impl ClientBuilder {
                         }
                     }
                     #[cfg(all(feature = "http3", not(feature = "socks")))]
-                    match crate::tls::quic::default_quic_connector(
+                    match crate::tls::quic::default_quic_connector_with_resolver(
                         &h3_opts,
                         quic_tls_settings,
                         transport_override,
+                        Some(quic_resolver.clone()),
                     ) {
                         Ok(conn) => builder = builder.h3_connector(conn),
                         Err(err) => {
@@ -2277,5 +2282,183 @@ mod emulation_http3_tests {
         let emulation = Emulation::builder().build();
         let builder = Client::builder().emulation(emulation);
         assert!(builder.http3_options_ref().is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "cookies")]
+    #[test]
+    fn builder_setters_apply_and_build() {
+        use std::{
+            net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+            time::Duration,
+        };
+
+        use crate::{
+            TcpTuning,
+            client::layer::{
+                circuit_breaker::CircuitBreakerConfig, hooks::Hooks, recovery::Recoveries,
+            },
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(USER_AGENT, HeaderValue::from_static("test-agent"));
+
+        let mut builder = Client::builder()
+            .transport_config(TransportConfigOptions::new())
+            .pool_config(PoolConfigOptions::new())
+            .tls_config(TlsConfigOptions::new())
+            .protocol_config(ProtocolConfigOptions::new())
+            .proxy_config(ProxyConfigOptions::new())
+            .user_agent("test-agent")
+            .default_headers(headers)
+            .orig_headers(OrigHeaderMap::new())
+            .cookie_store(true)
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
+            .redirect(redirect::Policy::limited(2))
+            .referer(false)
+            .retry(retry::Policy::default())
+            .max_retries_per_request(2)
+            .system_proxy()
+            .proxy(Proxy::all("http://127.0.0.1:8080").expect("proxy"))
+            .proxy_pool(
+                crate::proxy_pool::ProxyPool::new(vec![
+                    Proxy::all("http://127.0.0.1:8081").expect("pool proxy"),
+                ])
+                .expect("proxy pool"),
+            )
+            .timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(2))
+            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_per_call(Some(Duration::from_secs(10)))
+            .timeout_resolve(Some(Duration::from_secs(1)))
+            .timeout_send_request(Some(Duration::from_secs(2)))
+            .timeout_await_100(Some(Duration::from_secs(1)))
+            .timeout_send_body(Some(Duration::from_secs(3)))
+            .timeout_recv_response(Some(Duration::from_secs(4)))
+            .timeout_recv_body(Some(Duration::from_secs(5)))
+            .max_response_header_size(Some(64 * 1024))
+            .connection_verbose(true)
+            .pool_idle_timeout(Some(Duration::from_secs(30)))
+            .pool_stale_after(Some(Duration::from_secs(60)))
+            .pool_max_idle_per_host(4)
+            .pool_max_size(8)
+            .https_only(false)
+            .http1_only()
+            .http2_only()
+            .max_poll_iterations(32)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .tcp_keepalive_interval(Some(Duration::from_secs(15)))
+            .tcp_keepalive_retries(Some(3))
+            .tcp_reuse_address(true)
+            .tcp_low_latency(TcpTuning::new().with_quickack(true))
+            .tcp_send_buffer_size(Some(64 * 1024))
+            .tcp_recv_buffer_size(Some(64 * 1024))
+            .tcp_happy_eyeballs_timeout(Some(Duration::from_millis(200)))
+            .local_address(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .local_addresses(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST))
+            .resolve(
+                "example.com",
+                "127.0.0.1:80".parse::<SocketAddr>().expect("addr"),
+            )
+            .resolve_to_addrs(
+                "example.org",
+                vec!["127.0.0.1:80".parse::<SocketAddr>().expect("addr")],
+            )
+            .keylog(KeyLog::from_file(
+                std::env::temp_dir().join("hpx-builder-keylog.log"),
+            ))
+            .cert_store(CertStore::default())
+            .cert_verification(false)
+            .verify_hostname(false)
+            .tls_sni(false)
+            .min_tls_version(TlsVersion::TLS_1_2)
+            .max_tls_version(TlsVersion::TLS_1_3)
+            .tls_info(true)
+            .tls_options(TlsOptions::default())
+            .no_hickory_dns()
+            .hooks(Hooks::new())
+            .recoveries(Recoveries::new())
+            .on_request(|_request| Ok(()))
+            .on_response(|_status, _headers| Ok(()))
+            .circuit_breaker(CircuitBreakerConfig::new(2).recovery_timeout(Duration::from_secs(1)))
+            .emulation(crate::BrowserProfile::Chrome);
+
+        #[cfg(feature = "auth")]
+        {
+            builder = builder.auth(crate::client::layer::auth::AuthMethod::bearer("token"));
+        }
+
+        #[cfg(feature = "http3")]
+        {
+            builder = builder
+                .http3_only()
+                .http3_prior_knowledge()
+                .prefer_http3()
+                .http3_options(Http3Options::default())
+                .quic_config(quinn::TransportConfig::default());
+            assert!(builder.http3_options_ref().is_some());
+            assert!(builder.quic_config_ref().is_some());
+        }
+
+        // Clear any environment proxy rules so the test is hermetic.
+        let client = builder.no_proxy().build().expect("client");
+        drop(client);
+    }
+
+    #[cfg(all(feature = "http3", target_os = "macos"))]
+    #[test]
+    fn http3_only_is_reported() {
+        let builder = Client::builder().no_proxy().http3_only();
+        assert!(builder.is_http3_only());
+    }
+
+    #[cfg(all(feature = "http1", target_os = "macos"))]
+    #[test]
+    fn http1_and_http2_options() {
+        let _ = Client::builder()
+            .no_proxy()
+            .http1_options(Http1Options::default())
+            .build()
+            .expect("client");
+    }
+
+    #[cfg(all(feature = "http2", target_os = "macos"))]
+    #[test]
+    fn http2_configuration_builds() {
+        let _ = Client::builder()
+            .no_proxy()
+            .http2_options(Http2Options::default())
+            .build()
+            .expect("client");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn interface_and_platform_socket_options() {
+        let _ = Client::builder()
+            .no_proxy()
+            .interface("lo0")
+            .build()
+            .expect("client");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "fuchsia"))]
+    #[test]
+    fn platform_socket_options() {
+        let _ = Client::builder()
+            .no_proxy()
+            .tcp_user_timeout(Some(Duration::from_secs(5)))
+            .interface("lo")
+            .build()
+            .expect("client");
     }
 }

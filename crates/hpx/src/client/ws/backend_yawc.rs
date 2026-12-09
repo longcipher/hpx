@@ -980,4 +980,125 @@ mod tests {
             "{invalid:?}"
         );
     }
+    #[test]
+    fn request_builder_setters_apply() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let client = crate::Client::builder().no_proxy().build().expect("client");
+        let mut builder = WebSocketRequestBuilder::new(client.get("ws://example.com/socket"))
+            .accept_key("key")
+            .protocols(vec!["chat".to_string()])
+            .max_message_size(4096)
+            .auto_close(false)
+            .auto_pong(false)
+            .deflate_request(true)
+            .header("x-one", "1")
+            .headers({
+                let mut headers = HeaderMap::new();
+                headers.insert("x-two", HeaderValue::from_static("2"));
+                headers
+            })
+            .orig_headers(OrigHeaderMap::new())
+            .default_headers(false)
+            .auth("token")
+            .basic_auth("user", Some("pass"))
+            .bearer_auth("bearer")
+            .proxy(Proxy::all("http://127.0.0.1:8080").expect("proxy"))
+            .local_address(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .local_addresses(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST))
+            .emulation(crate::BrowserProfile::Chrome)
+            .force_http2();
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            builder = builder.interface("lo");
+        }
+        #[cfg(feature = "query")]
+        {
+            builder = builder.query(&[("a", "1")]);
+        }
+
+        assert_eq!(builder.config.max_message_size, Some(4096));
+        assert!(!builder.config.auto_close);
+        assert!(!builder.config.auto_pong);
+        assert!(builder.deflate_request);
+        assert_eq!(builder.protocols, vec!["chat"]);
+        assert!(builder.force_http2);
+        assert!(builder.unsupported.accept_key);
+        assert!(builder.unsupported.local_address);
+        assert!(builder.unsupported.local_addresses);
+        assert!(builder.unsupported.emulation);
+        assert!(builder.unsupported.check().is_err());
+    }
+
+    #[test]
+    fn unsupported_settings_check_lists_each_flag() {
+        for mutate in [
+            |s: &mut UnsupportedSettings| s.accept_key = true,
+            |s: &mut UnsupportedSettings| s.local_address = true,
+            |s: &mut UnsupportedSettings| s.local_addresses = true,
+            |s: &mut UnsupportedSettings| s.interface = true,
+            |s: &mut UnsupportedSettings| s.emulation = true,
+        ] {
+            let mut settings = UnsupportedSettings::default();
+            mutate(&mut settings);
+            let error = settings.check().expect_err("unsupported");
+            assert!(error.is_upgrade());
+        }
+    }
+
+    #[test]
+    fn response_accessors_and_message_conversions() {
+        let response = WebSocketResponse {
+            ws: None,
+            version: Version::HTTP_11,
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            config: WebSocketConfig::default(),
+            compression_accepted: true,
+            protocol: Some("chat".to_string()),
+        };
+        assert_eq!(response.version(), Version::HTTP_11);
+        assert_eq!(response.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+        assert!(response.headers().is_empty());
+        assert!(response.compression_accepted());
+        assert!(response.extensions().is_some());
+        assert_eq!(response.protocol(), Some("chat"));
+        assert!(format!("{response:?}").contains("WebSocketResponse"));
+
+        let plain = WebSocketResponse {
+            compression_accepted: false,
+            protocol: None,
+            ..response
+        };
+        assert!(plain.extensions().is_none());
+        assert!(plain.protocol().is_none());
+
+        for message in [
+            Message::Text("text".into()),
+            Message::Binary(bytes::Bytes::from_static(b"bin")),
+            Message::Ping(bytes::Bytes::from_static(b"ping")),
+            Message::Pong(bytes::Bytes::from_static(b"pong")),
+            Message::Close(None),
+            Message::Close(Some(CloseFrame {
+                code: CloseCode(1000),
+                reason: Utf8Bytes::from("done"),
+            })),
+        ] {
+            let frame = message_to_frame(message);
+            let _ = frame.into_parts();
+        }
+    }
+
+    #[tokio::test]
+    async fn consumed_response_cannot_become_websocket() {
+        let response = WebSocketResponse {
+            ws: None,
+            version: Version::HTTP_11,
+            status: http::StatusCode::SWITCHING_PROTOCOLS,
+            config: WebSocketConfig::default(),
+            compression_accepted: false,
+            protocol: None,
+        };
+        assert!(response.into_websocket().await.is_err());
+    }
 }

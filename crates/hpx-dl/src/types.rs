@@ -147,6 +147,8 @@ pub enum HashAlgorithm {
     Sha1,
     /// SHA-256 hash.
     Sha256,
+    /// SHA-512 hash.
+    Sha512,
 }
 
 /// Checksum specification for integrity verification.
@@ -218,6 +220,9 @@ pub struct DownloadRequest {
     /// Optional proxy configuration for this download.
     /// If set, a per-download client with this proxy will be created.
     pub proxy: Option<ProxyConfig>,
+    /// Per-download retry override (`None` = engine default).
+    #[serde(default)]
+    pub retry_max_attempts: Option<u32>,
 }
 
 impl DownloadRequest {
@@ -237,6 +242,7 @@ impl DownloadRequest {
             speed_limit: None,
             mirrors: Vec::new(),
             proxy: None,
+            retry_max_attempts: None,
         }
     }
 }
@@ -253,6 +259,7 @@ pub struct DownloadRequestBuilder {
     speed_limit: Option<u64>,
     mirrors: Vec<String>,
     proxy: Option<ProxyConfig>,
+    retry_max_attempts: Option<u32>,
 }
 
 impl DownloadRequestBuilder {
@@ -312,6 +319,13 @@ impl DownloadRequestBuilder {
         self
     }
 
+    /// Override the engine's per-download retry budget.
+    #[must_use]
+    pub const fn retry_max_attempts(mut self, attempts: u32) -> Self {
+        self.retry_max_attempts = Some(attempts);
+        self
+    }
+
     /// Build the [`DownloadRequest`], validating all fields.
     ///
     /// # Errors
@@ -363,6 +377,7 @@ impl DownloadRequestBuilder {
             speed_limit: self.speed_limit,
             mirrors: self.mirrors,
             proxy: self.proxy,
+            retry_max_attempts: self.retry_max_attempts,
         })
     }
 }

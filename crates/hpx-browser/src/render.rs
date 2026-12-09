@@ -12,6 +12,19 @@ use peniko::{Fill, kurbo::Rect};
 
 use crate::layout::Viewport;
 
+/// CSS-pixel region to crop from a full-page render.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clip {
+    /// Left edge in CSS pixels.
+    pub x: f64,
+    /// Top edge in CSS pixels.
+    pub y: f64,
+    /// Region width in CSS pixels.
+    pub width: f64,
+    /// Region height in CSS pixels.
+    pub height: f64,
+}
+
 /// Render `doc` and encode the result as PNG.
 pub fn capture_png(
     doc: &mut BaseDocument,
@@ -20,6 +33,21 @@ pub fn capture_png(
     scale: f64,
 ) -> Result<Vec<u8>, String> {
     let (rgba, width, height) = capture_rgba(doc, viewport, full_page, scale)?;
+    encode_png(&rgba, width, height)
+}
+
+/// Render the full page, crop `clip`, and encode the result as PNG.
+///
+/// `clip` is interpreted in CSS pixels and multiplied by `scale`, matching
+/// the coordinate space of the rendered buffer.
+pub fn capture_png_clipped(
+    doc: &mut BaseDocument,
+    viewport: Viewport,
+    scale: f64,
+    clip: Clip,
+) -> Result<Vec<u8>, String> {
+    let (rgba, width, height) = capture_rgba(doc, viewport, true, scale)?;
+    let (rgba, width, height) = crop_rgba(&rgba, width, height, clip, scale)?;
     encode_png(&rgba, width, height)
 }
 
@@ -32,7 +60,24 @@ pub fn capture_jpeg(
     quality: u8,
 ) -> Result<Vec<u8>, String> {
     let (rgba, width, height) = capture_rgba(doc, viewport, full_page, scale)?;
-    let image = image::RgbaImage::from_raw(width, height, rgba)
+    encode_jpeg(&rgba, width, height, quality)
+}
+
+/// Render the full page, crop `clip`, and encode the result as JPEG.
+pub fn capture_jpeg_clipped(
+    doc: &mut BaseDocument,
+    viewport: Viewport,
+    scale: f64,
+    clip: Clip,
+    quality: u8,
+) -> Result<Vec<u8>, String> {
+    let (rgba, width, height) = capture_rgba(doc, viewport, true, scale)?;
+    let (rgba, width, height) = crop_rgba(&rgba, width, height, clip, scale)?;
+    encode_jpeg(&rgba, width, height, quality)
+}
+
+fn encode_jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
         .ok_or_else(|| "screenshot buffer does not match its dimensions".to_string())?;
     let mut out = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
@@ -40,6 +85,48 @@ pub fn capture_jpeg(
         .encode_image(&image::DynamicImage::ImageRgba8(image))
         .map_err(|error| format!("JPEG encode failed: {error}"))?;
     Ok(out)
+}
+
+/// Crop an RGBA8 buffer to `clip`. Coordinates outside the rendered page are
+/// clamped, and a zero-sized clip still yields one pixel.
+fn crop_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    clip: Clip,
+    scale: f64,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("screenshot scale must be positive and finite".into());
+    }
+    if !clip.x.is_finite()
+        || !clip.y.is_finite()
+        || !clip.width.is_finite()
+        || !clip.height.is_finite()
+    {
+        return Err("screenshot clip bounds must be finite".into());
+    }
+
+    let x = (clip.x * scale)
+        .floor()
+        .max(0.0)
+        .min(f64::from(width.saturating_sub(1))) as u32;
+    let y = (clip.y * scale)
+        .floor()
+        .max(0.0)
+        .min(f64::from(height.saturating_sub(1))) as u32;
+    let clip_width = (clip.width * scale).ceil().max(1.0) as u32;
+    let clip_height = (clip.height * scale).ceil().max(1.0) as u32;
+    let crop_width = clip_width.min(width - x).max(1);
+    let crop_height = clip_height.min(height - y).max(1);
+
+    let mut out = Vec::with_capacity((crop_width as usize) * (crop_height as usize) * 4);
+    let row_bytes = (crop_width as usize) * 4;
+    for row in y..y + crop_height {
+        let start = (((row as usize) * (width as usize)) + (x as usize)) * 4;
+        out.extend_from_slice(&rgba[start..start + row_bytes]);
+    }
+    Ok((out, crop_width, crop_height))
 }
 
 /// Render `doc` to an RGBA8 buffer plus its pixel dimensions.
@@ -226,6 +313,47 @@ mod tests {
         let rgba = vec![255u8; 4 * 4 * 4];
         let png = encode_png(&rgba, 4, 4).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn crop_rgba_uses_scaled_clip_and_clamps_out_of_bounds() {
+        let (width, height) = (4u32, 4u32);
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let idx = ((width + 1) * 4) as usize;
+        rgba[idx..idx + 4].copy_from_slice(&[255, 0, 0, 255]);
+
+        let (out, w, h) = crop_rgba(
+            &rgba,
+            width,
+            height,
+            Clip {
+                x: 1.0,
+                y: 1.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            1.0,
+        )
+        .unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(out, vec![255, 0, 0, 255]);
+
+        // A clip past the page edge still yields a valid one-pixel image.
+        let (out, w, h) = crop_rgba(
+            &rgba,
+            width,
+            height,
+            Clip {
+                x: 99.0,
+                y: 99.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            1.0,
+        )
+        .unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(out.len(), 4);
     }
 
     #[cfg(feature = "pdf")]

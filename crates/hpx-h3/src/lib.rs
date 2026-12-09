@@ -44,6 +44,9 @@ pub use shared_state::{ConnectionState, SharedState};
 
 pub mod error;
 
+/// A SETTINGS identifier (RFC 9114 §7.2.4 / RFC 9204).
+pub use crate::proto::frame::SettingId;
+
 #[cfg(feature = "i-implement-a-third-party-backend-and-opt-into-breaking-changes")]
 #[allow(missing_docs)]
 pub mod connection;

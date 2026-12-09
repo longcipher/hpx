@@ -21,7 +21,6 @@ use crate::{
         internal_error::InternalConnectionError,
     },
     proto::{frame::Frame, headers::Header},
-    qpack,
     quic::{self, SendStream as _},
     shared_state::{ConnectionState, SharedState},
     stream::{self},
@@ -126,7 +125,7 @@ where
 
 impl<S, B> RequestStream<S, B>
 where
-    S: quic::SendStream<B>,
+    S: quic::SendStream<B> + quic::RecvStream,
     B: Buf,
 {
     /// Send the HTTP/3 response
@@ -140,13 +139,30 @@ where
         } = parts;
         let headers = Header::response(status, headers);
 
+        let stream_id = crate::proto::varint::VarInt::from(self.inner.stream.id()).into_inner();
         let mut block = BytesMut::new();
-        let mem_size = qpack::encode_stateless(&mut block, headers).map_err(|_e| {
-            self.handle_connection_error_on_stream(InternalConnectionError {
-                code: Code::H3_INTERNAL_ERROR,
-                message: "Failed to encode headers".to_string(),
-            })
-        })?;
+        let mut encoder_out = BytesMut::new();
+        let encoded = {
+            let mut encoder = self
+                .inner
+                .conn_state
+                .qpack_encoder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            encoder.encode(stream_id, &mut block, &mut encoder_out, headers)
+        };
+        let mem_size = match encoded {
+            Ok((_, mem_size)) => mem_size,
+            Err(_e) => {
+                return Err(
+                    self.handle_connection_error_on_stream(InternalConnectionError {
+                        code: Code::H3_INTERNAL_ERROR,
+                        message: "Failed to encode headers".to_string(),
+                    }),
+                );
+            }
+        };
+        self.inner.conn_state.push_qpack_encoder_out(&encoder_out);
 
         let max_mem_size = self.inner.settings().max_field_section_size;
 

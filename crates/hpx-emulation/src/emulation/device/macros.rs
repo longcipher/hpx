@@ -443,8 +443,11 @@ mod http3_options_tests {
         let safari14 = crate::http3_options!(Safari14);
         let edge96 = crate::http3_options!(Edge96);
 
-        // Chrome 143 vs Chrome 96: different enable_0rtt and initial_packet_padding
-        assert_ne!(chrome143.enable_0rtt, chrome96.enable_0rtt);
+        // Chrome 143 vs Chrome 96: both disable 0-RTT by default (replayable
+        // requests are opt-in), while the Initial-packet padding still
+        // distinguishes the two fingerprints.
+        assert!(!chrome143.enable_0rtt);
+        assert!(!chrome96.enable_0rtt);
         assert_ne!(
             chrome143.initial_packet_padding,
             chrome96.initial_packet_padding
@@ -483,8 +486,9 @@ mod http3_options_tests {
             safari14.initial_packet_padding
         );
 
-        // Edge 96 vs Chrome 143: different enable_0rtt
-        assert_ne!(edge96.enable_0rtt, chrome143.enable_0rtt);
+        // Edge 96 and Chrome 143 both disable 0-RTT by default.
+        assert!(!edge96.enable_0rtt);
+        assert!(!chrome143.enable_0rtt);
 
         // Edge 96 vs Firefox 88: different qpack params
         assert_ne!(

@@ -103,7 +103,9 @@ impl Decoder for CsvRecordCodec {
                 self.state = FrameState::StartRecord;
                 let record = std::mem::take(&mut self.buf);
                 src.advance(index + 1);
-                return Ok(Some(String::from_utf8_lossy(&record).into_owned()));
+                let text = String::from_utf8(record)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                return Ok(Some(text));
             };
             self.state = next;
             self.buf.push(byte);
@@ -132,7 +134,10 @@ impl Decoder for CsvRecordCodec {
                 } else {
                     let record = std::mem::take(&mut self.buf);
                     self.state = FrameState::StartRecord;
-                    Ok(Some(String::from_utf8_lossy(&record).into_owned()))
+                    let text = String::from_utf8(record).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    })?;
+                    Ok(Some(text))
                 }
             }
         }

@@ -183,6 +183,17 @@ pub(crate) fn build_transport_config(
         transport.stream_receive_window(varint);
     }
 
+    // Padding the client's Initial datagrams is observable by network
+    // fingerprinters. Quinn pads them to `min_mtu`; raising both bounds keeps
+    // the first datagrams at the browser's size (values below 1200 are
+    // clamped by quinn, as RFC 9000 requires).
+    if let Some(padding) = h3_opts.initial_packet_padding
+        && padding > 1200
+    {
+        transport.min_mtu(padding);
+        transport.initial_mtu(padding);
+    }
+
     Ok(transport)
 }
 
@@ -262,6 +273,25 @@ pub fn default_quic_connector(
     transport_override: Option<quinn::TransportConfig>,
     #[cfg(all(feature = "socks", feature = "http3"))] socks5: Option<crate::http3::Socks5Proxy>,
 ) -> crate::Result<crate::http3::QuicConnector> {
+    default_quic_connector_with_resolver(
+        h3_opts,
+        tls_settings,
+        transport_override,
+        #[cfg(all(feature = "socks", feature = "http3"))]
+        socks5,
+        None,
+    )
+}
+
+/// Like [`default_quic_connector`], but shares the client's DNS resolver so
+/// `resolve` overrides and the configured resolver also apply to HTTP/3.
+pub fn default_quic_connector_with_resolver(
+    h3_opts: &Http3Options,
+    tls_settings: QuicTlsSettings,
+    transport_override: Option<quinn::TransportConfig>,
+    #[cfg(all(feature = "socks", feature = "http3"))] socks5: Option<crate::http3::Socks5Proxy>,
+    dns_resolver: Option<Arc<dyn crate::dns::Resolve>>,
+) -> crate::Result<crate::http3::QuicConnector> {
     let tls_config = Arc::new(quic_rustls_client_config(&tls_settings, h3_opts)?);
 
     let transport_config = Arc::new(match transport_override {
@@ -269,9 +299,23 @@ pub fn default_quic_connector(
         None => build_transport_config(h3_opts)?,
     });
 
-    let endpoint = build_quinn_endpoint(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))?;
-    let connector =
+    // Prefer a dual-stack wildcard so IPv6-only origins can be reached; fall
+    // back to IPv4 when the platform has IPv6 disabled.
+    let endpoint = build_quinn_endpoint(std::net::SocketAddr::from((
+        std::net::Ipv6Addr::UNSPECIFIED,
+        0,
+    )))
+    .or_else(|_| {
+        build_quinn_endpoint(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::UNSPECIFIED,
+            0,
+        )))
+    })?;
+    let mut connector =
         crate::http3::QuicConnector::new(endpoint, transport_config, tls_config, h3_opts.clone());
+    if let Some(resolver) = dns_resolver {
+        connector = connector.with_dns_resolver(resolver);
+    }
 
     #[cfg(all(feature = "socks", feature = "http3"))]
     let connector = match socks5 {

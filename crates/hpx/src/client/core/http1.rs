@@ -212,3 +212,73 @@ impl Http1Options {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_sets_every_option() {
+        let opts = Http1Options::builder()
+            .http09_responses(true)
+            .writev(Some(false))
+            .max_headers(42)
+            .max_header_size(64 * 1024)
+            .read_buf_exact_size(Some(8192))
+            .max_buf_size(128 * 1024)
+            .allow_spaces_after_header_name_in_responses(true)
+            .ignore_invalid_headers_in_responses(true)
+            .allow_obsolete_multiline_headers_in_responses(true)
+            .max_poll_iterations(3)
+            .build();
+
+        assert!(opts.h09_responses);
+        assert_eq!(opts.h1_writev, Some(false));
+        assert_eq!(opts.h1_max_headers, Some(42));
+        assert_eq!(opts.h1_max_header_size, Some(64 * 1024));
+        assert_eq!(opts.h1_read_buf_exact_size, None);
+        assert_eq!(opts.h1_max_buf_size, Some(128 * 1024));
+        assert!(opts.allow_spaces_after_header_name_in_responses);
+        assert!(opts.ignore_invalid_headers_in_responses);
+        assert!(opts.allow_obsolete_multiline_headers_in_responses);
+        assert_eq!(opts.h1_max_poll_iterations, Some(3));
+
+        let opts = Http1Options::builder().max_buf_size(8192).build();
+        assert_eq!(opts.h1_max_buf_size, Some(8192));
+        assert_eq!(opts.h1_read_buf_exact_size, None);
+
+        let opts = Http1Options::builder()
+            .max_buf_size(8192)
+            .read_buf_exact_size(Some(4096))
+            .build();
+        assert_eq!(opts.h1_max_buf_size, None);
+        assert_eq!(opts.h1_read_buf_exact_size, Some(4096));
+    }
+
+    #[test]
+    #[should_panic(expected = "max_buf_size cannot be smaller")]
+    fn max_buf_size_rejects_tiny_values() {
+        let _ = Http1Options::builder().max_buf_size(8191);
+    }
+
+    #[test]
+    #[should_panic(expected = "max_poll_iterations must be greater than zero")]
+    fn max_poll_iterations_rejects_zero() {
+        let _ = Http1Options::builder().max_poll_iterations(0);
+    }
+
+    #[test]
+    fn default_options_are_unset() {
+        let opts = Http1Options::default();
+        assert!(!opts.h09_responses);
+        assert_eq!(opts.h1_writev, None);
+        assert_eq!(opts.h1_max_headers, None);
+        assert_eq!(opts.h1_max_header_size, None);
+        assert_eq!(opts.h1_read_buf_exact_size, None);
+        assert_eq!(opts.h1_max_buf_size, None);
+        assert!(!opts.allow_spaces_after_header_name_in_responses);
+        assert!(!opts.ignore_invalid_headers_in_responses);
+        assert!(!opts.allow_obsolete_multiline_headers_in_responses);
+        assert_eq!(opts.h1_max_poll_iterations, None);
+    }
+}

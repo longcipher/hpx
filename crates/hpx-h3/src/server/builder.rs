@@ -102,6 +102,24 @@ impl Builder {
         self
     }
 
+    /// Sets the `QPACK_MAX_TABLE_CAPACITY` advertised by this endpoint.
+    pub const fn qpack_max_table_capacity(&mut self, value: u64) -> &mut Self {
+        // RFC 9204 caps the capacity at 2^30 - 1.
+        self.config.settings.qpack_max_table_capacity = if value > 1_073_741_823 {
+            1_073_741_823
+        } else {
+            value
+        };
+        self
+    }
+
+    /// Sets the `QPACK_MAX_BLOCKED_STREAMS` advertised by this endpoint.
+    pub const fn qpack_blocked_streams(&mut self, value: u64) -> &mut Self {
+        // RFC 9204 caps blocked streams at 2^16 - 1.
+        self.config.settings.qpack_blocked_streams = if value > 65_535 { 65_535 } else { value };
+        self
+    }
+
     /// Limits the maximum number of WebTransport sessions
     pub const fn max_webtransport_sessions(&mut self, value: u64) -> &mut Self {
         self.config.settings.max_webtransport_sessions = value;
@@ -128,6 +146,19 @@ impl Builder {
     {
         let (sender, receiver) = mpsc::unbounded_channel();
         let shared = SharedState::default();
+        {
+            let mut decoder = shared
+                .qpack_decoder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = decoder.set_max_size(
+                usize::try_from(self.config.settings.qpack_max_table_capacity)
+                    .unwrap_or(usize::MAX),
+            );
+            let _ = decoder.set_max_blocked(
+                usize::try_from(self.config.settings.qpack_blocked_streams).unwrap_or(usize::MAX),
+            );
+        }
 
         Ok(Connection {
             inner: ConnectionInner::new(conn, Arc::new(shared), self.config).await?,

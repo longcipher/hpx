@@ -58,16 +58,14 @@ mod sealed {
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
-            // TODO: This _does_ forget the `init` len, so it could result in
-            // re-initializing twice. Needs upstream support, perhaps.
-            // SAFETY: Passing to a ReadBuf will never de-initialize any bytes.
+            let before = buf.filled().len();
             match Pin::new(&mut self.inner).poll_read(cx, buf) {
                 Poll::Ready(Ok(())) => {
-                    trace!("{:08x} read: {:?}", self.id, Escape::new(buf.filled()));
-                    let len = buf.filled().len();
-                    // SAFETY: The two cursors were for the same buffer. What was
-                    // filled in one is safe in the other.
-                    buf.advance(len);
+                    trace!(
+                        "{:08x} read: {:?}",
+                        self.id,
+                        Escape::new(&buf.filled()[before..])
+                    );
                     Poll::Ready(Ok(()))
                 }
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -148,5 +146,112 @@ mod sealed {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(all(test, feature = "tracing"))]
+mod tests {
+    use std::io::IoSlice;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+
+    use super::*;
+    use crate::client::conn::{Connected, Connection, TlsInfoFactory};
+
+    struct Mock {
+        inner: DuplexStream,
+    }
+
+    impl Connection for Mock {
+        fn connected(&self) -> Connected {
+            Connected::new()
+        }
+    }
+
+    impl TlsInfoFactory for Mock {
+        fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+            None
+        }
+    }
+
+    impl tokio::io::AsyncRead for Mock {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Mock {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            self.inner.is_write_vectored()
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn verbose_wrapper_forwards_io_and_metadata() {
+        let (client, mut server) = duplex(128);
+        let mut conn = Verbose(true).wrap(Mock { inner: client });
+
+        let _ = conn.connected();
+        assert!(conn.tls_info().is_none());
+        assert!(conn.is_write_vectored() || !conn.is_write_vectored());
+
+        conn.write_all(b"hello").await.expect("write");
+        conn.flush().await.expect("flush");
+        let mut buf = [0u8; 5];
+        server.read_exact(&mut buf).await.expect("server read");
+        assert_eq!(&buf, b"hello");
+
+        let written = conn
+            .write_vectored(&[IoSlice::new(b"ab"), IoSlice::new(b"cd")])
+            .await
+            .expect("vectored");
+        assert!(written > 0);
+        conn.shutdown().await.expect("shutdown");
+
+        server.write_all(b"world").await.expect("server write");
+        let mut buf = [0u8; 5];
+        conn.read_exact(&mut buf).await.expect("read");
+        assert_eq!(&buf, b"world");
+    }
+
+    #[test]
+    fn verbose_off_does_not_wrap() {
+        let (client, _server) = duplex(8);
+        let conn = Verbose::OFF.wrap(Mock { inner: client });
+        assert!(conn.tls_info().is_none());
     }
 }

@@ -319,6 +319,193 @@ async fn page_navigate_with_network_events() {
     );
 }
 
+#[tokio::test]
+async fn page_navigate_reports_subresources_and_their_bodies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let (content_type, body) = if request.starts_with("GET /style.css") {
+                    ("text/css", "body { color: red }")
+                } else {
+                    (
+                        "text/html",
+                        "<html><head><link rel=\"stylesheet\" href=\"/style.css\"></head><body>x</body></html>",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Network.enable", json!({})).await;
+    client
+        .send("Page.navigate", json!({ "url": format!("http://{addr}/") }))
+        .await;
+
+    let events = client.take_events();
+    let requests: Vec<_> = events
+        .iter()
+        .filter(|event| event["method"] == "Network.requestWillBeSent")
+        .collect();
+    let style_request = requests
+        .iter()
+        .find(|event| {
+            event["params"]["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/style.css"))
+        })
+        .expect("stylesheet request event");
+    let request_id = style_request["params"]["requestId"]
+        .as_str()
+        .expect("request id")
+        .to_string();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["method"] == "Network.responseReceived"
+                && event["params"]["requestId"] == request_id),
+        "missing response for {request_id}: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["method"] == "Network.loadingFinished"
+                && event["params"]["requestId"] == request_id),
+        "missing finish for {request_id}: {events:?}"
+    );
+
+    let body = client
+        .send(
+            "Network.getResponseBody",
+            json!({ "requestId": request_id }),
+        )
+        .await;
+    let decoded = base64_decode(body["result"]["body"].as_str().expect("body"));
+    assert!(
+        String::from_utf8_lossy(&decoded).contains("color: red"),
+        "{body}"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn page_navigate_can_target_a_child_frame() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let read = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let (status, body) = if request.starts_with("GET /child") {
+                    ("200 OK", "<html><body>old</body></html>")
+                } else if request.starts_with("GET /new") {
+                    ("200 OK", "<html><body>new</body></html>")
+                } else if request.starts_with("GET / ") || request.starts_with("GET / HTTP") {
+                    (
+                        "200 OK",
+                        "<html><body><iframe src=\"/child\"></iframe></body></html>",
+                    )
+                } else {
+                    ("404 Not Found", "missing")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client.send("Runtime.enable", json!({})).await;
+    client
+        .send("Page.navigate", json!({ "url": format!("http://{addr}/") }))
+        .await;
+
+    let tree = client.send("Page.getFrameTree", json!({})).await;
+    let frame_id = tree["result"]["frameTree"]["childFrames"][0]["frame"]["id"]
+        .as_str()
+        .expect("child frame id")
+        .to_string();
+
+    let navigated = client
+        .send(
+            "Page.navigate",
+            json!({ "frameId": frame_id, "url": format!("http://{addr}/new") }),
+        )
+        .await;
+    assert_eq!(navigated["result"]["frameId"], frame_id, "{navigated}");
+
+    let tree2 = client.send("Page.getFrameTree", json!({})).await;
+    let child_url = tree2["result"]["frameTree"]["childFrames"][0]["frame"]["url"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(child_url, format!("http://{addr}/new"), "{tree2}");
+
+    let text = client
+        .send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.body.textContent",
+                "contextId": 2,
+                "returnByValue": true,
+            }),
+        )
+        .await;
+    assert_eq!(text["result"]["result"]["value"], "new", "{text}");
+
+    server.abort();
+}
+
 // ── DOM.getDocument ──────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -751,6 +938,27 @@ async fn target_create_attach_and_flat_session_routing() {
         .send("Target.closeTarget", json!({ "targetId": target_id }))
         .await;
     assert_eq!(closed["result"]["success"], true);
+}
+
+#[tokio::test]
+async fn closing_the_last_target_keeps_browser_commands_alive() {
+    let server = CdpServer::start("", 0, false, None).unwrap();
+    let mut client = CdpClient::connect(server.port()).await;
+
+    let closed = client
+        .send("Target.closeTarget", json!({ "targetId": "target-1" }))
+        .await;
+    assert_eq!(closed["result"]["success"], true);
+
+    // Before the fix this indexed `targets[0]` on an empty vector and killed
+    // the connection task.
+    let version = client.send("Browser.getVersion", json!({})).await;
+    assert!(
+        version["result"]["product"]
+            .as_str()
+            .is_some_and(|product| product.contains("hpx-browser")),
+        "{version}"
+    );
 }
 
 // ── Rendering ────────────────────────────────────────────────────────────
@@ -1326,6 +1534,184 @@ async fn fetch_fulfill_intercepts_main_document_navigation() {
     assert_eq!(text["result"]["result"]["value"], "INTERCEPTED", "{text}");
 }
 
+#[tokio::test]
+async fn fetch_fulfill_intercepts_a_subresource() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        let body = "<html><head><link rel=\"stylesheet\" href=\"http://127.0.0.1:9/style.css\"></head><body>x</body></html>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client
+        .send(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*style.css*", "resourceType": "Stylesheet" }] }),
+        )
+        .await;
+
+    client
+        .start("Page.navigate", json!({ "url": format!("http://{addr}/") }))
+        .await;
+
+    let paused = loop {
+        let message = client.next_message().await;
+        if message["method"] == "Fetch.requestPaused" {
+            break message;
+        }
+    };
+    assert_eq!(paused["params"]["resourceType"], "Stylesheet", "{paused}");
+    let request_id = paused["params"]["requestId"]
+        .as_str()
+        .expect("requestId")
+        .to_string();
+    client
+        .send(
+            "Fetch.fulfillRequest",
+            json!({
+                "requestId": request_id,
+                "responseCode": 200,
+                "responseHeaders": [{ "name": "content-type", "value": "text/css" }],
+                "body": base64_encode("body { color: rgb(1, 2, 3); }"),
+            }),
+        )
+        .await;
+
+    let style = client
+        .send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.querySelector('style')?.textContent ?? 'MISSING'",
+                "returnByValue": true,
+            }),
+        )
+        .await;
+    let text = style["result"]["result"]["value"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("rgb(1, 2, 3)"), "{style}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn fetch_fulfill_intercepts_an_iframe_document() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        let body = "<html><body><iframe src=\"/child\"></iframe></body></html>";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+
+    let cdp = CdpServer::start_with_options(
+        "",
+        0,
+        false,
+        None,
+        hpx_browser::protocol::ServerOptions {
+            allow_private_network: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut client = CdpClient::connect(cdp.port()).await;
+    client.send("Page.enable", json!({})).await;
+    client.send("Network.enable", json!({})).await;
+    client.send("Runtime.enable", json!({})).await;
+    client
+        .send(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*child*", "resourceType": "Document" }] }),
+        )
+        .await;
+
+    client
+        .start("Page.navigate", json!({ "url": format!("http://{addr}/") }))
+        .await;
+
+    let paused = loop {
+        let message = client.next_message().await;
+        if message["method"] == "Fetch.requestPaused" {
+            break message;
+        }
+    };
+    assert_eq!(paused["params"]["resourceType"], "Document", "{paused}");
+    let request_id = paused["params"]["requestId"]
+        .as_str()
+        .expect("requestId")
+        .to_string();
+    client
+        .send(
+            "Fetch.fulfillRequest",
+            json!({
+                "requestId": request_id,
+                "responseCode": 200,
+                "responseHeaders": [{ "name": "content-type", "value": "text/html" }],
+                "body": base64_encode("<html><body>iframe-body</body></html>"),
+            }),
+        )
+        .await;
+
+    let text = client
+        .send(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.body.textContent",
+                "contextId": 2,
+                "returnByValue": true,
+            }),
+        )
+        .await;
+    assert_eq!(text["result"]["result"]["value"], "iframe-body", "{text}");
+
+    let events = client.take_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["method"] == "Network.responseReceived"
+                && event["params"]["type"] == "Document"
+                && event["params"]["response"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/child"))),
+        "missing iframe network response: {events:?}"
+    );
+
+    server.abort();
+}
+
 fn base64_encode(input: &str) -> String {
     use base64_simd::STANDARD;
     STANDARD.encode_to_string(input.as_bytes())
@@ -1442,13 +1828,14 @@ async fn network_get_response_body_returns_the_document() {
     .unwrap();
     let mut client = CdpClient::connect(cdp.port()).await;
     client.send("Network.enable", json!({})).await;
-    client.send("Page.navigate", json!({ "url": url })).await;
+    let nav = client.send("Page.navigate", json!({ "url": url })).await;
+    let loader_id = nav["result"]["loaderId"]
+        .as_str()
+        .expect("navigation loaderId")
+        .to_string();
 
     let body = client
-        .send(
-            "Network.getResponseBody",
-            json!({ "requestId": "loader-1" }),
-        )
+        .send("Network.getResponseBody", json!({ "requestId": loader_id }))
         .await;
     let encoded = body["result"]["body"].as_str().expect("body");
     let decoded = base64_decode(encoded);
@@ -1456,6 +1843,16 @@ async fn network_get_response_body_returns_the_document() {
         String::from_utf8_lossy(&decoded).contains("RESPONSE-BODY"),
         "{body}"
     );
+
+    // An id that was never emitted must fail instead of returning the last
+    // document body.
+    let missing = client
+        .send(
+            "Network.getResponseBody",
+            json!({ "requestId": "loader-404" }),
+        )
+        .await;
+    assert!(missing.get("error").is_some(), "{missing}");
     server.abort();
 }
 

@@ -75,11 +75,36 @@ pub struct WptReport {
     pub subtests_passed: usize,
     /// Total subtests observed.
     pub subtests_total: usize,
-    /// `subtests_passed / subtests_total`.
+    /// Passing units over all units.
+    ///
+    /// A test file that produced no subtests counts as one unit, so a
+    /// missing or crashed file lowers the rate instead of disappearing
+    /// from the denominator.
     pub pass_rate: f64,
 }
 
 impl WptReport {
+    /// `true` when every listed WPT file ran and every subtest passed.
+    ///
+    /// An empty file list is not a passing run: a runner that silently served
+    /// nothing must not turn CI green.
+    #[must_use]
+    pub fn all_passed(&self) -> bool {
+        !self.tests.is_empty()
+            && self.subtests_total > 0
+            && self.tests.iter().all(|test| test.status == "PASS")
+            && self.subtests_passed == self.subtests_total
+    }
+
+    /// Number of test files that did not finish in `PASS`.
+    #[must_use]
+    pub fn failed_files(&self) -> usize {
+        self.tests
+            .iter()
+            .filter(|test| test.status != "PASS")
+            .count()
+    }
+
     /// Render a Markdown summary with a per-file table and failing subtests.
     #[must_use]
     pub fn to_markdown(&self) -> String {
@@ -92,11 +117,10 @@ impl WptReport {
         out.push_str("# Web Platform Tests report\n\n");
         out.push_str(&format!("- Revision: `{}`\n", self.revision));
         out.push_str(&format!(
-            "- Subtests: {}/{} ({:.1}%)\n",
-            self.subtests_passed,
-            self.subtests_total,
-            self.pass_rate * 100.0
+            "- Subtests: {}/{}\n",
+            self.subtests_passed, self.subtests_total
         ));
+        out.push_str(&format!("- Pass rate: {:.1}%\n", self.pass_rate * 100.0));
         out.push_str(&format!(
             "- Files: {files_passed} passed, {} total\n\n",
             self.tests.len()
@@ -239,11 +263,45 @@ async fn run_one(page: &mut Page, url: &str, path: &str, timeout: Duration) -> T
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let raw = page
-        .evaluate("JSON.stringify(window.__hpx_wpt.tests || [])")
-        .unwrap_or_else(|_| "[]".to_string());
-    let subtests: Vec<Subtest> = serde_json::from_str(&raw).unwrap_or_default();
-    let failed = subtests.iter().any(|subtest| subtest.status != 0);
+    let raw = match page.evaluate("JSON.stringify(window.__hpx_wpt)") {
+        Ok(raw) => raw,
+        Err(error) => {
+            return TestResult {
+                path: path.to_string(),
+                status: "ERROR".to_string(),
+                subtests: Vec::new(),
+                error: Some(format!("reading testharness report failed: {error}")),
+            };
+        }
+    };
+    let report: HarnessReport = match serde_json::from_str(&raw) {
+        Ok(report) => report,
+        Err(error) => {
+            return TestResult {
+                path: path.to_string(),
+                status: "ERROR".to_string(),
+                subtests: Vec::new(),
+                error: Some(format!("malformed testharness report: {error}")),
+            };
+        }
+    };
+    if report.status != 0 {
+        return TestResult {
+            path: path.to_string(),
+            status: "ERROR".to_string(),
+            subtests: report.tests,
+            error: Some(format!("testharness status {}", report.status)),
+        };
+    }
+    if report.tests.is_empty() {
+        return TestResult {
+            path: path.to_string(),
+            status: "ERROR".to_string(),
+            subtests: Vec::new(),
+            error: Some("testharness reported no subtests".to_string()),
+        };
+    }
+    let failed = report.tests.iter().any(|subtest| subtest.status != 0);
     TestResult {
         path: path.to_string(),
         status: if failed {
@@ -251,9 +309,19 @@ async fn run_one(page: &mut Page, url: &str, path: &str, timeout: Duration) -> T
         } else {
             "PASS".to_string()
         },
-        subtests,
+        subtests: report.tests,
         error: None,
     }
+}
+
+/// Shape of the report injected into the page by [`inject_report`].
+#[derive(Debug, Deserialize)]
+struct HarnessReport {
+    /// WPT harness status: 0 = OK, 1 = ERROR, 2 = TIMEOUT, 3 = PRECONDITION_FAILED.
+    status: u8,
+    /// Subtest results recorded by testharness.
+    #[serde(default)]
+    tests: Vec<Subtest>,
 }
 
 fn summarize(tests: Vec<TestResult>) -> WptReport {
@@ -263,10 +331,22 @@ fn summarize(tests: Vec<TestResult>) -> WptReport {
         .flat_map(|test| &test.subtests)
         .filter(|subtest| subtest.status == 0)
         .count();
-    let pass_rate = if subtests_total == 0 {
+
+    // A file that yielded no subtests (missing, timeout before the harness
+    // ran, malformed report) still represents a failed unit. Counting only
+    // subtests would let those files vanish from the pass rate entirely.
+    let file_units = tests.iter().filter(|test| test.subtests.is_empty()).count();
+    let file_units_passed = tests
+        .iter()
+        .filter(|test| test.subtests.is_empty() && test.status == "PASS")
+        .count();
+    let total_units = subtests_total + file_units;
+    let passed_units = subtests_passed + file_units_passed;
+
+    let pass_rate = if total_units == 0 {
         0.0
     } else {
-        subtests_passed as f64 / subtests_total as f64
+        passed_units as f64 / total_units as f64
     };
     WptReport {
         revision: WPT_REVISION.to_string(),
@@ -450,7 +530,8 @@ mod tests {
             },
         ]);
         let markdown = report.to_markdown();
-        assert!(markdown.contains("- Subtests: 1/2 (50.0%)"));
+        assert!(markdown.contains("- Subtests: 1/2"));
+        assert!(markdown.contains("- Pass rate: 50.0%"));
         assert!(markdown.contains("- Files: 1 passed, 2 total"));
         assert!(markdown.contains("| `dom/fail.html` | FAIL | 0/1 |  |"));
         assert!(markdown.contains("## Failures"));
@@ -479,5 +560,160 @@ mod tests {
         assert_eq!(report.subtests_total, 2);
         assert_eq!(report.subtests_passed, 1);
         assert!((report.pass_rate - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn pass_rate_counts_files_that_produced_no_subtests() {
+        let report = summarize(vec![
+            TestResult {
+                path: "dom/pass.html".into(),
+                status: "PASS".into(),
+                subtests: vec![Subtest {
+                    name: "ok".into(),
+                    status: 0,
+                    message: None,
+                }],
+                error: None,
+            },
+            TestResult {
+                path: "dom/missing.html".into(),
+                status: "MISSING".into(),
+                subtests: Vec::new(),
+                error: Some("404".into()),
+            },
+        ]);
+        assert_eq!(report.subtests_total, 1);
+        assert_eq!(report.subtests_passed, 1);
+        // One passing subtest plus one file-level failure.
+        assert!((report.pass_rate - 0.5).abs() < f64::EPSILON, "{report:?}");
+    }
+    #[test]
+    fn report_predicates() {
+        let passing = WptReport {
+            revision: "r".into(),
+            tests: vec![TestResult {
+                path: "a".into(),
+                status: "PASS".into(),
+                subtests: vec![Subtest {
+                    name: "s".into(),
+                    status: 0,
+                    message: None,
+                }],
+                error: None,
+            }],
+            subtests_passed: 1,
+            subtests_total: 1,
+            pass_rate: 1.0,
+        };
+        assert!(passing.all_passed());
+        assert_eq!(passing.failed_files(), 0);
+
+        let empty = WptReport {
+            revision: "r".into(),
+            tests: Vec::new(),
+            subtests_passed: 0,
+            subtests_total: 0,
+            pass_rate: 0.0,
+        };
+        assert!(!empty.all_passed());
+        assert_eq!(empty.failed_files(), 0);
+
+        let failing = WptReport {
+            revision: "r".into(),
+            tests: vec![
+                TestResult {
+                    path: "a".into(),
+                    status: "PASS".into(),
+                    subtests: vec![Subtest {
+                        name: "s".into(),
+                        status: 0,
+                        message: None,
+                    }],
+                    error: None,
+                },
+                TestResult {
+                    path: "b".into(),
+                    status: "FAIL".into(),
+                    subtests: vec![Subtest {
+                        name: "s".into(),
+                        status: 1,
+                        message: None,
+                    }],
+                    error: None,
+                },
+            ],
+            subtests_passed: 1,
+            subtests_total: 2,
+            pass_rate: 0.5,
+        };
+        assert!(!failing.all_passed());
+        assert_eq!(failing.failed_files(), 1);
+        assert!(failing.to_markdown().contains("## Failures"));
+    }
+
+    #[test]
+    fn escape_and_mime_helpers() {
+        assert_eq!(escape_markdown("a|b\nc"), "a\\|b c");
+        for (path, expected) in [
+            ("a.html", "text/html; charset=utf-8"),
+            ("a.js", "application/javascript; charset=utf-8"),
+            ("a.css", "text/css; charset=utf-8"),
+            ("a.json", "application/json"),
+            ("a.png", "image/png"),
+            ("a.svg", "image/svg+xml"),
+            ("a.bin", "application/octet-stream"),
+            ("noext", "application/octet-stream"),
+        ] {
+            assert_eq!(mime_for(path), expected, "{path}");
+        }
+
+        let response = status(StatusCode::NOT_FOUND, "missing");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn inject_report_without_head_prepends() {
+        let out = inject_report("<html><body></body></html>");
+        assert!(out.starts_with("<script>"));
+        assert!(out.contains("__hpx_wpt"));
+        let out = inject_report("<html><head></head><body></body></html>");
+        assert!(out.contains("</head>"));
+        assert!(!out.contains("testharnessreport.js"));
+    }
+
+    #[test]
+    fn list_and_checkout_errors() {
+        let missing = std::env::temp_dir().join("hpx-wpt-does-not-exist.txt");
+        assert!(matches!(read_list(&missing), Err(WptError::Io(_))));
+        assert!(checkout_revision(Path::new("/nonexistent-hpx-wpt-root")).is_none());
+        assert!(checkout_revision(Path::new(env!("CARGO_MANIFEST_DIR"))).is_some());
+    }
+
+    #[tokio::test]
+    async fn run_rejects_missing_root_and_reports_missing_files() {
+        assert!(matches!(
+            Box::pin(run(
+                Path::new("/nonexistent-hpx-wpt-root"),
+                &[],
+                Duration::from_secs(1)
+            ))
+            .await,
+            Err(WptError::MissingRoot(_))
+        ));
+
+        let dir = std::env::temp_dir().join("hpx-wpt-run-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = Box::pin(run(
+            &dir,
+            &["missing.html".to_string()],
+            Duration::from_secs(1),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(report.tests.len(), 1);
+        assert_eq!(report.tests[0].status, "MISSING");
+        assert_eq!(report.failed_files(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

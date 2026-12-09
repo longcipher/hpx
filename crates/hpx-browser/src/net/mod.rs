@@ -16,8 +16,85 @@ use std::{collections::HashMap, sync::Arc};
 
 use arc_swap::ArcSwap;
 pub use cookies::CookieJar;
+use hpx::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::sync::Mutex;
 use url::Url;
+
+/// DNS resolver that drops forbidden addresses before the connector sees
+/// them.
+///
+/// The per-request [`is_forbidden_resolved`](ssrf::is_forbidden_resolved)
+/// check produces a friendly `NetError::Ssrf`, but resolving there and then
+/// resolving again inside the connector leaves a DNS-rebinding window. This
+/// resolver closes it: the connector connects to exactly the addresses that
+/// passed the filter.
+#[derive(Clone)]
+struct SsrfResolver {
+    allow_private_network: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Resolve for SsrfResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name
+            .as_str()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let allow = self
+            .allow_private_network
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+
+            let mut safe = Vec::new();
+            for addr in addrs {
+                if allow || !ssrf::is_forbidden_ip(&addr.ip()) {
+                    safe.push(addr);
+                }
+            }
+            if safe.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "SSRF: host resolves only to forbidden addresses",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(safe.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Fetch `credentials` mode for JS-originated requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CredentialsMode {
+    /// Never send cookies.
+    Omit,
+    /// Send cookies only when the target shares the page's origin.
+    SameOrigin,
+    /// Always send cookies.
+    Include,
+}
+
+impl CredentialsMode {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "omit" => Self::Omit,
+            "include" => Self::Include,
+            _ => Self::SameOrigin,
+        }
+    }
+
+    fn allows(self, page_origin: Option<&Url>, target: &Url) -> bool {
+        match self {
+            Self::Omit => false,
+            Self::Include => true,
+            Self::SameOrigin => page_origin.is_some_and(|page| page.origin() == target.origin()),
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error
@@ -183,7 +260,13 @@ pub struct HttpClient {
     h1_only_hosts: scc::HashSet<String>,
     browser_profile: hpx::BrowserProfile,
     allow_private_network: bool,
+    /// Shared with the DNS resolver installed on `inner`; flipping it changes
+    /// which addresses subsequent resolutions may return.
+    ssrf_policy: Arc<std::sync::atomic::AtomicBool>,
     default_headers: Vec<(String, String)>,
+    /// Wire-level emulation (TLS, HTTP/2 SETTINGS, ordered headers) applied to
+    /// every client built for this page.
+    emulation: Option<hpx::Emulation>,
 }
 
 impl HttpClient {
@@ -215,10 +298,11 @@ impl HttpClient {
     /// Rebuild the transport for `config` while preserving this client's
     /// cookie/Client-Hints session.
     pub fn with_config(&self, config: &NetConfig) -> Result<Self, NetError> {
-        Self::with_session_and_proxy(
+        Self::with_session_proxy_and_emulation(
             Arc::clone(&self.session),
             self.browser_profile,
             config.proxy.clone(),
+            self.emulation.clone(),
         )
         .map(|mut client| {
             client.default_headers = self.default_headers.clone();
@@ -240,9 +324,33 @@ impl HttpClient {
         browser_profile: hpx::BrowserProfile,
         proxy: Option<hpx::Proxy>,
     ) -> Result<Self, NetError> {
+        Self::with_session_proxy_and_emulation(session, browser_profile, proxy, None)
+    }
+
+    /// Create a client from a shared session with an optional wire-level
+    /// emulation (TLS/JA3, HTTP/2 SETTINGS, ordered headers).
+    pub fn with_session_proxy_and_emulation(
+        session: Arc<SharedSession>,
+        browser_profile: hpx::BrowserProfile,
+        proxy: Option<hpx::Proxy>,
+        emulation: Option<hpx::Emulation>,
+    ) -> Result<Self, NetError> {
         let mut builder = hpx::Client::builder();
+        let ssrf_policy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let has_proxy = proxy.is_some();
+        // Pinning only applies when the destination is resolved locally. With
+        // an HTTP proxy the proxy resolves the destination, so the resolver
+        // would only see the proxy host (which may itself be a local address).
+        if !has_proxy {
+            builder = builder.dns_resolver(SsrfResolver {
+                allow_private_network: Arc::clone(&ssrf_policy),
+            });
+        }
         if let Some(proxy) = proxy {
             builder = builder.proxy(proxy);
+        }
+        if let Some(emulation) = emulation.clone() {
+            builder = builder.emulation(emulation);
         }
         let inner = builder
             .build()
@@ -256,7 +364,9 @@ impl HttpClient {
             h1_only_hosts: session.h1_only_hosts.clone(),
             browser_profile,
             allow_private_network: false,
+            ssrf_policy,
             default_headers: Vec::new(),
+            emulation,
         })
     }
 
@@ -265,8 +375,13 @@ impl HttpClient {
     }
 
     /// Update the private-network policy for subsequent requests.
+    ///
+    /// The DNS resolver installed on the underlying client shares this flag,
+    /// so the change also affects the addresses the connector may use.
     pub fn set_allow_private_network(&mut self, allow: bool) {
         self.allow_private_network = allow;
+        self.ssrf_policy
+            .store(allow, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Set headers attached to every request from this client.
@@ -280,7 +395,7 @@ impl HttpClient {
 
     /// Allow requests to private/internal IP addresses (disabled by default).
     pub fn allow_private_network(mut self, allow: bool) -> Self {
-        self.allow_private_network = allow;
+        self.set_allow_private_network(allow);
         self
     }
 
@@ -522,6 +637,34 @@ impl HttpClient {
         extra_headers: &[(String, String)],
         policy: RedirectPolicy,
     ) -> Result<Response, NetError> {
+        self.request_with_credentials(
+            method,
+            url,
+            body,
+            extra_headers,
+            policy,
+            CredentialsMode::Include,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::request`], with a Fetch `credentials` mode and the page
+    /// origin used by `same-origin`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors `request` plus the Fetch credentials inputs"
+    )]
+    pub(crate) async fn request_with_credentials(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+        extra_headers: &[(String, String)],
+        policy: RedirectPolicy,
+        credentials: CredentialsMode,
+        page_origin: Option<&Url>,
+    ) -> Result<Response, NetError> {
         let mut current_url = url.to_string();
         let mut current_method = method.to_string();
         let mut current_body = body.map(<[u8]>::to_vec);
@@ -530,12 +673,14 @@ impl HttpClient {
 
         loop {
             let parsed_current = Url::parse(&current_url)?;
+            let send_cookies = credentials.allows(page_origin, &parsed_current);
             let hpx_resp = self
                 .execute_single_request(
                     &current_method,
                     &current_url,
                     current_body.as_deref(),
                     extra_headers,
+                    send_cookies,
                 )
                 .await?;
 
@@ -578,6 +723,7 @@ impl HttpClient {
         url: &str,
         body: Option<&[u8]>,
         extra_headers: &[(String, String)],
+        send_cookies: bool,
     ) -> Result<hpx::Response, NetError> {
         let parsed = Url::parse(url)?;
 
@@ -602,11 +748,14 @@ impl HttpClient {
                     "unsupported HTTP method: {method}"
                 )));
             }
-        }
-        .emulation(self.browser_profile);
+        };
+        let builder = match &self.emulation {
+            Some(emulation) => builder.emulation(emulation.clone()),
+            None => builder.emulation(self.browser_profile),
+        };
 
         let builder = self
-            .inject_request_headers(builder, &parsed, extra_headers)
+            .inject_request_headers(builder, &parsed, extra_headers, send_cookies)
             .await;
 
         let builder = if let Some(b) = body {
@@ -626,18 +775,25 @@ impl HttpClient {
         mut builder: hpx::RequestBuilder,
         parsed: &Url,
         extra_headers: &[(String, String)],
+        send_cookies: bool,
     ) -> hpx::RequestBuilder {
-        let cookie_str = {
-            let jar = self.cookies.lock().await;
-            jar.cookies_for(parsed)
-        };
-
-        if let Some(cs) = cookie_str {
-            builder = builder.header("cookie", cs);
+        if send_cookies {
+            let cookie_str = {
+                let jar = self.cookies.lock().await;
+                jar.cookies_for(parsed)
+            };
+            if let Some(cs) = cookie_str {
+                builder = builder.header("cookie", cs);
+            }
         }
 
         for (k, v) in self.default_headers.iter().chain(extra_headers) {
-            if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
+            // The jar is authoritative for cookies; ignoring caller-supplied
+            // Cookie headers also keeps `credentials: omit` meaningful.
+            if k.eq_ignore_ascii_case("host")
+                || k.eq_ignore_ascii_case("connection")
+                || k.eq_ignore_ascii_case("cookie")
+            {
                 continue;
             }
             builder = builder.header(k.as_str(), v.as_str());
@@ -727,15 +883,18 @@ mod tests {
 
     #[test]
     fn client_creates_successfully() {
-        let client = HttpClient::new(hpx::BrowserProfile::Chrome);
-        assert!(client.is_ok());
+        let client = HttpClient::new(hpx::BrowserProfile::Chrome).expect("client");
+        assert!(!client.allow_private_network);
+        assert!(client.default_headers.is_empty());
     }
 
     #[test]
     fn with_session_creates_successfully() {
         let session = Arc::new(SharedSession::new());
-        let client = HttpClient::with_session(session, hpx::BrowserProfile::Chrome);
-        assert!(client.is_ok());
+        let client = HttpClient::with_session(Arc::clone(&session), hpx::BrowserProfile::Chrome)
+            .expect("client");
+        assert!(Arc::ptr_eq(&client.session, &session));
+        assert!(Arc::ptr_eq(&client.cookies, &session.cookies));
     }
 
     #[test]
@@ -893,36 +1052,332 @@ mod tests {
         assert!(!client.has_accept_ch("boring.example"));
     }
 
-    #[tokio::test]
-    #[ignore] // requires network
-    async fn get_request() {
-        let client = HttpClient::new(hpx::BrowserProfile::Chrome).unwrap();
-        let resp = client.get("https://httpbin.org/get").await.unwrap();
-        assert_eq!(resp.status, 200);
-        assert!(resp.text().contains("httpbin"));
+    use axum::{
+        Router,
+        http::{HeaderMap as AxumHeaders, Method, StatusCode, header},
+        response::IntoResponse,
+        routing::get,
+    };
+
+    async fn hello() -> impl IntoResponse {
+        let mut headers = AxumHeaders::new();
+        headers.insert("x-test", "hello-header".parse().expect("header"));
+        (headers, "hello")
+    }
+
+    async fn echo(headers: AxumHeaders, body: String) -> String {
+        let header = headers
+            .get("x-test")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("-");
+        let cookie = headers
+            .get(header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("-");
+        format!("{header}|{cookie}|{body}")
+    }
+
+    async fn method_echo(method: Method) -> String {
+        method.as_str().to_string()
+    }
+
+    async fn set_cookie() -> impl IntoResponse {
+        let mut headers = AxumHeaders::new();
+        headers.append(header::SET_COOKIE, "a=1; Path=/".parse().expect("cookie"));
+        headers.append(header::SET_COOKIE, "b=2; Path=/".parse().expect("cookie"));
+        (headers, "cookies")
+    }
+
+    async fn accept_ch() -> impl IntoResponse {
+        let mut headers = AxumHeaders::new();
+        headers.insert("accept-ch", "Sec-CH-UA".parse().expect("header"));
+        (headers, "ch")
+    }
+
+    async fn redirect_to_hello() -> impl IntoResponse {
+        (StatusCode::FOUND, [(header::LOCATION, "/hello")])
+    }
+
+    async fn redirect_post_to_get() -> impl IntoResponse {
+        (StatusCode::SEE_OTHER, [(header::LOCATION, "/echo-method")])
+    }
+
+    async fn redirect_loop() -> impl IntoResponse {
+        (StatusCode::FOUND, [(header::LOCATION, "/redirect-loop")])
+    }
+
+    async fn redirect_missing() -> impl IntoResponse {
+        StatusCode::FOUND
+    }
+
+    async fn not_found() -> impl IntoResponse {
+        (StatusCode::NOT_FOUND, "missing")
+    }
+
+    fn local_app() -> Router {
+        Router::new()
+            .route("/hello", get(hello))
+            .route("/echo", get(echo).post(echo))
+            .route("/echo-method", get(method_echo).post(method_echo))
+            .route("/set-cookie", get(set_cookie))
+            .route("/accept-ch", get(accept_ch))
+            .route("/redirect", get(redirect_to_hello))
+            .route(
+                "/redirect-post",
+                get(redirect_post_to_get).post(redirect_post_to_get),
+            )
+            .route("/redirect-loop", get(redirect_loop))
+            .route("/redirect-missing", get(redirect_missing))
+            .route("/missing", get(not_found))
+    }
+
+    async fn spawn_local_app() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, local_app()).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn local_client() -> HttpClient {
+        HttpClient::new(hpx::BrowserProfile::Chrome)
+            .expect("client")
+            .allow_private_network(true)
     }
 
     #[tokio::test]
-    #[ignore] // requires network
-    async fn post_request() {
-        let client = HttpClient::new(hpx::BrowserProfile::Chrome).unwrap();
-        let resp = client
-            .post("https://httpbin.org/post", "hello")
-            .await
-            .unwrap();
+    async fn local_get_and_post_round_trip() {
+        let base = spawn_local_app().await;
+        let client = local_client();
+
+        let resp = client.get(&format!("{base}/hello")).await.expect("get");
         assert_eq!(resp.status, 200);
-        assert!(resp.text().contains("hello"));
+        assert_eq!(resp.status_text, "OK");
+        assert_eq!(resp.text(), "hello");
+        assert_eq!(
+            resp.headers.get("x-test").map(String::as_str),
+            Some("hello-header")
+        );
+        assert_eq!(resp.url, format!("{base}/hello"));
+        assert!(resp.ok());
+
+        let resp = client
+            .post(&format!("{base}/echo"), "payload")
+            .await
+            .expect("post");
+        assert_eq!(resp.text(), "-|-|payload");
+
+        let resp = client
+            .get_with_headers(&format!("{base}/echo"), &[("x-test".into(), "v".into())])
+            .await
+            .expect("headers");
+        assert_eq!(resp.text(), "v|-|");
+
+        let resp = client.get(&format!("{base}/missing")).await.expect("404");
+        assert_eq!(resp.status, 404);
+        assert_eq!(resp.status_text, "Not Found");
+        assert!(!resp.ok());
     }
 
     #[tokio::test]
-    #[ignore] // requires network
-    async fn get_follow_redirects() {
-        let client = HttpClient::new(hpx::BrowserProfile::Chrome).unwrap();
+    async fn local_fetch_helpers_send_browser_headers() {
+        let base = spawn_local_app().await;
+        let client = local_client();
         let resp = client
-            .get_follow("https://httpbin.org/redirect/2", 5)
+            .fetch_get(&format!("{base}/echo"), &[], Some("http://example.com"))
             .await
-            .unwrap();
+            .expect("fetch get");
+        // The echo handler only surfaces x-test and cookie, but the request
+        // must still succeed with the injected Fetch metadata.
+        assert_eq!(resp.text(), "-|-|");
+
+        let resp = client
+            .fetch_post_bytes(
+                &format!("{base}/echo"),
+                b"bytes",
+                &[("x-test".into(), "h".into())],
+                None,
+            )
+            .await
+            .expect("fetch post");
+        assert_eq!(resp.text(), "h|-|bytes");
+    }
+
+    #[tokio::test]
+    async fn local_cookies_and_accept_ch() {
+        let base = spawn_local_app().await;
+        let client = local_client();
+
+        let resp = client
+            .get(&format!("{base}/set-cookie"))
+            .await
+            .expect("cookies");
+        assert_eq!(resp.set_cookies.len(), 2);
+        assert!(!resp.headers.contains_key("set-cookie"));
+        assert_eq!(client.cookies().lock().await.cookie_count(), 2);
+
+        let resp = client.get(&format!("{base}/echo")).await.expect("echo");
+        assert!(resp.text().contains("a=1"));
+        assert!(resp.text().contains("b=2"));
+
+        let resp = client
+            .get(&format!("{base}/accept-ch"))
+            .await
+            .expect("accept-ch");
+        assert!(resp.accept_ch_upgrade);
+        assert!(client.has_accept_ch("127.0.0.1"));
+        let resp = client
+            .get(&format!("{base}/accept-ch"))
+            .await
+            .expect("accept-ch again");
+        assert!(!resp.accept_ch_upgrade);
+
+        let url = Url::parse(&base).expect("url");
+        client
+            .inject_cookies(&url, &["injected=1".to_string()])
+            .await;
+        assert!(
+            client
+                .cookies_for_url(&url)
+                .await
+                .expect("cookies")
+                .contains("injected=1")
+        );
+        client.set_cookie_str(&url, "single=2; Path=/").await;
+        assert!(
+            client
+                .cookies_for_url(&url)
+                .await
+                .expect("cookies")
+                .contains("single=2")
+        );
+        client.clear_cookies_for_domain("127.0.0.1").await;
+        assert_eq!(client.cookies().lock().await.cookie_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn local_redirect_policies() {
+        let base = spawn_local_app().await;
+        let client = local_client();
+        let url = format!("{base}/redirect");
+
+        let resp = client.get_follow(&url, 3).await.expect("follow");
         assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "hello");
+
+        let resp = client.get(&url).await.expect("manual");
+        assert_eq!(resp.status, 302);
+        assert_eq!(
+            resp.headers.get("location").map(String::as_str),
+            Some("/hello")
+        );
+
+        let resp = client
+            .get_follow(&format!("{base}/redirect-loop"), 2)
+            .await
+            .expect("loop");
+        assert_eq!(resp.status, 302);
+
+        let err = client
+            .get_follow(&format!("{base}/redirect-missing"), 2)
+            .await
+            .expect_err("missing location");
+        assert!(err.to_string().contains("Location"));
+
+        let resp = client
+            .post_follow(&format!("{base}/redirect-post"), "body", 2)
+            .await
+            .expect("post follow");
+        assert_eq!(resp.text(), "GET");
+
+        let resp = client
+            .post_bytes_follow(
+                &format!("{base}/echo"),
+                b"raw",
+                &[("x-test".into(), "z".into())],
+                2,
+            )
+            .await
+            .expect("post bytes follow");
+        assert_eq!(resp.text(), "z|-|raw");
+    }
+
+    #[tokio::test]
+    async fn local_request_validation_errors() {
+        let base = spawn_local_app().await;
+        let client = local_client();
+
+        let err = client
+            .request(
+                "TRACE",
+                &format!("{base}/hello"),
+                None,
+                &[],
+                RedirectPolicy::Manual,
+            )
+            .await
+            .expect_err("unsupported method");
+        assert!(err.to_string().contains("unsupported HTTP method"));
+
+        let err = client.get("not a url").await.expect_err("bad url");
+        assert!(matches!(err, NetError::Url(_)));
+
+        // A closed loopback port fails in the transport layer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let err = client
+            .get(&format!("http://127.0.0.1:{port}/"))
+            .await
+            .expect_err("closed port");
+        assert!(matches!(err, NetError::Client(_) | NetError::Request(_)));
+
+        client
+            .preconnect(&format!("{base}/hello"))
+            .await
+            .expect("preconnect");
+    }
+
+    #[tokio::test]
+    async fn sessions_share_cookies_and_policy() {
+        let shared = Arc::new(SharedSession::new());
+        let a = HttpClient::with_session(Arc::clone(&shared), hpx::BrowserProfile::Chrome)
+            .expect("a")
+            .allow_private_network(true);
+        let b = HttpClient::with_session(Arc::clone(&shared), hpx::BrowserProfile::Chrome)
+            .expect("b")
+            .allow_private_network(true);
+        let base = spawn_local_app().await;
+
+        let _ = a.get(&format!("{base}/set-cookie")).await.expect("cookies");
+        let url = Url::parse(&base).expect("url");
+        assert!(
+            b.cookies_for_url(&url)
+                .await
+                .expect("cookies")
+                .contains("a=1")
+        );
+        assert!(Arc::ptr_eq(&a.cookies, &b.cookies));
+
+        let mut b = b;
+        b.set_allow_private_network(false);
+        let mut config = NetConfig::default();
+        config.allow_private_network = true;
+        assert!(b.with_config(&config).is_ok());
+        assert!(
+            HttpClient::with_session_proxy_and_emulation(
+                Arc::clone(&shared),
+                hpx::BrowserProfile::Chrome,
+                None,
+                None,
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -945,7 +1400,7 @@ mod tests {
     async fn ssrf_blocks_loopback_by_default() {
         let client = HttpClient::new(hpx::BrowserProfile::Chrome).unwrap();
         let result = client
-            .execute_single_request("GET", "http://127.0.0.1", None, &[])
+            .execute_single_request("GET", "http://127.0.0.1", None, &[], true)
             .await;
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
@@ -966,7 +1421,7 @@ mod tests {
             .allow_private_network(true);
         // This will fail with a connection error (no server listening), NOT an SSRF error
         let result = client
-            .execute_single_request("GET", "http://127.0.0.1", None, &[])
+            .execute_single_request("GET", "http://127.0.0.1", None, &[], true)
             .await;
         match result {
             Ok(_) => {}
@@ -981,6 +1436,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssrf_resolver_pins_only_safe_addresses() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use hpx::dns::{Name, Resolve};
+
+        let policy = Arc::new(AtomicBool::new(false));
+        let resolver = SsrfResolver {
+            allow_private_network: policy.clone(),
+        };
+
+        let error = resolver.resolve(Name::from("127.0.0.1")).await;
+        assert!(error.is_err(), "loopback must not reach the connector");
+
+        policy.store(true, Ordering::Relaxed);
+        let mut addrs = resolver
+            .resolve(Name::from("127.0.0.1"))
+            .await
+            .expect("allowed loopback");
+        assert!(addrs.any(|addr| addr.ip().is_loopback()));
+    }
+
+    #[tokio::test]
     #[ignore] // requires network: real request to a public IP is slow
     // (≈80s) and flaky in CI. The SSRF allow-list for public IPs is
     // covered deterministically by `ssrf::tests::safe_addresses_pass`,
@@ -991,7 +1468,7 @@ mod tests {
         // 93.184.216.34 is example.com — real public IP; may fail with
         // connection error in CI but must NOT be SSRF rejection.
         let result = client
-            .execute_single_request("GET", "http://93.184.216.34", None, &[])
+            .execute_single_request("GET", "http://93.184.216.34", None, &[], true)
             .await;
         match result {
             Ok(_) => {}
@@ -1003,5 +1480,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn credentials_mode_compares_origins() {
+        let page: url::Url = "https://example.com/page".parse().expect("page");
+        let same: url::Url = "https://example.com/other".parse().expect("same");
+        let cross: url::Url = "https://cdn.example.com/x".parse().expect("cross");
+        assert!(CredentialsMode::Omit == CredentialsMode::parse("omit"));
+        assert!(!CredentialsMode::Omit.allows(Some(&page), &same));
+        assert!(CredentialsMode::SameOrigin.allows(Some(&page), &same));
+        assert!(!CredentialsMode::SameOrigin.allows(Some(&page), &cross));
+        assert!(!CredentialsMode::SameOrigin.allows(None, &same));
+        assert!(CredentialsMode::Include.allows(None, &cross));
+        assert_eq!(CredentialsMode::parse("bogus"), CredentialsMode::SameOrigin);
     }
 }

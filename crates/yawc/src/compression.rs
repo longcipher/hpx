@@ -105,6 +105,12 @@ impl WebSocketExtensions {
         let rest = trimmed
             .strip_prefix(PERMESSAGE_DEFLATE)
             .ok_or_else(|| format!("expected 'permessage-deflate', got: {trimmed}"))?;
+        let rest = rest.trim_start();
+        if !rest.is_empty() && !rest.starts_with(';') {
+            return Err(format!(
+                "expected ';' after 'permessage-deflate', got: {trimmed}"
+            ));
+        }
         this.parse_extensions(rest)?;
         Ok(this)
     }

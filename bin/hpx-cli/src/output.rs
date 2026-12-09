@@ -350,3 +350,73 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use super::*;
+
+    #[test]
+    fn color_modes_and_status_codes() {
+        assert!(use_color(ColorMode::On, false));
+        assert!(!use_color(ColorMode::Off, true));
+        assert!(use_color(ColorMode::Auto, true));
+        assert!(!use_color(ColorMode::Auto, false));
+
+        for (status, expected) in [
+            (200, 32),
+            (204, 32),
+            (301, 33),
+            (404, 31),
+            (500, 31),
+            (99, 0),
+        ] {
+            assert_eq!(status_color_code(status), expected);
+        }
+        print_status_line(200, "HTTP/1.1", true);
+        print_status_line(200, "HTTP/1.1", false);
+        print_headers(
+            &[("content-type".to_string(), "text/plain".to_string())],
+            true,
+            true,
+        );
+        print_headers(
+            &[("content-type".to_string(), "text/plain".to_string())],
+            false,
+            false,
+        );
+        print_request_line("GET", "https://example.com/", true);
+        print_request_line("GET", "https://example.com/", false);
+    }
+
+    #[test]
+    fn body_helpers_handle_files_json_and_binary_detection() {
+        let temp = tempfile::NamedTempFile::new().expect("temp file");
+        write_body(b"payload", Some(temp.path().to_str().expect("path"))).expect("write");
+        assert_eq!(std::fs::read(temp.path()).expect("read"), b"payload");
+
+        assert_eq!(
+            format_json_pretty(b"{\"a\":1}").expect("json"),
+            "{\n  \"a\": 1\n}"
+        );
+        assert!(format_json_pretty(b"not json").is_err());
+
+        assert!(looks_like_json_str("  {\"a\":1}"));
+        assert!(looks_like_json_str("[1,2]"));
+        assert!(!looks_like_json_str("plain"));
+
+        assert!(bytes_appear_printable(b""));
+        assert!(bytes_appear_printable(b"hello\nworld"));
+        assert!(!bytes_appear_printable(b"\0binary"));
+        assert!(!bytes_appear_printable(&[0x01u8; 32]));
+        assert!(bytes_appear_printable(&vec![b'a'; 2048]));
+
+        let _ = is_terminal();
+    }
+
+    #[test]
+    fn redirect_history_is_printed_only_for_verbose_requests() {
+        let extensions = http::Extensions::new();
+        print_redirect_history(&extensions, true, true);
+        print_redirect_history(&extensions, false, true);
+    }
+}

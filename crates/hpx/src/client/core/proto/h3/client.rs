@@ -173,17 +173,16 @@ where
 /// 2. Convert `Request<B>` to `Request<()>` (h3 requires `Request<()>`).
 /// 3. Call `send_request.send_request(req).await` to open a new bidirectional
 ///    stream and send the request headers.
-/// 4. Send the body via `stream.send_data(chunk).await` in a loop, polling
-///    the body for frames via `poll_frame`. Trailers are ignored (Phase 1).
+/// 4. Send the body via `stream.send_data(chunk)` in a loop, forwarding a
+///    trailers frame through `stream.send_trailers`.
 /// 5. Call `stream.finish()` to half-close the send direction.
-/// 6. Call `stream.recv_response().await` to receive the response headers.
-/// 7. Collect the response body via `stream.recv_data()` until `None`, then
-///    deliver it via an `IncomingBody` channel so the caller can read it
-///    through the standard `Body` API.
+/// 6. Call `stream.recv_response()` to receive the response headers.
+/// 7. Stream the response body through an `IncomingBody` channel so the
+///    caller reads it through the standard `Body` API with backpressure.
 ///
 /// For CONNECT (Extended CONNECT) requests (RFC 9220):
-/// - Steps 4-5 are skipped (CONNECT has no body; `finish` is called without
-///   data to half-close the send direction).
+/// - Steps 4-5 are skipped (CONNECT has no body; the bidirectional stream
+///   stays open for the upgraded channel).
 /// - Step 7 is skipped; after a 200 OK response, the stream becomes a
 ///   bidirectional WebSocket data channel. The `RequestStream` is stored
 ///   in the response extensions as [`H3WebSocket`] so the caller can
@@ -233,12 +232,9 @@ where
         super::dispatch::send_request_body(&mut stream, &mut body).await?;
     }
 
-    // 4. Receive the response headers. Handle graceful STOP_SENDING
-    //    (H3_NO_ERROR) and non-graceful stream errors.
-    let response = match super::dispatch::handle_response(&mut stream).await? {
-        super::dispatch::RecvResponseResult::EarlyReturn(response) => return Ok(response),
-        super::dispatch::RecvResponseResult::Success(response) => response,
-    };
+    // 4. Receive the response headers. A stream reset/cancel is an error: the
+    //    server did not send a response.
+    let response = super::dispatch::handle_response(&mut stream).await?;
 
     // 5. For CONNECT (Extended CONNECT), do NOT collect the response body.
     //    After a 200 OK, the stream becomes a bidirectional WebSocket data
@@ -253,6 +249,7 @@ where
             inner: Arc::new(tokio::sync::Mutex::new(H3WebSocketInner {
                 stream,
                 recv_buf: Vec::new(),
+                fragment: None,
             })),
             read_timeout: None,
             write_timeout: None,
@@ -263,7 +260,7 @@ where
 
     // 5. Collect the response body and deliver it through an
     //    `IncomingBody` channel.
-    let response = super::dispatch::collect_response_body(&mut stream, response).await?;
+    let response = super::dispatch::stream_response_body(stream, response);
     Ok(response)
 }
 
@@ -388,6 +385,8 @@ struct H3WebSocketInner {
     stream: hpx_h3::client::RequestStream<hpx_h3::quinn::BidiStream<Bytes>, Bytes>,
     /// Buffer for accumulating partial WebSocket frame data from `recv_data()`.
     recv_buf: Vec<u8>,
+    /// In-progress fragmented message: `(data opcode, accumulated payload)`.
+    fragment: Option<(u8, Vec<u8>)>,
 }
 
 /// A WebSocket-over-h3 transport backed by an h3 `RequestStream`.
@@ -441,6 +440,7 @@ impl H3WebSocket {
             inner: Arc::new(tokio::sync::Mutex::new(H3WebSocketInner {
                 stream,
                 recv_buf: Vec::new(),
+                fragment: None,
             })),
             read_timeout: None,
             write_timeout: None,
@@ -502,6 +502,7 @@ impl H3WebSocket {
         code: Option<u16>,
         reason: Option<&str>,
     ) -> Result<(), WsError> {
+        validate_close(code, reason)?;
         let payload = build_close_payload(code, reason);
         self.send_frame(0x8, &payload).await
     }
@@ -525,8 +526,18 @@ impl H3WebSocket {
         let mut inner = self.inner.lock().await;
 
         loop {
-            // Try to parse a frame from the accumulated buffer.
-            if let Some(msg) = Self::try_parse_frame(&mut inner.recv_buf, self.max_frame_size)? {
+            // Split the `MutexGuard` into disjoint field borrows so the frame
+            // parser can update the fragmentation state while reading the
+            // receive buffer.
+            let parsed = {
+                let state = &mut *inner;
+                Self::try_parse_frame(
+                    &mut state.recv_buf,
+                    self.max_frame_size,
+                    &mut state.fragment,
+                )?
+            };
+            if let Some(msg) = parsed {
                 // Auto-respond to ping with pong per RFC 6455 §5.5.3.
                 if let WsMessage::Ping(ref data) = msg {
                     drop(inner);
@@ -546,9 +557,11 @@ impl H3WebSocket {
                         data.copy_to_bytes(len)
                     }
                     Ok(Ok(None)) => {
-                        // Stream closed cleanly. If there's buffered data,
-                        // it's an incomplete frame.
-                        return Ok(None);
+                        return if eof_ends_cleanly(&inner.recv_buf, &inner.fragment) {
+                            Ok(None)
+                        } else {
+                            Err(WsError::FrameMalformed("stream ended mid-message"))
+                        };
                     }
                     Ok(Err(e)) => return Err(WsError::Stream(e)),
                     Err(_elapsed) => return Err(WsError::Timeout),
@@ -560,7 +573,13 @@ impl H3WebSocket {
                         let len = data.remaining();
                         data.copy_to_bytes(len)
                     }
-                    Ok(None) => return Ok(None),
+                    Ok(None) => {
+                        return if eof_ends_cleanly(&inner.recv_buf, &inner.fragment) {
+                            Ok(None)
+                        } else {
+                            Err(WsError::FrameMalformed("stream ended mid-message"))
+                        };
+                    }
                     Err(e) => return Err(WsError::Stream(e)),
                 }
             };
@@ -579,6 +598,12 @@ impl H3WebSocket {
     /// Build and send a WebSocket frame with the given opcode and payload.
     /// Client frames are masked per RFC 6455 §5.3.
     async fn send_frame(&self, opcode: u8, payload: &[u8]) -> Result<(), WsError> {
+        if opcode >= 0x8 && payload.len() > 125 {
+            return Err(WsError::FrameMalformed("control frame exceeds 125 bytes"));
+        }
+        if payload.len() > self.max_frame_size {
+            return Err(WsError::FrameTooLarge);
+        }
         let frame = build_ws_frame(opcode, payload);
         let frame_bytes = Bytes::from(frame);
 
@@ -596,11 +621,13 @@ impl H3WebSocket {
     /// Try to parse a complete WebSocket frame from the buffer.
     ///
     /// On success, returns `Ok(Some(message))` and consumes the frame bytes
-    /// from the buffer. Returns `Ok(None)` if more data is needed. Returns
-    /// `Err` if the frame is malformed or exceeds `max_frame_size`.
+    /// from the buffer. Returns `Ok(None)` if more data is needed (or a
+    /// fragmented message is still in progress). Returns `Err` if the frame is
+    /// malformed or exceeds `max_frame_size`.
     fn try_parse_frame(
         buf: &mut Vec<u8>,
         max_frame_size: usize,
+        fragment: &mut Option<(u8, Vec<u8>)>,
     ) -> Result<Option<WsMessage>, WsError> {
         if buf.len() < 2 {
             return Ok(None);
@@ -608,10 +635,20 @@ impl H3WebSocket {
 
         let byte0 = buf[0];
         let byte1 = buf[1];
-        let _fin = byte0 & 0x80 != 0;
+        let fin = byte0 & 0x80 != 0;
+        let rsv = byte0 & 0x70;
         let opcode = byte0 & 0x0F;
         let masked = byte1 & 0x80 != 0;
         let mut payload_len = u64::from(byte1 & 0x7F);
+
+        // No extension is negotiated, so every RSV bit must be zero.
+        if rsv != 0 {
+            return Err(WsError::FrameMalformed("reserved frame bits set"));
+        }
+        // RFC 6455 §5.1: server-to-client frames MUST NOT be masked.
+        if masked {
+            return Err(WsError::FrameMalformed("server frame is masked"));
+        }
 
         // Determine header size.
         let mut header_len = 2usize;
@@ -631,13 +668,6 @@ impl H3WebSocket {
             header_len = 10;
         }
 
-        // Mask key is present for client-to-server frames.
-        // Server-to-client frames must NOT be masked (RFC 6455 §5.1).
-        if masked {
-            header_len += 4;
-        }
-
-        // Check if we have the full frame.
         let payload_len_usize = match usize::try_from(payload_len) {
             Ok(n) => n,
             Err(_) => return Err(WsError::FrameMalformed("payload length overflow")),
@@ -646,39 +676,65 @@ impl H3WebSocket {
         if payload_len_usize > max_frame_size {
             return Err(WsError::FrameTooLarge);
         }
+        // RFC 6455 §5.5: control frames are never fragmented and carry at
+        // most 125 bytes.
+        if opcode >= 0x8 && (!fin || payload_len_usize > 125) {
+            return Err(WsError::FrameMalformed("invalid control frame"));
+        }
 
         let total_len = header_len + payload_len_usize;
         if buf.len() < total_len {
             return Ok(None);
         }
 
-        // Extract payload, applying mask if needed.
-        let mut payload: Vec<u8> = buf[header_len..total_len].to_vec();
-        if masked {
-            let mask_key = [
-                buf[header_len - 4],
-                buf[header_len - 3],
-                buf[header_len - 2],
-                buf[header_len - 1],
-            ];
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask_key[i % 4];
-            }
-        }
-
-        // Remove the frame from the buffer.
+        let payload: Vec<u8> = buf[header_len..total_len].to_vec();
         buf.drain(..total_len);
 
-        // Build the message from opcode.
         let msg = match opcode {
-            0x1 => {
-                let text = String::from_utf8(payload)
-                    .map_err(|_| WsError::FrameMalformed("text frame contains invalid UTF-8"))?;
-                WsMessage::Text(text)
+            0x0 => {
+                // Continuation frame.
+                let Some((data_opcode, mut accumulated)) = fragment.take() else {
+                    return Err(WsError::FrameMalformed(
+                        "continuation frame without an open message",
+                    ));
+                };
+                accumulated.extend_from_slice(&payload);
+                if !fin {
+                    *fragment = Some((data_opcode, accumulated));
+                    return Ok(None);
+                }
+                match data_opcode {
+                    0x1 => {
+                        let text = String::from_utf8(accumulated).map_err(|_| {
+                            WsError::FrameMalformed("text message contains invalid UTF-8")
+                        })?;
+                        WsMessage::Text(text)
+                    }
+                    0x2 => WsMessage::Binary(accumulated),
+                    _ => return Err(WsError::FrameMalformed("invalid fragmented opcode")),
+                }
             }
-            0x2 => WsMessage::Binary(payload),
+            0x1 | 0x2 => {
+                if fragment.is_some() {
+                    return Err(WsError::FrameMalformed(
+                        "new data frame while a fragmented message is open",
+                    ));
+                }
+                if !fin {
+                    *fragment = Some((opcode, payload));
+                    return Ok(None);
+                }
+                if opcode == 0x1 {
+                    let text = String::from_utf8(payload).map_err(|_| {
+                        WsError::FrameMalformed("text frame contains invalid UTF-8")
+                    })?;
+                    WsMessage::Text(text)
+                } else {
+                    WsMessage::Binary(payload)
+                }
+            }
             0x8 => {
-                let (code, reason) = parse_close_payload(&payload);
+                let (code, reason) = parse_close_payload(&payload)?;
                 WsMessage::Close { code, reason }
             }
             0x9 => WsMessage::Ping(payload),
@@ -691,6 +747,34 @@ impl H3WebSocket {
 }
 
 // ── WebSocket framing helpers (free functions) ──
+
+/// Whether a clean stream end leaves no unfinished frame or fragmented
+/// message behind.
+fn eof_ends_cleanly(recv_buf: &[u8], fragment: &Option<(u8, Vec<u8>)>) -> bool {
+    recv_buf.is_empty() && fragment.is_none()
+}
+
+/// Validate an outgoing close code/reason pair per RFC 6455 §5.5.1.
+fn validate_close(code: Option<u16>, reason: Option<&str>) -> Result<(), WsError> {
+    if let Some(code) = code
+        && !valid_close_code(code)
+    {
+        return Err(WsError::FrameMalformed("invalid close code"));
+    }
+    if let Some(reason) = reason {
+        if reason.len() > 123 {
+            return Err(WsError::FrameMalformed("close reason exceeds 123 bytes"));
+        }
+        // A close payload that starts with reason bytes would be parsed as a
+        // status code by the peer (RFC 6455 §5.5.1).
+        if code.is_none() && !reason.is_empty() {
+            return Err(WsError::FrameMalformed(
+                "close reason requires a status code",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Build a complete WebSocket frame (client → server, masked).
 ///
@@ -731,18 +815,9 @@ fn build_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 /// cryptographic — it only needs to be unpredictable enough to thwart
 /// cache-poisoning attacks (RFC 6455 §10.3).
 fn generate_mask_key() -> [u8; 4] {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    // Mix with a simple xorshift to get more entropy from the timestamp.
-    let mut x = nanos as u64;
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    x.to_ne_bytes()[..4]
-        .try_into()
-        .unwrap_or([0x37, 0xfa, 0x21, 0x3d])
+    // RFC 6455 §5.3 requires a strong source of entropy; a timestamp-derived
+    // key is predictable and enables cache-poisoning attacks.
+    rand::random::<[u8; 4]>()
 }
 
 /// Build the payload for a close frame from an optional code and reason.
@@ -758,14 +833,30 @@ fn build_close_payload(code: Option<u16>, reason: Option<&str>) -> Vec<u8> {
 }
 
 /// Parse a close frame payload into an optional code and reason.
-fn parse_close_payload(payload: &[u8]) -> (Option<u16>, Option<String>) {
+fn parse_close_payload(payload: &[u8]) -> Result<(Option<u16>, Option<String>), WsError> {
+    if payload.len() == 1 {
+        return Err(WsError::FrameMalformed("close frame with a 1-byte payload"));
+    }
     let code = (payload.len() >= 2).then(|| u16::from_be_bytes([payload[0], payload[1]]));
+    if let Some(code) = code
+        && !valid_close_code(code)
+    {
+        return Err(WsError::FrameMalformed("invalid close code"));
+    }
     let reason = if payload.len() > 2 {
-        String::from_utf8(payload[2..].to_vec()).ok()
+        Some(
+            String::from_utf8(payload[2..].to_vec())
+                .map_err(|_| WsError::FrameMalformed("close reason contains invalid UTF-8"))?,
+        )
     } else {
         None
     };
-    (code, reason)
+    Ok((code, reason))
+}
+
+/// RFC 6455 §7.4.1: codes that may appear on the wire.
+fn valid_close_code(code: u16) -> bool {
+    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
 }
 
 #[cfg(test)]
@@ -996,5 +1087,291 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), task_handle).await;
 
         Ok(())
+    }
+
+    fn server_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 126);
+        let mut frame = vec![(if fin { 0x80 } else { 0 }) | opcode];
+        frame.push(payload.len() as u8);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn parse_frame(buf: &[u8], max_frame_size: usize) -> Result<Option<WsMessage>, WsError> {
+        let mut buf = buf.to_vec();
+        let mut fragment = None;
+        H3WebSocket::try_parse_frame(&mut buf, max_frame_size, &mut fragment)
+    }
+
+    #[test]
+    fn build_ws_frame_masks_payloads_of_every_length_class() {
+        for len in [0usize, 5, 125, 126, 65_535, 65_536] {
+            let payload = vec![0xA5u8; len];
+            let frame = build_ws_frame(0x2, &payload);
+            assert_eq!(frame[0], 0x82);
+            assert_ne!(frame[1] & 0x80, 0, "mask bit must be set");
+            let header_len = if len < 126 {
+                2
+            } else if len <= 0xFFFF {
+                4
+            } else {
+                10
+            };
+            assert_eq!(frame.len(), header_len + 4 + len);
+            let key = &frame[header_len..header_len + 4];
+            let unmasked: Vec<u8> = frame[header_len + 4..]
+                .iter()
+                .enumerate()
+                .map(|(i, byte)| byte ^ key[i % 4])
+                .collect();
+            assert_eq!(unmasked, payload);
+        }
+    }
+
+    #[test]
+    fn build_and_parse_close_payload_round_trip() {
+        assert!(build_close_payload(None, None).is_empty());
+        assert_eq!(build_close_payload(Some(1000), None), 1000u16.to_be_bytes());
+        assert_eq!(build_close_payload(Some(1001), Some("bye")), b"\x03\xe9bye");
+        assert_eq!(parse_close_payload(&[]).expect("empty"), (None, None));
+        assert_eq!(
+            parse_close_payload(&1000u16.to_be_bytes()).expect("code"),
+            (Some(1000), None)
+        );
+        assert_eq!(
+            parse_close_payload(b"\x03\xe8bye").expect("reason"),
+            (Some(1000), Some("bye".to_string()))
+        );
+        assert!(parse_close_payload(&[0x00]).is_err());
+        assert!(parse_close_payload(&1005u16.to_be_bytes()).is_err());
+        assert!(parse_close_payload(b"\x03\xe8\xff").is_err());
+    }
+
+    #[test]
+    fn valid_close_codes_follow_rfc_6455() {
+        for code in [999, 1004, 1005, 1006, 1015, 2999, 5000] {
+            assert!(!valid_close_code(code), "{code} must be invalid");
+        }
+        for code in [1000, 1001, 1002, 1003, 1007, 1014, 3000, 4999] {
+            assert!(valid_close_code(code), "{code} must be valid");
+        }
+    }
+
+    #[test]
+    fn ws_error_display_and_source() {
+        assert_eq!(
+            WsError::Timeout.to_string(),
+            "WebSocket operation timed out"
+        );
+        assert_eq!(
+            WsError::FrameTooLarge.to_string(),
+            "WebSocket frame payload exceeds max size"
+        );
+        assert_eq!(
+            WsError::FrameMalformed("bad").to_string(),
+            "WebSocket frame malformed: bad"
+        );
+        assert!(std::error::Error::source(&WsError::FrameMalformed("bad")).is_none());
+    }
+
+    #[test]
+    fn try_parse_frame_waits_for_incomplete_headers() {
+        assert!(parse_frame(&[], 1024).expect("empty").is_none());
+        assert!(parse_frame(&[0x81], 1024).expect("one byte").is_none());
+        assert!(
+            parse_frame(&[0x81, 126], 1024)
+                .expect("len16 header")
+                .is_none()
+        );
+        assert!(
+            parse_frame(&[0x81, 126, 0], 1024)
+                .expect("len16 partial")
+                .is_none()
+        );
+        assert!(
+            parse_frame(&[0x81, 127], 1024)
+                .expect("len64 header")
+                .is_none()
+        );
+        assert!(
+            parse_frame(&[0x81, 127, 0, 0, 0, 0, 0, 0, 0], 1024)
+                .expect("len64 partial")
+                .is_none()
+        );
+
+        let mut extended = vec![0x81, 126, 0, 3];
+        extended.extend_from_slice(b"abc");
+        assert_eq!(
+            parse_frame(&extended, 1024).expect("extended"),
+            Some(WsMessage::Text("abc".to_string()))
+        );
+
+        let mut extended64 = vec![0x81, 127];
+        extended64.extend_from_slice(&3u64.to_be_bytes());
+        extended64.extend_from_slice(b"abc");
+        assert_eq!(
+            parse_frame(&extended64, 1024).expect("extended64"),
+            Some(WsMessage::Text("abc".to_string()))
+        );
+    }
+
+    #[test]
+    fn try_parse_frame_rejects_invalid_frames() {
+        assert!(matches!(
+            parse_frame(&[0xC1, 0x00], 1024),
+            Err(WsError::FrameMalformed("reserved frame bits set"))
+        ));
+        let masked = [0x81, 0x81, 0, 0, 0, 0, b'x'];
+        assert!(matches!(
+            parse_frame(&masked, 1024),
+            Err(WsError::FrameMalformed("server frame is masked"))
+        ));
+
+        let too_large = server_frame(true, 0x2, b"ab");
+        assert!(matches!(
+            parse_frame(&too_large, 1),
+            Err(WsError::FrameTooLarge)
+        ));
+
+        let fragmented_ping = server_frame(false, 0x9, b"");
+        assert!(matches!(
+            parse_frame(&fragmented_ping, 1024),
+            Err(WsError::FrameMalformed("invalid control frame"))
+        ));
+
+        let mut oversized_ping = vec![0x89, 126, 0, 126];
+        oversized_ping.extend(std::iter::repeat_n(b'x', 126));
+        assert!(matches!(
+            parse_frame(&oversized_ping, 1024),
+            Err(WsError::FrameMalformed("invalid control frame"))
+        ));
+
+        let continuation = server_frame(true, 0x0, b"x");
+        assert!(matches!(
+            parse_frame(&continuation, 1024),
+            Err(WsError::FrameMalformed(
+                "continuation frame without an open message"
+            ))
+        ));
+
+        let unknown = server_frame(true, 0x3, b"x");
+        assert!(matches!(
+            parse_frame(&unknown, 1024),
+            Err(WsError::FrameMalformed("unknown opcode"))
+        ));
+
+        let invalid_utf8 = server_frame(true, 0x1, &[0xff]);
+        assert!(matches!(
+            parse_frame(&invalid_utf8, 1024),
+            Err(WsError::FrameMalformed("text frame contains invalid UTF-8"))
+        ));
+    }
+
+    #[test]
+    fn try_parse_frame_handles_fragmentation() {
+        let mut buf = server_frame(false, 0x1, b"hel");
+        let mut fragment = None;
+        assert!(
+            H3WebSocket::try_parse_frame(&mut buf, 1024, &mut fragment)
+                .expect("first fragment")
+                .is_none()
+        );
+        assert!(matches!(fragment, Some((0x1, ref data)) if data == b"hel"));
+
+        let mut second = server_frame(false, 0x0, b"lo ");
+        assert!(
+            H3WebSocket::try_parse_frame(&mut second, 1024, &mut fragment)
+                .expect("second fragment")
+                .is_none()
+        );
+        let mut last = server_frame(true, 0x0, b"world");
+        assert_eq!(
+            H3WebSocket::try_parse_frame(&mut last, 1024, &mut fragment).expect("last fragment"),
+            Some(WsMessage::Text("hello world".to_string()))
+        );
+        assert!(fragment.is_none());
+
+        let mut fragment = Some((0x2, Vec::new()));
+        let mut data = server_frame(true, 0x1, b"x");
+        assert!(matches!(
+            H3WebSocket::try_parse_frame(&mut data, 1024, &mut fragment),
+            Err(WsError::FrameMalformed(
+                "new data frame while a fragmented message is open"
+            ))
+        ));
+
+        let mut fragment = Some((0x9, Vec::new()));
+        let mut continuation = server_frame(true, 0x0, b"x");
+        assert!(matches!(
+            H3WebSocket::try_parse_frame(&mut continuation, 1024, &mut fragment),
+            Err(WsError::FrameMalformed("invalid fragmented opcode"))
+        ));
+
+        let mut fragment = Some((0x1, b"ab".to_vec()));
+        let mut continuation = server_frame(true, 0x0, &[0xff]);
+        assert!(matches!(
+            H3WebSocket::try_parse_frame(&mut continuation, 1024, &mut fragment),
+            Err(WsError::FrameMalformed(
+                "text message contains invalid UTF-8"
+            ))
+        ));
+    }
+
+    #[test]
+    fn try_parse_frame_decodes_data_control_and_close_messages() {
+        assert_eq!(
+            parse_frame(&server_frame(true, 0x1, b"hi"), 1024).expect("text"),
+            Some(WsMessage::Text("hi".to_string()))
+        );
+        assert_eq!(
+            parse_frame(&server_frame(true, 0x2, b"bin"), 1024).expect("binary"),
+            Some(WsMessage::Binary(b"bin".to_vec()))
+        );
+        assert_eq!(
+            parse_frame(&server_frame(true, 0x9, b"ping"), 1024).expect("ping"),
+            Some(WsMessage::Ping(b"ping".to_vec()))
+        );
+        assert_eq!(
+            parse_frame(&server_frame(true, 0xA, b"pong"), 1024).expect("pong"),
+            Some(WsMessage::Pong(b"pong".to_vec()))
+        );
+        assert_eq!(
+            parse_frame(&server_frame(true, 0x8, b"\x03\xe9bye"), 1024).expect("close"),
+            Some(WsMessage::Close {
+                code: Some(1001),
+                reason: Some("bye".to_string()),
+            })
+        );
+    }
+
+    #[test]
+    fn eof_is_clean_only_without_partial_frame_or_message() {
+        assert!(eof_ends_cleanly(b"", &None));
+        assert!(!eof_ends_cleanly(b"partial", &None));
+        assert!(!eof_ends_cleanly(b"", &Some((0x1, b"half".to_vec()))));
+        assert!(!eof_ends_cleanly(b"x", &Some((0x2, vec![1]))));
+    }
+
+    #[test]
+    fn close_validation_rejects_invalid_combinations() {
+        assert!(validate_close(None, None).is_ok());
+        assert!(validate_close(None, Some("")).is_ok());
+        assert!(validate_close(Some(1000), None).is_ok());
+        assert!(validate_close(Some(1000), Some("bye")).is_ok());
+        assert!(validate_close(Some(3000), Some(&"x".repeat(123))).is_ok());
+        assert!(matches!(
+            validate_close(Some(1005), None),
+            Err(WsError::FrameMalformed("invalid close code"))
+        ));
+        assert!(matches!(
+            validate_close(Some(1000), Some(&"x".repeat(124))),
+            Err(WsError::FrameMalformed("close reason exceeds 123 bytes"))
+        ));
+        assert!(matches!(
+            validate_close(None, Some("bye")),
+            Err(WsError::FrameMalformed(
+                "close reason requires a status code"
+            ))
+        ));
     }
 }

@@ -106,6 +106,15 @@ pub enum DownloadError {
         actual: u64,
     },
 
+    /// A 206 response carried a missing or mismatched `Content-Range`.
+    #[error("invalid Content-Range for {expected}: {actual:?}")]
+    InvalidContentRange {
+        /// Requested range, formatted as `start-end`.
+        expected: String,
+        /// Server header value, when present.
+        actual: Option<String>,
+    },
+
     /// Remote server did not provide `Content-Length`; download size unknown.
     #[error("server did not provide Content-Length; cannot determine download size")]
     UnknownContentLength,

@@ -797,4 +797,134 @@ mod tests {
         .collect();
         assert_eq!(fh.get("sec-ch-ua-mobile").map(String::as_str), Some("?1"));
     }
+    #[test]
+    fn region_languages_cover_every_tld() {
+        for (url, first) in [
+            ("https://example.de/", "de-DE"),
+            ("https://example.it/", "it-IT"),
+            ("https://example.es/", "es-ES"),
+            ("https://example.nl/", "nl-NL"),
+            ("https://example.pl/", "pl-PL"),
+            ("https://example.se/", "sv-SE"),
+            ("https://example.no/", "nb-NO"),
+            ("https://example.dk/", "da-DK"),
+            ("https://example.fi/", "fi-FI"),
+            ("https://example.pt/", "pt-PT"),
+            ("https://example.com.br/", "pt-BR"),
+            ("https://example.com.mx/", "es-MX"),
+            ("https://example.com.tr/", "tr-TR"),
+            ("https://example.com.cn/", "zh-CN"),
+            ("https://example.ru/", "ru-RU"),
+            ("https://example.kr/", "ko-KR"),
+            ("https://example.tw/", "zh-TW"),
+            ("https://example.vn/", "vi-VN"),
+            ("https://example.jp/", "ja-JP"),
+        ] {
+            let langs = region_languages_for_url(url).expect(url);
+            assert_eq!(langs.first().map(String::as_str), Some(first), "{url}");
+        }
+        assert!(region_languages_for_url("not a url").is_none());
+        assert!(region_languages_for_url("mailto:x@example.com").is_none());
+        assert!(region_languages_for_url("https://localhost/").is_none());
+    }
+
+    #[test]
+    fn nav_header_dispatch_and_reload_cover_all_browsers() {
+        for profile in [chrome_147_windows(), firefox_135_macos(), safari_ios_18()] {
+            let nav = nav_headers(&profile, false);
+            assert!(!nav.is_empty());
+            let nav_ch = nav_headers(&profile, true);
+            assert!(!nav_ch.is_empty());
+            let reload = nav_headers_reload(&profile, "https://example.com/prev", false);
+            assert!(
+                reload
+                    .iter()
+                    .any(|(k, v)| k == "referer" && v.contains("prev"))
+            );
+            let fetch = nav_headers_fetch(
+                &profile,
+                "https://example.com/app.js",
+                Some("https://example.com"),
+            );
+            assert!(fetch.iter().any(|(k, _)| k == "user-agent"));
+        }
+    }
+
+    #[test]
+    fn firefox_and_safari_reload_and_fetch_builders() {
+        let firefox = firefox_135_macos();
+        let reload = firefox_headers_reload(&firefox, "https://example.com/");
+        assert!(
+            reload
+                .iter()
+                .any(|(k, v)| k == "referer" && v == "https://example.com/")
+        );
+        let fetch = firefox_headers_fetch(
+            &firefox,
+            "https://example.com/x",
+            Some("https://example.com"),
+        );
+        assert!(fetch.iter().any(|(k, _)| k == "origin"));
+        let fetch_no_origin = firefox_headers_fetch(&firefox, "https://example.com/x", None);
+        assert!(!fetch_no_origin.iter().any(|(k, _)| k == "origin"));
+
+        let safari = safari_ios_18();
+        let reload = safari_headers_reload(&safari, "https://example.com/");
+        assert!(!reload.is_empty());
+        let fetch = safari_headers_fetch(
+            &safari,
+            "https://example.com/x",
+            Some("https://example.com"),
+        );
+        assert!(!fetch.is_empty());
+    }
+
+    #[test]
+    fn sec_fetch_site_classifies_origins() {
+        assert_eq!(
+            compute_sec_fetch_site("https://example.com/a", "https://example.com/b"),
+            "same-origin"
+        );
+        assert_eq!(
+            compute_sec_fetch_site("https://sub.example.com/a", "https://example.com/b"),
+            "same-site"
+        );
+        assert_eq!(
+            compute_sec_fetch_site("https://other.com/a", "https://example.com/b"),
+            "cross-site"
+        );
+        assert_eq!(
+            compute_sec_fetch_site("not a url", "also not a url"),
+            "cross-site"
+        );
+        assert_eq!(compute_sec_fetch_site("https://a/b", ""), "cross-site");
+    }
+
+    #[test]
+    fn safari_accept_language_matches_chrome_weights() {
+        assert_eq!(
+            build_safari_accept_language(&["fr-FR".into(), "fr".into()]),
+            "fr-FR,fr;q=0.9"
+        );
+        assert_eq!(build_safari_accept_language(&[]), "en-US,en;q=0.9");
+    }
+
+    #[test]
+    fn apply_region_language_ignores_unknown_and_headers_without_language() {
+        let mut headers = vec![("accept".to_string(), "*/*".to_string())];
+        apply_region_accept_language(&mut headers, "https://example.de/", "Chrome");
+        assert_eq!(headers.len(), 1);
+
+        let mut headers = vec![("accept-language".to_string(), "en-US".to_string())];
+        apply_region_accept_language(&mut headers, "https://example.com/", "Chrome");
+        assert_eq!(headers[0].1, "en-US");
+    }
+
+    #[test]
+    fn chrome_fetch_without_origin_has_no_origin_or_referer() {
+        let headers = chrome_headers_fetch(&chrome_147_windows(), "https://example.com/x", None);
+        assert!(!headers.iter().any(|(k, _)| k == "origin"));
+        assert!(!headers.iter().any(|(k, _)| k == "referer"));
+        assert!(headers.iter().any(|(k, _)| k == "priority"));
+    }
 }

@@ -305,14 +305,36 @@ impl Jar {
     /// ```
     pub fn get<U: IntoUri>(&self, name: &str, uri: U) -> Option<Cookie<'static>> {
         let uri = uri.into_uri().ok()?;
-        let host = uri.host()?;
-        let path = uri.path();
-        let path_entry = self.store.get_sync(host)?;
-        let cookie_jar = path_entry.get_sync(path)?;
-        cookie_jar
-            .get()
-            .get(name)
-            .map(|c| Cookie(c.clone().into_owned()))
+        let host = canonical_host(&uri)?;
+        // RFC 6265 §5.4 orders cookies by descending path length; the exact
+        // host wins ties so a host-only cookie is preferred over a parent
+        // domain cookie with the same path.
+        let mut best: Option<(usize, bool, Cookie<'static>)> = None;
+        self.store.iter_sync(|domain, paths| {
+            if !domain_match(&host, domain) {
+                return true;
+            }
+            let exact_host = host == domain.as_str();
+            paths.iter_sync(|path, jar| {
+                if !path_match(uri.path(), path) {
+                    return true;
+                }
+                if let Some(cookie) = jar.get(name)
+                    && (cookie.domain().is_some() || exact_host)
+                {
+                    let rank = (path.len(), exact_host);
+                    if best
+                        .as_ref()
+                        .is_none_or(|(len, exact, _)| rank > (*len, *exact))
+                    {
+                        best = Some((rank.0, rank.1, Cookie(cookie.clone().into_owned())));
+                    }
+                }
+                true
+            });
+            true
+        });
+        best.map(|(_, _, cookie)| cookie)
     }
 
     /// Get all cookies in this jar.
@@ -416,7 +438,9 @@ impl Jar {
     {
         let mut cookie: RawCookie<'static> = cookie.into();
         let Ok(uri) = uri.into_uri() else { return };
-        let host = uri.host();
+        let Some(host) = canonical_host(&uri) else {
+            return;
+        };
 
         // RFC 6265 Section 5.3 step 3: Max-Age takes precedence over Expires.
         // Store it as an absolute Expires, because the read path only checks
@@ -432,14 +456,49 @@ impl Jar {
                 .is_some_and(|dt| dt <= SystemTime::now()),
         };
 
+        // RFC 6265bis §4.1.3: cookie prefixes bind the cookie to a secure
+        // origin and, for `__Host-`, to the exact host with `Path=/`.
+        let secure = cookie.secure().unwrap_or(false);
+        let https = uri.is_https();
+        let name = cookie.name();
+        if name.starts_with("__Secure-") && (!secure || !https) {
+            return;
+        }
+        if name.starts_with("__Host-")
+            && (!secure || !https || cookie.domain().is_some() || cookie.path() != Some("/"))
+        {
+            return;
+        }
+        if cookie.same_site() == Some(SameSite::None) && !secure {
+            return;
+        }
+
+        // RFC 6265 Section 5.2.4: a Path attribute that is empty or does not
+        // start with "/" is ignored; use the request's default path instead.
+        let path = match cookie.path() {
+            Some(path) if path.starts_with('/') => path.to_owned(),
+            _ => normalize_path(&uri).to_owned(),
+        };
+        cookie.set_path(path.clone());
+
+        // RFC 6265 §5.2.3 canonicalization: lowercase, strip one leading dot,
+        // reject empty/trailing-dot values and strip a non-standard port.
+        let requested_domain = match cookie.domain() {
+            Some(domain) => match canonical_domain(domain) {
+                Some(domain) => Some(domain),
+                None => return,
+            },
+            None => None,
+        };
+
         // Public Suffix List check (RFC 6265 Section 5.3 step 5): reject
         // cookies whose `Domain` attribute is itself a public suffix (e.g.
         // `co.uk`, `github.io`) to prevent cross-registrable-domain cookie
         // leakage.
-        if let Some(d) = cookie.domain().map(normalize_domain)
-            && is_public_suffix(&self.psl, d)
+        if let Some(domain) = &requested_domain
+            && is_public_suffix(&self.psl, domain)
         {
-            if host != Some(d) {
+            if host != *domain {
                 return;
             }
             // Exception: when the cookie's domain equals the request host AND
@@ -448,38 +507,124 @@ impl Jar {
             cookie.unset_domain();
         }
 
-        let domain: &str = match cookie.domain().map(normalize_domain) {
+        let domain = match &requested_domain {
             // RFC 6265 Section 5.3 step 6: a `Domain` attribute is honoured
             // only when the request host domain-matches it. Otherwise any site
             // could plant cookies for another one (`Domain=bank.com` sent by
             // attacker.com).
-            Some(d) if host.is_some_and(|h| domain_match(h, d)) => d,
+            Some(domain) if domain_match(&host, domain) => {
+                if cookie.domain().is_some() {
+                    cookie.set_domain(domain.clone());
+                }
+                domain.clone()
+            }
             Some(_) => return,
             // No `Domain` attribute: a host-only cookie. It keeps
             // `domain() == None`, which `cookies()` uses as the host-only flag.
-            None => host.unwrap_or_default(),
+            None => host,
         };
-        let path = cookie.path().unwrap_or_else(|| normalize_path(&uri));
 
+        let name = cookie.name().to_owned();
         self.store
-            .entry_sync(domain.to_owned())
+            .entry_sync(domain.clone())
             .or_insert_with(SccHashMap::new)
             .get()
-            .entry_sync(path.to_owned())
+            .entry_sync(path.clone())
             .or_insert_with(CookieJar::default)
             .get_mut()
             .remove(cookie.name().to_owned());
 
         if !expired {
             self.store
-                .entry_sync(domain.to_owned())
+                .entry_sync(domain.clone())
                 .or_insert_with(SccHashMap::new)
                 .get()
-                .entry_sync(path.to_owned())
+                .entry_sync(path.clone())
                 .or_insert_with(CookieJar::default)
                 .get_mut()
                 .add(cookie);
+            self.enforce_limits(&domain, &path, &name);
         }
+    }
+
+    /// Evict cookies until the per-domain and global caps are satisfied.
+    ///
+    /// The first pass never evicts the cookie that was just written, so a
+    /// `Set-Cookie` at the cap does not immediately delete itself.
+    fn enforce_limits(&self, domain: &str, path: &str, name: &str) {
+        let mut first = true;
+        loop {
+            let mut total = 0usize;
+            let mut domain_count = 0usize;
+            self.store.iter_sync(|stored_domain, paths| {
+                let mut count = 0usize;
+                paths.iter_sync(|_path, jar| {
+                    count += jar.iter().count();
+                    true
+                });
+                total += count;
+                if stored_domain == domain {
+                    domain_count = count;
+                }
+                true
+            });
+
+            let over_domain = domain_count > MAX_COOKIES_PER_DOMAIN;
+            let over_total = total > MAX_COOKIES_TOTAL;
+            if !over_domain && !over_total {
+                return;
+            }
+            let exclude = first.then_some((path, name));
+            let evicted = if over_domain {
+                self.evict_one(Some(domain), exclude)
+            } else {
+                self.evict_one(None, exclude)
+            };
+            first = false;
+            if !evicted {
+                return;
+            }
+        }
+    }
+
+    /// Remove one cookie from `only` (or any domain), skipping the excluded
+    /// `(path, name)` pair.
+    fn evict_one(&self, only: Option<&str>, exclude: Option<(&str, &str)>) -> bool {
+        let mut victim: Option<(String, String, String)> = None;
+        self.store.iter_sync(|stored_domain, paths| {
+            if only.is_some_and(|domain| domain != stored_domain) {
+                return true;
+            }
+            paths.iter_sync(|path, jar| {
+                for cookie in jar.iter() {
+                    if exclude.is_some_and(|(excluded_path, excluded_name)| {
+                        excluded_path == path && excluded_name == cookie.name()
+                    }) {
+                        continue;
+                    }
+                    victim = Some((
+                        stored_domain.clone(),
+                        path.clone(),
+                        cookie.name().to_owned(),
+                    ));
+                    return false;
+                }
+                true
+            });
+            victim.is_none()
+        });
+
+        let Some((domain, path, name)) = victim else {
+            return false;
+        };
+        if let Some(mut paths) = self.store.get_sync(&domain) {
+            let mut entry = paths
+                .get_mut()
+                .entry_sync(path)
+                .or_insert_with(CookieJar::default);
+            entry.get_mut().remove(name);
+        }
+        true
     }
 
     /// Remove a cookie by name for a given Uri.
@@ -499,7 +644,6 @@ impl Jar {
     /// jar.remove("foo", "http://example.com/foo");
     /// assert!(jar.get("foo", "http://example.com/foo").is_none());
     /// ```
-    #[expect(clippy::unwrap_or_default)]
     pub fn remove<C, U>(&self, cookie: C, uri: U)
     where
         C: Into<RawCookie<'static>>,
@@ -507,17 +651,51 @@ impl Jar {
     {
         let cookie_raw = cookie.into();
         let Ok(uri) = uri.into_uri() else { return };
-        let Some(host) = uri.host() else { return };
-        let path = uri.path().to_owned();
+        let Some(host) = canonical_host(&uri) else {
+            return;
+        };
+        let requested_domain = cookie_raw.domain().and_then(canonical_domain);
+        let target_domain = requested_domain
+            .as_deref()
+            .filter(|domain| domain_match(&host, domain))
+            .unwrap_or(&host);
+        let explicit_path = cookie_raw.path().filter(|path| path.starts_with('/'));
+        let name = cookie_raw.name().to_owned();
 
-        self.store
-            .entry_sync(host.to_owned())
-            .or_insert_with(SccHashMap::new)
-            .get()
-            .entry_sync(path)
-            .or_insert_with(CookieJar::default)
-            .get_mut()
-            .remove(cookie_raw.name().to_owned());
+        // Collect the exact (domain, path) buckets holding the named cookie.
+        // Deleting only the URI's default path would leave a cookie stored
+        // under a longer path in place.
+        let mut targets: Vec<(String, String)> = Vec::new();
+        self.store.iter_sync(|domain, paths| {
+            if domain != target_domain && !domain_match(&host, domain) {
+                return true;
+            }
+            let exact_host = host == domain.as_str();
+            paths.iter_sync(|stored_path, jar| {
+                let matches_path = match explicit_path {
+                    Some(path) => stored_path.as_str() == path,
+                    None => path_match(uri.path(), stored_path),
+                };
+                if matches_path
+                    && let Some(cookie) = jar.get(&name)
+                    && (cookie.domain().is_some() || exact_host)
+                {
+                    targets.push((domain.clone(), stored_path.clone()));
+                }
+                true
+            });
+            true
+        });
+
+        for (domain, path) in targets {
+            if let Some(mut paths) = self.store.get_sync(&domain) {
+                let mut entry = paths
+                    .get_mut()
+                    .entry_sync(path)
+                    .or_insert_with(CookieJar::default);
+                entry.get_mut().remove(name.clone());
+            }
+        }
     }
 
     /// Clear all cookies from this jar.
@@ -551,99 +729,69 @@ impl CookieStore for Jar {
     }
 
     fn cookies(&self, uri: &Uri) -> Cookies {
-        let host = match uri.host() {
-            Some(h) => h,
-            None => return Cookies::Empty,
+        let Some(host) = canonical_host(uri) else {
+            return Cookies::Empty;
         };
 
-        if self.compression {
-            let mut cookies = String::new();
-            self.store.iter_sync(|domain, path_map| {
-                if !domain_match(host, domain) {
+        // RFC 6265 §5.4: longer paths first. We cannot reconstruct creation
+        // time from `cookie::Cookie`, so equally long paths keep the jar's
+        // insertion order (stable sort).
+        let mut selected: Vec<(usize, String)> = Vec::new();
+        self.store.iter_sync(|domain, path_map| {
+            if !domain_match(&host, domain) {
+                return true;
+            }
+            // Host-only cookies (stored without a `Domain` attribute) go to
+            // the exact host that set them, never to its subdomains
+            // (RFC 6265 Section 5.4 step 1).
+            let exact_host = host == domain.as_str();
+            path_map.iter_sync(|path, cookie_jar| {
+                if !path_match(uri.path(), path) {
                     return true;
                 }
-                // Host-only cookies (stored without a `Domain` attribute) go
-                // to the exact host that set them, never to its subdomains
-                // (RFC 6265 Section 5.4 step 1).
-                let exact_host = host == domain.as_str();
-                path_map.iter_sync(|path, cookie_jar| {
-                    if !path_match(uri.path(), path) {
-                        return true;
+                for cookie in cookie_jar.iter() {
+                    if cookie.domain().is_none() && !exact_host {
+                        continue;
                     }
-                    for cookie in cookie_jar.iter() {
-                        if cookie.domain().is_none() && !exact_host {
-                            continue;
-                        }
-                        if cookie.secure() == Some(true) && uri.is_http() {
-                            continue;
-                        }
-                        if cookie
-                            .expires_datetime()
-                            .is_some_and(|dt| dt <= SystemTime::now())
-                        {
-                            continue;
-                        }
-                        if !cookies.is_empty() {
-                            cookies.push_str("; ");
-                        }
-                        cookies.push_str(cookie.name());
-                        cookies.push('=');
-                        cookies.push_str(cookie.value());
+                    if cookie.secure() == Some(true) && !uri.is_https() {
+                        continue;
                     }
-                    true
-                });
+                    if cookie
+                        .expires_datetime()
+                        .is_some_and(|dt| dt <= SystemTime::now())
+                    {
+                        continue;
+                    }
+                    let name = cookie.name();
+                    let value = cookie.value();
+                    let mut s = String::with_capacity(name.len() + 1 + value.len());
+                    s.push_str(name);
+                    s.push('=');
+                    s.push_str(value);
+                    selected.push((path.len(), s));
+                }
                 true
             });
+            true
+        });
+        selected.sort_by_key(|a| std::cmp::Reverse(a.0));
 
+        if self.compression {
+            let cookies = selected
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<Vec<_>>()
+                .join("; ");
             if cookies.is_empty() {
                 return Cookies::Empty;
             }
-
             HeaderValue::from_maybe_shared(Bytes::from(cookies))
                 .map_or(Cookies::Empty, Cookies::Compressed)
         } else {
-            let mut cookie_strs = Vec::new();
-            self.store.iter_sync(|domain, path_map| {
-                if !domain_match(host, domain) {
-                    return true;
-                }
-                // Host-only cookies match the exact host only; see above.
-                let exact_host = host == domain.as_str();
-                path_map.iter_sync(|path, cookie_jar| {
-                    if !path_match(uri.path(), path) {
-                        return true;
-                    }
-                    for cookie in cookie_jar.iter() {
-                        if cookie.domain().is_none() && !exact_host {
-                            continue;
-                        }
-                        if cookie.secure() == Some(true) && uri.is_http() {
-                            continue;
-                        }
-                        if cookie
-                            .expires_datetime()
-                            .is_some_and(|dt| dt <= SystemTime::now())
-                        {
-                            continue;
-                        }
-                        let name = cookie.name();
-                        let value = cookie.value();
-                        let mut s = String::with_capacity(name.len() + 1 + value.len());
-                        s.push_str(name);
-                        s.push('=');
-                        s.push_str(value);
-                        cookie_strs.push(s);
-                    }
-                    true
-                });
-                true
-            });
-
-            let cookies = cookie_strs
+            let cookies = selected
                 .into_iter()
-                .filter_map(|s| HeaderValue::from_maybe_shared(Bytes::from(s)).ok())
+                .filter_map(|(_, s)| HeaderValue::from_maybe_shared(Bytes::from(s)).ok())
                 .collect();
-
             Cookies::Uncompressed(cookies)
         }
     }
@@ -666,10 +814,54 @@ impl fmt::Debug for Jar {
 
 const DEFAULT_PATH: &str = "/";
 
+/// Maximum cookies stored for one domain (browser-like bound).
+const MAX_COOKIES_PER_DOMAIN: usize = 180;
+
+/// Maximum cookies stored in one jar.
+const MAX_COOKIES_TOTAL: usize = 3000;
+
 /// Returns `true` when `domain` is a public suffix (e.g. `com`, `co.uk`,
 /// `github.io`). Uses the bundled Mozilla Public Suffix List.
 fn is_public_suffix(psl: &PslList, domain: &str) -> bool {
     psl.suffix(domain.as_bytes()).is_some_and(|s| s == domain)
+}
+
+/// Canonicalize a cookie `Domain` attribute per RFC 6265 §5.2.3.
+///
+/// - ASCII-lowercase the value.
+/// - Ignore one leading dot.
+/// - Reject an empty value and a trailing dot.
+/// - Strip a non-standard port suffix for compatibility.
+fn canonical_domain(domain: &str) -> Option<String> {
+    let domain = domain.trim();
+    let domain = domain
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(domain, |(host, _)| host);
+    let domain = domain.strip_prefix('.').unwrap_or(domain);
+    if domain.is_empty() || domain.ends_with('.') {
+        return None;
+    }
+    let domain = domain.to_ascii_lowercase();
+    // A Domain attribute is a host name, not an IPv6 authority. Keep the
+    // brackets out of the stored key so it matches `canonical_host`.
+    let domain = domain
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(&domain)
+        .to_string();
+    (!domain.is_empty()).then_some(domain)
+}
+
+/// Canonicalize the request host (`Uri::host` keeps IPv6 brackets).
+fn canonical_host(uri: &Uri) -> Option<String> {
+    let host = uri.host()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
 }
 
 /// Determines if the given `host` matches the cookie `domain` according to
@@ -705,15 +897,6 @@ fn path_match(req_path: &str, cookie_path: &str) -> bool {
                 || req_path[cookie_path.len()..].starts_with(DEFAULT_PATH))
 }
 
-/// Normalizes a domain by stripping any port information.
-///
-/// According to [RFC 6265 section 5.2.3](https://datatracker.ietf.org/doc/html/rfc6265#section-5.2.3),
-/// the domain attribute of a cookie must not include a port. If a port is present (non-standard),
-/// it will be ignored for domain matching purposes.
-fn normalize_domain(domain: &str) -> &str {
-    domain.split(':').next().unwrap_or(domain)
-}
-
 /// Computes the normalized default path for a cookie as specified in
 /// [RFC 6265 section 5.1.4](https://datatracker.ietf.org/doc/html/rfc6265#section-5.1.4).
 ///
@@ -740,6 +923,10 @@ mod tests {
 
     use http::Uri;
 
+    use super::{
+        MAX_COOKIES_PER_DOMAIN, canonical_domain, canonical_host, domain_match, normalize_path,
+        path_match,
+    };
     use crate::{
         cookie::{CookieStore, Cookies, Jar},
         header::HeaderValue,
@@ -1016,5 +1203,132 @@ mod tests {
         assert!(cookie.http_only(), "HttpOnly attribute should be set");
         assert!(cookie.same_site_strict(), "SameSite should be Strict");
         assert!(!cookie.same_site_lax(), "SameSite should not be Lax");
+    }
+    #[test]
+    fn cookie_accessors_and_conversions() {
+        use crate::cookie::Cookie;
+
+        let hv: HeaderValue = HeaderValue::from_static(
+            "a=b; Path=/x; Domain=Example.COM; Max-Age=60; Secure; HttpOnly; SameSite=Lax",
+        );
+        let cookie = Cookie::parse(&hv).expect("cookie");
+        assert_eq!(cookie.path(), Some("/x"));
+        assert_eq!(cookie.domain(), Some("Example.COM"));
+        assert_eq!(cookie.max_age().map(|d| d.as_secs()), Some(60));
+        assert!(cookie.secure());
+        assert!(cookie.http_only());
+        assert!(cookie.same_site_lax());
+        assert!(!cookie.same_site_strict());
+        let _ = cookie.expires();
+        let text = cookie.to_string();
+        assert!(text.contains("a=b"), "{text}");
+
+        let owned = cookie.into_owned();
+        assert_eq!(owned.name(), "a");
+        assert_eq!(owned.value(), "b");
+
+        let compressed = Jar::new(true);
+        let plain = Jar::new(false);
+        assert!(Arc::new(compressed).compressed().compression);
+        assert!(!Arc::new(plain).uncompressed().compression);
+        let _ = format!("{:?}", Jar::default());
+    }
+
+    #[test]
+    fn jar_clear_and_get_all() {
+        let jar = Jar::default();
+        jar.add_cookie_str("a=1; Path=/", "http://example.com/");
+        jar.add_cookie_str("b=2; Path=/", "http://example.com/");
+        assert_eq!(jar.get_all().len(), 2);
+        jar.clear();
+        assert!(jar.get_all().is_empty());
+    }
+
+    #[test]
+    fn get_prefers_the_longest_matching_path() {
+        let jar = Jar::default();
+        let base = "https://example.com/";
+        jar.add_cookie_str("a=root; Path=/", base);
+        jar.add_cookie_str("a=deep; Path=/deep", base);
+        assert_eq!(
+            jar.get("a", "https://example.com/deep/x")
+                .expect("deep cookie")
+                .value(),
+            "deep"
+        );
+        assert_eq!(
+            jar.get("a", "https://example.com/other")
+                .expect("root cookie")
+                .value(),
+            "root"
+        );
+    }
+
+    #[test]
+    fn limit_eviction_never_drops_the_cookie_being_written() {
+        let jar = Jar::default();
+        let uri = "http://example.com/";
+        for index in 0..MAX_COOKIES_PER_DOMAIN {
+            jar.add_cookie_str(&format!("old{index}=v; Path=/"), uri);
+        }
+        jar.add_cookie_str("fresh=v; Path=/", uri);
+
+        assert!(jar.get("fresh", uri).is_some(), "new cookie must survive");
+        assert_eq!(jar.get_all().len(), MAX_COOKIES_PER_DOMAIN);
+    }
+
+    #[test]
+    fn jar_enforces_per_domain_limit() {
+        let jar = Jar::default();
+        for i in 0..(MAX_COOKIES_PER_DOMAIN + 20) {
+            jar.add_cookie_str(&format!("c{i}=v{i}; Path=/"), "http://example.com/");
+        }
+        let count = jar
+            .get_all()
+            .into_iter()
+            .filter(|cookie| cookie.domain().is_none() || cookie.domain() == Some("example.com"))
+            .count();
+        assert!(count <= MAX_COOKIES_PER_DOMAIN, "{count}");
+        assert!(!jar.get_all().is_empty());
+    }
+
+    #[test]
+    fn canonical_helpers_and_matching() {
+        assert_eq!(
+            canonical_domain(" Example.COM "),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            canonical_domain(".example.com"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(
+            canonical_domain("example.com:8080"),
+            Some("example.com".to_string())
+        );
+        assert_eq!(canonical_domain("[::1]"), Some("::1".to_string()));
+        assert_eq!(canonical_domain("example.com."), None);
+        assert_eq!(canonical_domain(""), None);
+        assert_eq!(
+            canonical_host(&"http://[::1]:8080/".parse().unwrap()),
+            Some("::1".to_string())
+        );
+        assert_eq!(
+            canonical_host(&"http://EXAMPLE.com./".parse().unwrap()),
+            Some("example.com".to_string())
+        );
+        assert!(domain_match("example.com", "example.com"));
+        assert!(domain_match("www.example.com", "example.com"));
+        assert!(!domain_match("badexample.com", "example.com"));
+        assert!(!domain_match("example.com", ""));
+        assert!(path_match("/app/page", "/app"));
+        assert!(path_match("/app", "/app"));
+        assert!(!path_match("/other", "/app"));
+        let nested: Uri = "/a/b/c".parse().unwrap();
+        assert_eq!(normalize_path(&nested), "/a/b");
+        let root: Uri = "/".parse().unwrap();
+        assert_eq!(normalize_path(&root), "/");
+        let relative: Uri = "relative".parse().unwrap();
+        assert_eq!(normalize_path(&relative), "/");
     }
 }

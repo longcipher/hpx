@@ -388,10 +388,34 @@ impl Authenticator {
 
         let response = if qop.is_empty() {
             // RFC 2069 compatibility mode.
-            let mut hasher = Md5::new();
+            if use_sha256 {
+                let mut hasher = Sha256::new();
+                hasher.update(hex(&ha1));
+                hasher.update(b":");
+                hasher.update(nonce.as_bytes());
+                hasher.update(b":");
+                hasher.update(hex(&ha2));
+                hex(&hasher.finalize())
+            } else {
+                let mut hasher = Md5::new();
+                hasher.update(hex(&ha1));
+                hasher.update(b":");
+                hasher.update(nonce.as_bytes());
+                hasher.update(b":");
+                hasher.update(hex(&ha2));
+                hex(&hasher.finalize())
+            }
+        } else if use_sha256 {
+            let mut hasher = Sha256::new();
             hasher.update(hex(&ha1));
             hasher.update(b":");
             hasher.update(nonce.as_bytes());
+            hasher.update(b":");
+            hasher.update(nc.as_bytes());
+            hasher.update(b":");
+            hasher.update(cnonce.as_bytes());
+            hasher.update(b":");
+            hasher.update(qop.as_bytes());
             hasher.update(b":");
             hasher.update(hex(&ha2));
             hex(&hasher.finalize())
@@ -904,27 +928,33 @@ mod tests {
         assert!(second.to_str().unwrap().contains("nc=00000002"));
     }
 
-    /// SHA-256 produces a different (and longer) response than MD5.
+    /// RFC 7616 §3.9.1 SHA-256 reference vector.
     #[test]
     fn digest_supports_sha256() {
         let mut auth = Authenticator::new(ProxyCredentials::new(
             ProxyAuthMethod::Digest,
-            "user",
-            "pass",
+            "Mufasa",
+            "Circle of Life",
         ));
-        let challenge =
-            header("Digest realm=\"r\", qop=\"auth\", nonce=\"aaaa\", algorithm=SHA-256");
+        // Pin the client nonce so the response is reproducible; the request
+        // API normally randomises it per challenge.
+        auth.digest_cnonce = "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ".to_string();
+        let challenge = header(
+            "Digest realm=\"http-auth@example.org\", qop=\"auth\", \
+             nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", algorithm=SHA-256",
+        );
 
         let response = auth
-            .respond(&parse_challenges(&[&challenge]), "GET", "/")
+            .respond(&parse_challenges(&[&challenge]), "GET", "/dir/index.html")
             .unwrap();
         let text = response.to_str().unwrap();
-
         assert!(text.contains("algorithm=SHA-256"), "{text}");
-        assert!(text.contains(&"response=\"".to_owned()), "{text}");
-        // A SHA-256 response is 64 hex characters long.
-        let start = text.find("response=\"").unwrap() + "response=\"".len();
-        assert_eq!(text[start..start + 64].len(), 64, "{text}");
+        assert!(
+            text.contains(
+                "response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\""
+            ),
+            "{text}"
+        );
     }
 
     /// The NTLM handshake starts with a negotiate message.

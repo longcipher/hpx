@@ -200,3 +200,103 @@ where
         self.is_closed()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use futures_util::{StreamExt, stream};
+
+    use super::*;
+
+    type ChunkStream = stream::Iter<std::vec::IntoIter<Result<Bytes, std::io::Error>>>;
+
+    fn chunks(items: Vec<&'static [u8]>) -> ChunkStream {
+        stream::iter(
+            items
+                .into_iter()
+                .map(|item| Ok::<_, std::io::Error>(Bytes::from_static(item)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn message(event: SseEvent) -> super::super::decode::MessageEvent {
+        match event {
+            SseEvent::Message(message) => message,
+            other => panic!("expected message event, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_stream_is_terminated() {
+        let mut sse = SseStream::<ChunkStream>::disconnected();
+        assert!(sse.is_closed());
+        assert!(sse.next().await.is_none());
+        assert!(FusedStream::is_terminated(&sse));
+        let decoder = sse.take_decoder();
+        assert!(decoder.last_event_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn parses_events_across_chunks() {
+        let mut sse = SseStream::new(chunks(vec![
+            b"data: he",
+            b"llo\n\nid: 7\n",
+            b"data: bye\n\n",
+        ]));
+        let first = sse.next().await.expect("first").expect("ok");
+        assert_eq!(message(first).data, "hello");
+        let second = sse.next().await.expect("second").expect("ok");
+        assert_eq!(message(second).data, "bye");
+        assert_eq!(sse.last_event_id().map(|id| &**id), Some("7"));
+        assert!(sse.next().await.is_none());
+        assert!(sse.is_closed());
+    }
+
+    #[tokio::test]
+    async fn payload_limit_and_inner_errors_are_surfaced() {
+        let mut sse = SseStream::with_decoder(SseDecoder::with_limit(
+            std::num::NonZeroUsize::new(4).expect("limit"),
+        ));
+        sse.attach(chunks(vec![b"data: too-long\n\n"]));
+        let err = sse.next().await.expect("event").expect_err("limit");
+        assert!(matches!(err, SseStreamError::PayloadTooLarge(_)));
+        assert!(err.to_string().contains("payload"));
+        assert!(std::error::Error::source(&err).is_some());
+
+        let failing = stream::iter(vec![Err::<Bytes, _>(std::io::Error::other("boom"))]);
+        let mut sse = SseStream::new(failing);
+        let err = sse.next().await.expect("event").expect_err("inner");
+        assert!(matches!(err, SseStreamError::Inner(_)));
+        assert!(err.to_string().contains("boom"));
+        assert!(std::error::Error::source(&err).is_some());
+        let converted: SseStreamError<std::io::Error> = std::io::Error::other("x").into();
+        assert!(matches!(converted, SseStreamError::Inner(_)));
+    }
+
+    #[tokio::test]
+    async fn attach_close_and_id_overrides() {
+        let mut sse = SseStream::<ChunkStream>::disconnected();
+        sse.attach(chunks(vec![b"id: one\ndata: a\n\n"]));
+        assert!(!sse.is_closed());
+        assert_eq!(
+            message(sse.next().await.expect("event").expect("ok")).data,
+            "a"
+        );
+        assert_eq!(sse.last_event_id().map(|id| &**id), Some("one"));
+        sse.close();
+        assert!(sse.is_closed());
+        assert_eq!(sse.last_event_id().map(|id| &**id), Some("one"));
+
+        sse.attach_with_id(chunks(vec![b"data: b\n\n"]), Some(Arc::from("override")));
+        assert_eq!(sse.last_event_id().map(|id| &**id), Some("override"));
+        let _ = sse.next().await;
+
+        sse.close_and_clear();
+        assert!(sse.is_closed());
+        assert!(sse.last_event_id().is_none());
+
+        sse.clear_and_attach(chunks(vec![b"data: c\n\n"]));
+        assert!(!sse.is_closed());
+        let _ = sse.next().await;
+    }
+}

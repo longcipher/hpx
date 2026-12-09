@@ -464,4 +464,107 @@ mod tests {
         let svc_err = Error::new_user_service(recvd);
         assert_eq!(svc_err.h2_reason(), http2::Reason::HTTP_1_1_REQUIRED);
     }
+    #[test]
+    fn parse_error_variants() {
+        for parse in [
+            Parse::Method,
+            Parse::Version,
+            Parse::VersionH2,
+            Parse::Uri,
+            Parse::Header(Header::Token),
+            Parse::Header(Header::ContentLengthInvalid),
+            Parse::Header(Header::TransferEncodingUnexpected),
+            Parse::Header(Header::TransferEncodingAndContentLength),
+            Parse::Header(Header::DuplicateChunkedInTransferEncoding),
+            Parse::TooLarge,
+            Parse::Status,
+            Parse::Internal,
+        ] {
+            let err = Error::from(parse);
+            assert!(err.is_parse());
+            assert!(!err.is_user());
+            assert!(!err.to_string().is_empty());
+            let _ = format!("{err:?}");
+        }
+        assert!(Error::from(Parse::Status).is_parse_status());
+        assert!(!Error::from(Parse::Method).is_parse_status());
+
+        assert!(matches!(
+            Parse::content_length_invalid(),
+            Parse::Header(Header::ContentLengthInvalid)
+        ));
+        assert!(matches!(
+            Parse::transfer_encoding_unexpected(),
+            Parse::Header(Header::TransferEncodingUnexpected)
+        ));
+        assert!(matches!(
+            Parse::transfer_encoding_and_content_length(),
+            Parse::Header(Header::TransferEncodingAndContentLength)
+        ));
+        assert!(matches!(
+            Parse::duplicate_chunked_in_transfer_encoding(),
+            Parse::Header(Header::DuplicateChunkedInTransferEncoding)
+        ));
+    }
+
+    #[cfg(feature = "http1")]
+    #[test]
+    fn httparse_errors_map_to_parse() {
+        for err in [
+            httparse::Error::HeaderName,
+            httparse::Error::HeaderValue,
+            httparse::Error::NewLine,
+            httparse::Error::Token,
+            httparse::Error::Status,
+            httparse::Error::TooManyHeaders,
+            httparse::Error::Version,
+        ] {
+            let parse: Parse = err.into();
+            let _ = Error::from(parse);
+        }
+    }
+
+    #[test]
+    fn kind_constructors_and_predicates() {
+        let canceled = Error::new_canceled();
+        assert!(canceled.is_canceled());
+        let incomplete = Error::new_incomplete();
+        assert!(incomplete.is_incomplete_message());
+        let too_large = Error::new_too_large();
+        assert!(too_large.is_parse());
+        let version_h2 = Error::new_version_h2();
+        assert!(version_h2.is_parse());
+        let unexpected = Error::new_unexpected_message();
+        assert!(!unexpected.is_parse());
+        let closed = Error::new_closed();
+        assert!(closed.is_closed());
+        let body = Error::new_body("body error");
+        assert!(body.is_body());
+        assert!(body.source().is_some());
+        let body_write = Error::new_body_write("write error");
+        assert!(!body_write.is_body());
+        let aborted = Error::new_body_write_aborted();
+        assert!(aborted.is_body_write_aborted());
+        let no_upgrade = Error::new_user_no_upgrade();
+        assert!(no_upgrade.is_user());
+        let manual = Error::new_user_manual_upgrade();
+        assert!(manual.is_user());
+        let invalid_connect = Error::new_user_invalid_connect();
+        assert!(invalid_connect.is_user());
+        let dispatch = Error::new_user_dispatch_gone();
+        assert!(dispatch.is_user());
+        let service = Error::new_user_service("service error");
+        assert!(service.is_user());
+        let user_body = Error::new_user_body("user body");
+        assert!(user_body.is_user());
+
+        let io = Error::new_io(std::io::Error::other("io"));
+        assert!(!io.is_parse());
+        assert!(io.source().is_some());
+        let shutdown = Error::new_shutdown(std::io::Error::other("shutdown"));
+        assert!(shutdown.source().is_some());
+
+        let timed = Error::new_body(TimedOut);
+        assert!(timed.is_timeout());
+    }
 }

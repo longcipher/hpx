@@ -50,6 +50,12 @@ pub struct CrawlPage {
 
 /// Crawl `start_url` breadth-first under `options`.
 pub async fn crawl(start_url: &str, options: &CrawlOptions) -> Result<Vec<CrawlPage>, PageError> {
+    // The crawl state machine is large (it owns a `Page` and its runtime);
+    // box it so callers' futures stay small enough to spawn cheaply.
+    Box::pin(crawl_inner(start_url, options)).await
+}
+
+async fn crawl_inner(start_url: &str, options: &CrawlOptions) -> Result<Vec<CrawlPage>, PageError> {
     let start = Url::parse(start_url)
         .map_err(|error| PageError::Navigation(format!("invalid seed URL: {error}")))?;
     let seed_origin = start.origin();

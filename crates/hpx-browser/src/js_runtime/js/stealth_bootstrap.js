@@ -282,6 +282,7 @@ class Screen {
 // === WebGL Renderer ===
 function _getFp() {
   var uaPlatform = globalThis.__hpx_ua_platform || 'Windows';
+  var profile = globalThis.__hpx_profile || {};
 
   var windowsGpus = [
     { vendor: 'Google Inc. (NVIDIA)', renderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)' },
@@ -307,6 +308,9 @@ function _getFp() {
   var pool = pools[uaPlatform] || windowsGpus;
   var idx = Math.floor(_fpRand(42) * pool.length);
   var gpu = pool[idx % pool.length];
+  if (profile.webglVendor && profile.webglRenderer) {
+    gpu = { vendor: profile.webglVendor, renderer: profile.webglRenderer };
+  }
 
   var screenPool = [
     { w: 1920, h: 1080 },
@@ -318,6 +322,9 @@ function _getFp() {
   ];
   var sIdx = Math.floor(_fpRand(99) * screenPool.length);
   var scr = screenPool[sIdx % screenPool.length];
+  if (profile.screen) {
+    scr = { w: profile.screen.width, h: profile.screen.height };
+  }
 
   return {
     vendor: gpu.vendor,
@@ -503,6 +510,7 @@ function _installCanvasNoise() {
 // === Page Init ===
 var __hpx_init = function() {
   var stealth = globalThis.__hpx_stealth;
+  var profile = globalThis.__hpx_profile || {};
 
   _fpSeed = Date.now() ^ (Math.floor(Math.random() * 0xFFFFFFFF) >>> 0);
   _fpCache = null;
@@ -529,6 +537,49 @@ var __hpx_init = function() {
     { type: 'application/x-nacl', suffixes: '', description: 'Native Client Executable', enabledPlugin: null }
   ];
 
+  if (profile.pluginCount !== undefined && profile.pluginCount !== null) {
+    var pluginCount = Math.max(0, profile.pluginCount | 0);
+    if (pluginCount === 0) {
+      pluginData = [];
+    } else {
+      while (pluginData.length < pluginCount) {
+        pluginData.push({
+          name: 'Chrome PDF Plugin ' + (pluginData.length + 1),
+          filename: 'internal-pdf-viewer',
+          description: 'Portable Document Format'
+        });
+      }
+      pluginData = pluginData.slice(0, pluginCount);
+    }
+  }
+  if (profile.mimeTypeCount !== undefined && profile.mimeTypeCount !== null) {
+    var mimeCount = Math.max(0, profile.mimeTypeCount | 0);
+    if (mimeCount === 0) {
+      mimeData = [];
+    } else {
+      while (mimeData.length < mimeCount) {
+        mimeData.push({
+          type: 'application/x-hpx-plugin-' + (mimeData.length + 1),
+          suffixes: '',
+          description: '',
+          enabledPlugin: null
+        });
+      }
+      mimeData = mimeData.slice(0, mimeCount);
+    }
+  }
+
+  var languages = profile.languages || ['en-US', 'en'];
+  var language = profile.language || languages[0] || 'en-US';
+  var hardwareConcurrency = profile.hardwareConcurrency !== undefined
+    ? profile.hardwareConcurrency
+    : hwValues[hwIdx % hwValues.length];
+  var deviceMemory = profile.deviceMemory !== undefined
+    ? profile.deviceMemory
+    : memValues[memIdx % memValues.length];
+  var maxTouchPoints = profile.maxTouchPoints !== undefined ? profile.maxTouchPoints : 0;
+  var pdfViewerEnabled = profile.pdfViewerEnabled !== undefined ? !!profile.pdfViewerEnabled : true;
+
   var plugins = { length: pluginData.length };
   pluginData.forEach(function(p, i) {
     plugins[i] = p;
@@ -551,14 +602,14 @@ var __hpx_init = function() {
     product: 'Gecko',
     appName: 'Netscape',
     appCodeName: 'Mozilla',
-    language: 'en-US',
-    languages: ['en-US', 'en'],
+    language: language,
+    languages: languages,
     cookieEnabled: true,
     doNotTrack: null,
-    maxTouchPoints: 0,
-    hardwareConcurrency: hwValues[hwIdx % hwValues.length],
-    deviceMemory: memValues[memIdx % memValues.length],
-    pdfViewerEnabled: true,
+    maxTouchPoints: maxTouchPoints,
+    hardwareConcurrency: hardwareConcurrency,
+    deviceMemory: deviceMemory,
+    pdfViewerEnabled: pdfViewerEnabled,
     onLine: true,
     get plugins() { return new PluginArray(pluginData.map(function(p) { return new Plugin(p.name, p.description, p.filename); })); },
     get mimeTypes() { return new MimeTypeArray(mimeData.map(function(m) { return new MimeType(m.type, m.suffixes, m.description); })); },
@@ -651,12 +702,24 @@ var __hpx_init = function() {
   globalThis.WebGLRenderingContext = stubs.WebGLRenderingContext;
   globalThis.WebGL2RenderingContext = stubs.WebGL2RenderingContext;
 
-  globalThis.screen = new Screen(fp.screenW, fp.screenH);
-  Object.defineProperty(globalThis, 'innerWidth', { value: fp.screenW, writable: false, configurable: true });
-  Object.defineProperty(globalThis, 'innerHeight', { value: fp.screenH - 111, writable: false, configurable: true });
-  Object.defineProperty(globalThis, 'outerWidth', { value: fp.screenW, writable: false, configurable: true });
-  Object.defineProperty(globalThis, 'outerHeight', { value: fp.screenH, writable: false, configurable: true });
-  Object.defineProperty(globalThis, 'devicePixelRatio', { value: 1.0, writable: false, configurable: true });
+  var screenCfg = profile.screen || null;
+  var screenW = screenCfg ? screenCfg.width : fp.screenW;
+  var screenH = screenCfg ? screenCfg.height : fp.screenH;
+  globalThis.screen = new Screen(screenW, screenH);
+  if (screenCfg) {
+    try {
+      Object.defineProperty(globalThis.screen, 'availWidth', { value: screenCfg.availWidth, configurable: true });
+      Object.defineProperty(globalThis.screen, 'availHeight', { value: screenCfg.availHeight, configurable: true });
+      Object.defineProperty(globalThis.screen, 'availTop', { value: screenCfg.availTop, configurable: true });
+      Object.defineProperty(globalThis.screen, 'colorDepth', { value: screenCfg.colorDepth, configurable: true });
+      Object.defineProperty(globalThis.screen, 'pixelDepth', { value: screenCfg.colorDepth, configurable: true });
+    } catch (e) {}
+  }
+  Object.defineProperty(globalThis, 'innerWidth', { value: screenCfg ? screenCfg.innerWidth : screenW, writable: false, configurable: true });
+  Object.defineProperty(globalThis, 'innerHeight', { value: screenCfg ? screenCfg.innerHeight : screenH - 111, writable: false, configurable: true });
+  Object.defineProperty(globalThis, 'outerWidth', { value: screenCfg ? screenCfg.outerWidth : screenW, writable: false, configurable: true });
+  Object.defineProperty(globalThis, 'outerHeight', { value: screenCfg ? screenCfg.outerHeight : screenH, writable: false, configurable: true });
+  Object.defineProperty(globalThis, 'devicePixelRatio', { value: screenCfg ? screenCfg.devicePixelRatio : 1.0, writable: false, configurable: true });
   Object.defineProperty(globalThis, 'screenX', { value: 0, writable: false, configurable: true });
   Object.defineProperty(globalThis, 'screenY', { value: 0, writable: false, configurable: true });
 

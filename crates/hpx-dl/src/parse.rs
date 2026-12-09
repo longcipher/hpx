@@ -36,6 +36,11 @@ pub fn parse_speed_limit(s: &str) -> Result<u64, DownloadError> {
             .map_err(|_| {
                 DownloadError::InvalidConfiguration(format!("invalid speed limit '{s}'"))
             })?;
+        if !n.is_finite() || n < 0.0 {
+            return Err(DownloadError::InvalidConfiguration(format!(
+                "speed limit must be a finite non-negative number: '{s}'"
+            )));
+        }
         Ok((n * factor) as u64)
     };
 
@@ -78,9 +83,10 @@ pub fn parse_checksum(s: &str) -> Result<ChecksumSpec, DownloadError> {
         "md5" => HashAlgorithm::Md5,
         "sha1" => HashAlgorithm::Sha1,
         "sha256" => HashAlgorithm::Sha256,
+        "sha512" => HashAlgorithm::Sha512,
         other => {
             return Err(invalid(format!(
-                "unknown hash algorithm '{other}', expected one of: md5, sha1, sha256"
+                "unknown hash algorithm '{other}', expected one of: md5, sha1, sha256, sha512"
             )));
         }
     };

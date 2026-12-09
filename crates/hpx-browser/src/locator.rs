@@ -235,4 +235,98 @@ mod tests {
         assert_eq!(loc.selector, "#btn");
         assert_eq!(loc.page.session_id, "s");
     }
+    #[tokio::test]
+    async fn locator_operations_issue_cdp_commands() {
+        use std::sync::Arc;
+
+        use tokio::sync::mpsc;
+
+        use crate::cdp_client::cdp::{CdpClient, CdpMessage};
+
+        let client = Arc::new(CdpClient::new());
+        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<String>();
+        client.set_test_writer(writer_tx);
+        let responder = client.clone();
+        tokio::spawn(async move {
+            while let Some(json_str) = writer_rx.recv().await {
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0) as u32;
+                let method = req["method"].as_str().unwrap_or_default();
+                let expression = req["params"]["expression"].as_str().unwrap_or_default();
+                let value = if method == "Runtime.evaluate" {
+                    if expression.contains("innerText") {
+                        serde_json::json!("text")
+                    } else if expression.contains("getAttribute") {
+                        serde_json::json!("href-value")
+                    } else if expression.contains("!== null") {
+                        serde_json::json!(true)
+                    } else {
+                        serde_json::Value::Null
+                    }
+                } else {
+                    serde_json::Value::Null
+                };
+                responder.dispatch_message(CdpMessage {
+                    id: Some(id),
+                    method: None,
+                    params: None,
+                    result: Some(serde_json::json!({ "result": value })),
+                    error: None,
+                    session_id: req["sessionId"].as_str().map(String::from),
+                });
+            }
+        });
+
+        let page = CdpPage::new("t".into(), "s".into(), client);
+        let locator = page.locator("#el");
+        locator.click().await.expect("click");
+        locator.type_text("ab").await.expect("type");
+        locator
+            .wait_for(Duration::from_secs(1))
+            .await
+            .expect("wait");
+        assert_eq!(locator.inner_text().await.expect("inner text"), "text");
+        assert_eq!(
+            locator.get_attribute("href").await.expect("attribute"),
+            Some("href-value".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_times_out_when_missing() {
+        use std::sync::Arc;
+
+        use tokio::sync::mpsc;
+
+        use crate::cdp_client::cdp::{CdpClient, CdpMessage};
+
+        let client = Arc::new(CdpClient::new());
+        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<String>();
+        client.set_test_writer(writer_tx);
+        let responder = client.clone();
+        tokio::spawn(async move {
+            while let Some(json_str) = writer_rx.recv().await {
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                    continue;
+                };
+                responder.dispatch_message(CdpMessage {
+                    id: Some(req["id"].as_u64().unwrap_or(0) as u32),
+                    method: None,
+                    params: None,
+                    result: Some(serde_json::json!({ "result": false })),
+                    error: None,
+                    session_id: req["sessionId"].as_str().map(String::from),
+                });
+            }
+        });
+        let page = CdpPage::new("t".into(), "s".into(), client);
+        let err = page
+            .locator("#missing")
+            .wait_for(Duration::from_millis(1))
+            .await
+            .expect_err("timeout");
+        assert!(err.to_string().contains("not found"));
+    }
 }

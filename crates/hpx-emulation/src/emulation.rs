@@ -448,6 +448,38 @@ mod tests {
 
     #[test]
     #[cfg(feature = "emulation-rand")]
+    fn every_variant_builds_for_every_os() {
+        use strum::VariantArray;
+        let oses = [
+            EmulationOS::Windows,
+            EmulationOS::MacOS,
+            EmulationOS::Linux,
+            EmulationOS::Android,
+            EmulationOS::IOS,
+        ];
+        for variant in Emulation::VARIANTS {
+            for os in oses {
+                let option = EmulationOption::builder().emulation_os(os).build();
+                let mut emu = variant.into_emulation(option);
+                assert!(
+                    emu.headers_mut().contains_key(http::header::USER_AGENT),
+                    "{variant:?} on {os:?} is missing a User-Agent"
+                );
+            }
+            let option = EmulationOption::builder()
+                .skip_headers(true)
+                .skip_http2(true)
+                .build();
+            let mut emu = variant.into_emulation(option);
+            assert!(
+                emu.headers_mut().is_empty(),
+                "{variant:?} skip_headers must not add headers"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "emulation-rand")]
     fn variant_count_at_least_120() {
         use strum::VariantArray;
         assert!(
@@ -652,6 +684,142 @@ mod tests {
         Ok(())
     }
 
+    /// Every Chrome profile, on every OS, must emit a syntactically valid UA
+    /// and a `sec-ch-ua` brand list consistent with the UA major version.
+    #[test]
+    fn every_chrome_profile_has_valid_user_agent_and_client_hints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chromes = [
+            Emulation::Chrome96,
+            Emulation::Chrome100,
+            Emulation::Chrome101,
+            Emulation::Chrome104,
+            Emulation::Chrome105,
+            Emulation::Chrome106,
+            Emulation::Chrome107,
+            Emulation::Chrome108,
+            Emulation::Chrome109,
+            Emulation::Chrome110,
+            Emulation::Chrome114,
+            Emulation::Chrome116,
+            Emulation::Chrome117,
+            Emulation::Chrome118,
+            Emulation::Chrome119,
+            Emulation::Chrome120,
+            Emulation::Chrome123,
+            Emulation::Chrome124,
+            Emulation::Chrome126,
+            Emulation::Chrome127,
+            Emulation::Chrome128,
+            Emulation::Chrome129,
+            Emulation::Chrome130,
+            Emulation::Chrome131,
+            Emulation::Chrome132,
+            Emulation::Chrome133,
+            Emulation::Chrome134,
+            Emulation::Chrome135,
+            Emulation::Chrome136,
+            Emulation::Chrome137,
+            Emulation::Chrome138,
+            Emulation::Chrome139,
+            Emulation::Chrome140,
+            Emulation::Chrome141,
+            Emulation::Chrome142,
+            Emulation::Chrome143,
+            Emulation::Chrome144,
+            Emulation::Chrome145,
+            Emulation::Chrome146,
+            Emulation::Chrome147,
+            Emulation::Chrome148,
+            Emulation::Chrome149,
+            Emulation::Chrome150,
+            Emulation::Chrome151,
+            Emulation::Chrome152,
+        ];
+        let oses = [
+            EmulationOS::Windows,
+            EmulationOS::MacOS,
+            EmulationOS::Linux,
+            EmulationOS::Android,
+            EmulationOS::IOS,
+        ];
+        for chrome in chromes {
+            for os in oses {
+                let mut emu = EmulationOption::builder()
+                    .emulation(chrome)
+                    .emulation_os(os)
+                    .build()
+                    .emulation();
+                let headers = emu.headers_mut();
+                let ua = headers
+                    .get(http::header::USER_AGENT)
+                    .ok_or_else(|| format!("{chrome:?}/{os:?}: User-Agent missing"))?
+                    .to_str()?;
+                assert!(
+                    ua.starts_with("Mozilla/5.0 ("),
+                    "{chrome:?}/{os:?}: malformed UA prefix: {ua}"
+                );
+                match os {
+                    EmulationOS::Windows => assert!(
+                        ua.contains("Windows NT") && !ua.contains("X11"),
+                        "{chrome:?}/{os:?}: Windows UA has the wrong platform token: {ua}"
+                    ),
+                    EmulationOS::MacOS => assert!(
+                        ua.contains("Macintosh") && !ua.contains("Windows"),
+                        "{chrome:?}/{os:?}: macOS UA has the wrong platform token: {ua}"
+                    ),
+                    EmulationOS::Linux => assert!(
+                        ua.contains("Linux") && !ua.contains("Linux:"),
+                        "{chrome:?}/{os:?}: Linux UA has the wrong platform token: {ua}"
+                    ),
+                    EmulationOS::Android => assert!(
+                        ua.contains("Linux; Android") && !ua.contains("Linux:"),
+                        "{chrome:?}/{os:?}: Android UA has the wrong platform token: {ua}"
+                    ),
+                    EmulationOS::IOS => assert!(
+                        (ua.contains("iPhone") || ua.contains("iPad"))
+                            && !ua.contains("Macintosh")
+                            && ua.contains("CriOS/"),
+                        "{chrome:?}/{os:?}: iOS UA is not a Chrome iOS UA: {ua}"
+                    ),
+                }
+
+                let ch = headers
+                    .get("sec-ch-ua")
+                    .ok_or_else(|| format!("{chrome:?}/{os:?}: sec-ch-ua missing"))?
+                    .to_str()?;
+                let brands = parse_sec_ch_ua(ch)
+                    .ok_or_else(|| format!("{chrome:?}/{os:?}: malformed sec-ch-ua: {ch}"))?;
+                let chromium = brands
+                    .iter()
+                    .find(|(brand, _)| *brand == "Chromium")
+                    .map(|(_, version)| *version)
+                    .ok_or_else(|| format!("{chrome:?}/{os:?}: no Chromium brand: {ch}"))?;
+                let ua_major = ua
+                    .split_once("Chrome/")
+                    .or_else(|| ua.split_once("CriOS/"))
+                    .map(|(_, rest)| rest.split('.').next().unwrap_or_default())
+                    .ok_or_else(|| format!("{chrome:?}/{os:?}: no Chrome major in UA: {ua}"))?;
+                assert_eq!(
+                    chromium, ua_major,
+                    "{chrome:?}/{os:?}: UA major and sec-ch-ua disagree: {ua} / {ch}"
+                );
+
+                let mobile = headers
+                    .get("sec-ch-ua-mobile")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default();
+                let expected_mobile = matches!(os, EmulationOS::Android | EmulationOS::IOS);
+                assert_eq!(
+                    mobile,
+                    if expected_mobile { "?1" } else { "?0" },
+                    "{chrome:?}/{os:?}: sec-ch-ua-mobile disagrees with the OS"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Chrome 147 profile must emit User-Agent and `sec-ch-ua` brand headers.
     #[test]
     fn chrome147_sets_user_agent_and_sec_ch_ua() -> Result<(), Box<dyn std::error::Error>> {
@@ -666,16 +834,19 @@ mod tests {
             .ok_or("USER_AGENT header not set for Chrome147")?
             .to_str()?;
         assert!(
-            ua.contains("Chrome/147") || ua.contains("Chrome/14"),
+            ua.contains("Chrome/147."),
             "expected Chrome 147 UA, got: {ua}"
         );
         let ch = headers
             .get("sec-ch-ua")
             .ok_or("sec-ch-ua header not set for Chrome147")?
             .to_str()?;
+        let brands = parse_sec_ch_ua(ch).ok_or_else(|| format!("malformed sec-ch-ua: {ch}"))?;
         assert!(
-            ch.contains("Chromium") || ch.contains("Chrome") || ch.contains("Not"),
-            "unexpected sec-ch-ua brands: {ch}"
+            brands
+                .iter()
+                .any(|(brand, version)| *brand == "Chromium" && *version == "147"),
+            "sec-ch-ua must carry the Chrome major version: {ch}"
         );
         Ok(())
     }

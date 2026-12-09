@@ -10,8 +10,10 @@ pub fn is_forbidden_ip(ip: &IpAddr) -> bool {
 /// Check if a host (IP literal or hostname) resolves to a forbidden address.
 ///
 /// For IP literals, checks directly. For hostnames, resolves via DNS first
-/// and checks all resolved addresses — this prevents DNS rebinding attacks
-/// where a hostname resolves to a private/special-use IP.
+/// and checks all resolved addresses. This produces the early, user-facing
+/// rejection; it does not bind the later connection to these addresses. The
+/// client's `SsrfResolver` re-filters and pins the addresses the connector
+/// actually uses, closing the DNS-rebinding window.
 ///
 /// Returns `true` if any resolved address is forbidden, `false` otherwise.
 /// DNS resolution failures are treated as forbidden (fail-closed) since we

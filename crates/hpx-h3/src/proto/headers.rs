@@ -59,6 +59,9 @@ impl Header {
     pub fn into_request_parts(
         self,
     ) -> Result<(Method, Uri, Option<Protocol>, HeaderMap), HeaderError> {
+        if self.pseudo.status.is_some() {
+            return Err(HeaderError::UnexpectedPseudo);
+        }
         let mut uri = Uri::builder();
 
         if let Some(path) = self.pseudo.path {
@@ -105,6 +108,14 @@ impl Header {
     }
 
     pub fn into_response_parts(self) -> Result<(StatusCode, HeaderMap), HeaderError> {
+        if self.pseudo.method.is_some()
+            || self.pseudo.scheme.is_some()
+            || self.pseudo.authority.is_some()
+            || self.pseudo.path.is_some()
+            || self.pseudo.protocol.is_some()
+        {
+            return Err(HeaderError::UnexpectedPseudo);
+        }
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.2
         //= type=implication
         //# For responses, a single ":status" pseudo-header field is defined that
@@ -117,8 +128,17 @@ impl Header {
         ))
     }
 
-    pub fn into_fields(self) -> HeaderMap {
-        self.fields
+    pub fn into_fields(self) -> Result<HeaderMap, HeaderError> {
+        if self.pseudo.status.is_some()
+            || self.pseudo.method.is_some()
+            || self.pseudo.scheme.is_some()
+            || self.pseudo.authority.is_some()
+            || self.pseudo.path.is_some()
+            || self.pseudo.protocol.is_some()
+        {
+            return Err(HeaderError::UnexpectedPseudo);
+        }
+        Ok(self.fields)
     }
 
     pub fn len(&self) -> usize {
@@ -206,35 +226,49 @@ impl TryFrom<Vec<HeaderField>> for Header {
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
         let mut fields = HeaderMap::with_capacity(headers.len());
         let mut pseudo = Pseudo::default();
+        let mut regular_seen = false;
 
         for field in headers.into_iter() {
             let (name, value) = field.into_inner();
             match Field::parse(name, value)? {
                 Field::Method(m) => {
-                    pseudo.method = Some(m);
+                    if regular_seen || pseudo.method.replace(m).is_some() {
+                        return Err(HeaderError::UnexpectedPseudo);
+                    }
                     pseudo.len += 1;
                 }
                 Field::Scheme(s) => {
-                    pseudo.scheme = Some(s);
+                    if regular_seen || pseudo.scheme.replace(s).is_some() {
+                        return Err(HeaderError::UnexpectedPseudo);
+                    }
                     pseudo.len += 1;
                 }
                 Field::Authority(a) => {
-                    pseudo.authority = Some(a);
+                    if regular_seen || pseudo.authority.replace(a).is_some() {
+                        return Err(HeaderError::UnexpectedPseudo);
+                    }
                     pseudo.len += 1;
                 }
                 Field::Path(p) => {
-                    pseudo.path = Some(p);
+                    if regular_seen || pseudo.path.replace(p).is_some() {
+                        return Err(HeaderError::UnexpectedPseudo);
+                    }
                     pseudo.len += 1;
                 }
                 Field::Status(s) => {
-                    pseudo.status = Some(s);
+                    if regular_seen || pseudo.status.replace(s).is_some() {
+                        return Err(HeaderError::UnexpectedPseudo);
+                    }
                     pseudo.len += 1;
                 }
                 Field::Header((n, v)) => {
+                    regular_seen = true;
                     fields.append(n, v);
                 }
                 Field::Protocol(p) => {
-                    pseudo.protocol = Some(p);
+                    if regular_seen || pseudo.protocol.replace(p).is_some() {
+                        return Err(HeaderError::UnexpectedPseudo);
+                    }
                     pseudo.len += 1;
                 }
             }
@@ -446,6 +480,9 @@ pub enum HeaderError {
     MissingStatus,
     MissingAuthority,
     ContradictedAuthority,
+    /// A pseudo-header was repeated, appeared after a regular field, or was
+    /// present in the wrong message direction.
+    UnexpectedPseudo,
 }
 
 impl HeaderError {
@@ -482,6 +519,9 @@ impl fmt::Display for HeaderError {
             HeaderError::MissingAuthority => write!(f, "missing authority"),
             HeaderError::ContradictedAuthority => {
                 write!(f, "uri and authority field are in contradiction")
+            }
+            HeaderError::UnexpectedPseudo => {
+                write!(f, "unexpected or misplaced pseudo-header")
             }
         }
     }

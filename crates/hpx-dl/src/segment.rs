@@ -230,6 +230,15 @@ pub fn range_header_value(range: &SegmentRange) -> ArrayString<64> {
     buf
 }
 
+/// Parse a single-range `Content-Range: bytes start-end/total` header.
+fn parse_content_range(value: &str) -> Option<(u64, u64)> {
+    let value = value.trim();
+    let rest = value.strip_prefix("bytes")?.trim_start();
+    let range = rest.split('/').next()?.trim();
+    let (start, end) = range.split_once('-')?;
+    Some((start.trim().parse().ok()?, end.trim().parse().ok()?))
+}
+
 /// Forward per-segment progress to the engine exactly once per byte.
 ///
 /// Segment downloads are retried wholesale: a failed attempt may already have
@@ -309,7 +318,23 @@ async fn download_segment_with_options(
     // writing a non-206 body at `range.start` silently corrupts the file.
     let status = response.status();
     if status == hpx::StatusCode::PARTIAL_CONTENT {
-        // Expected path: the server honored the Range header.
+        // RFC 9110 §14.4: a 206 response must carry a Content-Range that
+        // matches the requested range. Trusting it blindly lets a broken
+        // proxy/CDN write another range's bytes at `range.start`.
+        let actual = response
+            .headers()
+            .get(hpx::header::CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok());
+        let expected = format!("{}-{}", range.start, range.end);
+        let matches = actual
+            .and_then(parse_content_range)
+            .is_some_and(|(start, end)| start == range.start && end == range.end);
+        if !matches {
+            return Err(DownloadError::InvalidContentRange {
+                expected,
+                actual: actual.map(str::to_string),
+            });
+        }
     } else if status == hpx::StatusCode::OK {
         // 200 means the server ignored `Range` and returned the whole body.
         // That is only safe when this segment starts at offset 0 (i.e. it
@@ -465,6 +490,9 @@ pub struct SegmentDownloader {
     pub(crate) url: String,
     /// Segment byte ranges to download concurrently.
     pub(crate) segments: Vec<SegmentRange>,
+    /// Original index of each range in `segments` (resume uses a filtered
+    /// range list, but progress updates must address the persisted slots).
+    pub(crate) segment_indices: Vec<u32>,
     /// Destination file path.
     pub(crate) destination: PathBuf,
     /// Custom headers applied to requests.
@@ -513,6 +541,7 @@ impl SegmentDownloader {
         Self {
             client,
             url: url.into(),
+            segment_indices: (0..segments.len() as u32).collect(),
             segments,
             destination: destination.into(),
             headers: HashMap::new(),
@@ -655,7 +684,13 @@ impl SegmentDownloader {
             ResumeState::CanResume {
                 completed_segments, ..
             } => {
-                let remaining = filter_remaining_segments(&self.segments, &completed_segments);
+                let remaining: Vec<(u32, SegmentRange)> = self
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| !completed_segments.contains(&(*index as u32)))
+                    .map(|(index, segment)| (index as u32, segment.clone()))
+                    .collect();
                 if remaining.is_empty() {
                     debug!("all segments already completed, nothing to download");
                     // Nothing was downloaded by this call, so the caller's
@@ -837,10 +872,13 @@ pub fn filter_remaining_segments(
 
 impl SegmentDownloader {
     /// Create a clone of this downloader with different segments (internal helper).
-    fn clone_for_segments(&self, segments: Vec<SegmentRange>) -> Self {
+    fn clone_for_segments(&self, segments: Vec<(u32, SegmentRange)>) -> Self {
+        let (segment_indices, segments): (Vec<u32>, Vec<SegmentRange>) =
+            segments.into_iter().unzip();
         Self {
             client: self.client.clone(),
             url: self.url.clone(),
+            segment_indices,
             segments,
             destination: self.destination.clone(),
             headers: self.headers.clone(),
@@ -890,7 +928,7 @@ impl SegmentDownloader {
             let limiter = self.limiter.clone();
             let segment_tx = self.segment_tx.clone();
             let idle_timeout = self.idle_timeout;
-            let segment_index = segment_index as u32;
+            let segment_index = self.segment_indices[segment_index];
 
             join_set.spawn(async move {
                 if let Some(segment_tx) = &segment_tx {
@@ -2188,5 +2226,98 @@ mod tests {
         assert_eq!(dl.max_retries, 3);
         assert_eq!(dl.retry_initial_delay, Duration::from_millis(200));
         assert_eq!(dl.retry_max_delay, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_original_segment_indices() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        const LEN: usize = 1000;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut buf).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..read]);
+                }
+                let text = String::from_utf8_lossy(&head);
+                let range = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_string)
+                    })
+                    .expect("range header");
+                let (start, end) = range.split_once('-').expect("range pair");
+                let start: usize = start.parse().expect("start");
+                let end: usize = end.trim().parse().expect("end");
+                let body = vec![b'x'; end - start + 1];
+                let response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{LEN}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("hpx-dl-resume-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("file.bin");
+        let file = tokio::fs::File::create(&path).await.unwrap();
+        file.set_len(LEN as u64).await.unwrap();
+        drop(file);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let downloader = SegmentDownloader::new(
+            hpx::Client::new(),
+            format!("http://{addr}/file.bin"),
+            vec![
+                SegmentRange::new(0, 249),
+                SegmentRange::new(250, 499),
+                SegmentRange::new(500, 749),
+                SegmentRange::new(750, 999),
+            ],
+            &path,
+        )
+        .with_segment_updates(tx);
+
+        downloader
+            .download_with_resume(
+                ResumeState::CanResume {
+                    bytes_completed: 500,
+                    completed_segments: vec![0, 2],
+                },
+                None,
+            )
+            .await
+            .expect("resume download");
+
+        let mut started = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            if let SegmentProgressUpdate::Started { index } = update {
+                started.push(index);
+            }
+        }
+        started.sort_unstable();
+        assert_eq!(
+            started,
+            vec![1, 3],
+            "progress updates must address the original persisted slots"
+        );
+
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

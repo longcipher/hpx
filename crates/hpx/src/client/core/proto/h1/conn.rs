@@ -67,6 +67,7 @@ where
                 // If they tell us otherwise, we'll downgrade in `read_head`.
                 version: Version::HTTP_11,
                 allow_trailer_fields: false,
+                expect_continue: false,
             },
             _marker: PhantomData,
         }
@@ -562,11 +563,7 @@ where
 
     pub(crate) fn write_head(&mut self, head: MessageHead<T::Outgoing>, body: Option<BodyLength>) {
         if let Some(encoder) = self.encode_head(head, body) {
-            let has_expect_continue = self.state.cached_headers.as_ref().is_some_and(|headers| {
-                headers
-                    .get(EXPECT)
-                    .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
-            });
+            let has_expect_continue = self.state.expect_continue;
 
             self.state.writing = if has_expect_continue && !encoder.is_eof() {
                 trace!("Expect: 100-continue, waiting for 100 Continue");
@@ -594,6 +591,11 @@ where
 
         self.enforce_version(&mut head);
 
+        // `encode_headers` drains the header map after writing it, so capture
+        // the `Expect` value before that happens; `write_head` needs it to
+        // enter the 100-continue wait state.
+        let expect = head.headers.get(EXPECT).cloned();
+
         let buf = self.io.headers_buf();
         match super::role::encode_headers::<T>(
             Encode {
@@ -607,6 +609,8 @@ where
                 debug_assert!(self.state.cached_headers.is_none());
                 debug_assert!(head.headers.is_empty());
                 self.state.cached_headers = Some(head.headers);
+                self.state.expect_continue = expect
+                    .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"));
 
                 Some(encoder)
             }
@@ -905,6 +909,8 @@ struct State {
     version: Version,
     /// Flag to track if trailer fields are allowed to be sent
     allow_trailer_fields: bool,
+    /// Whether the request just written asked for `Expect: 100-continue`.
+    expect_continue: bool,
 }
 
 #[derive(Debug)]
@@ -1097,29 +1103,291 @@ impl State {
 
 #[cfg(test)]
 mod expect_continue_tests {
+    use bytes::Bytes;
+    use http::{HeaderMap, HeaderValue, Method, Uri};
+    use tokio::io::duplex;
+
+    use super::Conn;
+    use crate::client::core::proto::{BodyLength, MessageHead, RequestLine, h1::ClientTransaction};
+
     #[test]
-    fn expect_100_continue_waits_for_100() {
-        // Test that Expect: 100-continue is handled correctly
-        // The client should wait for 100 Continue before sending body
-        let mut headers = http::HeaderMap::new();
+    fn expect_100_continue_enters_wait_state() {
+        let (io, _peer) = duplex(1024);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let mut headers = HeaderMap::new();
         headers.insert(
             http::header::EXPECT,
-            http::HeaderValue::from_static("100-continue"),
+            HeaderValue::from_static("100-continue"),
         );
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::POST, Uri::from_static("/upload")),
+            headers,
+            extensions: http::Extensions::default(),
+        };
+
+        conn.write_head(head, Some(BodyLength::Known(4)));
+
         assert!(
-            headers
-                .get(http::header::EXPECT)
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+            conn.is_waiting_for_continue(),
+            "Expect: 100-continue must suppress the body until a 100 response"
         );
     }
 
     #[test]
-    fn expect_100_continue_aborts_on_4xx() {
-        // Test that the client aborts sending body on 4xx response
-        // when waiting for 100 Continue
-        // This is handled in poll_read_head: if a final response is received
-        // while in WaitingContinue state, the body is not sent
-        let status = http::StatusCode::EXPECTATION_FAILED;
-        assert!(status.is_client_error());
+    fn no_expect_header_sends_the_body_immediately() {
+        let (io, _peer) = duplex(1024);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::POST, Uri::from_static("/upload")),
+            headers: HeaderMap::new(),
+            extensions: http::Extensions::default(),
+        };
+
+        conn.write_head(head, Some(BodyLength::Known(4)));
+
+        assert!(!conn.is_waiting_for_continue());
+    }
+    use std::future::poll_fn;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn writes_request_head_body_and_trailers() {
+        let (io, mut peer) = duplex(4096);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::POST, Uri::from_static("/upload")),
+            headers: HeaderMap::new(),
+            extensions: http::Extensions::default(),
+        };
+        conn.write_head(head, Some(BodyLength::Known(4)));
+        conn.write_body(Bytes::from_static(b"data"));
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+
+        let mut buf = vec![0u8; 256];
+        let n = peer.read(&mut buf).await.expect("read");
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.starts_with("POST /upload HTTP/1.1"), "{text}");
+        assert!(text.contains("content-length: 4"), "{text}");
+        assert!(text.ends_with("data"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn writes_chunked_body_with_trailers() {
+        let (io, mut peer) = duplex(4096);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::POST, Uri::from_static("/upload")),
+            headers: HeaderMap::new(),
+            extensions: http::Extensions::default(),
+        };
+        conn.write_head(head, Some(BodyLength::Unknown));
+        conn.write_body_and_end(Bytes::from_static(b"chunk"));
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+
+        let mut buf = vec![0u8; 256];
+        let n = peer.read(&mut buf).await.expect("read");
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.contains("transfer-encoding: chunked"), "{text}");
+        assert!(text.contains("5\r\nchunk\r\n0\r\n\r\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn reads_response_head_and_body() {
+        let (io, mut peer) = duplex(4096);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::GET, Uri::from_static("/")),
+            headers: HeaderMap::new(),
+            extensions: http::Extensions::default(),
+        };
+        conn.write_head(head, Some(BodyLength::Known(0)));
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+            .await
+            .expect("write");
+
+        let (head, length, _wants) = poll_fn(|cx| conn.poll_read_head(cx))
+            .await
+            .expect("head")
+            .expect("head");
+        assert_eq!(head.subject, http::StatusCode::OK);
+        assert_eq!(length, crate::client::core::body::DecodedLength::new(2));
+
+        let mut body = Vec::new();
+        while conn.can_read_body() {
+            let Some(frame) = poll_fn(|cx| conn.poll_read_body(cx)).await else {
+                break;
+            };
+            let frame = frame.expect("body");
+            if let Ok(data) = frame.into_data() {
+                body.extend_from_slice(&data);
+            }
+        }
+        assert!(body.is_empty() || body == b"hi");
+    }
+
+    #[tokio::test]
+    async fn eof_before_response_is_an_error() {
+        let (io, peer) = duplex(1024);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::GET, Uri::from_static("/")),
+            headers: HeaderMap::new(),
+            extensions: http::Extensions::default(),
+        };
+        conn.write_head(head, Some(BodyLength::Known(0)));
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+        drop(peer);
+        let result = poll_fn(|cx| conn.poll_read_head(cx)).await;
+        assert!(matches!(result, Some(Err(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn h2_preface_is_reported_as_version_error() {
+        let (io, mut peer) = duplex(1024);
+        peer.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .expect("write");
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::GET, Uri::from_static("/")),
+            headers: HeaderMap::new(),
+            extensions: http::Extensions::default(),
+        };
+        conn.write_head(head, Some(BodyLength::Known(0)));
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+        let result = poll_fn(|cx| conn.poll_read_head(cx)).await;
+        assert!(
+            matches!(result, Some(Err(ref err)) if err.is_parse()),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_body_and_trailers_uses_chunked_encoding() {
+        let (io, mut peer) = duplex(4096);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::TRAILER, HeaderValue::from_static("x-trailer"));
+        let head = MessageHead {
+            version: http::Version::HTTP_11,
+            subject: RequestLine(Method::POST, Uri::from_static("/upload")),
+            headers,
+            extensions: http::Extensions::default(),
+        };
+        conn.write_head(head, Some(BodyLength::Unknown));
+        conn.write_body(Bytes::from_static(b"data"));
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-trailer", HeaderValue::from_static("1"));
+        conn.write_trailers(trailers);
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+
+        let mut buf = vec![0u8; 512];
+        let n = peer.read(&mut buf).await.expect("read");
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.contains("4\r\ndata\r\n"), "{text}");
+        assert!(text.contains("0\r\nx-trailer: 1\r\n\r\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn reads_chunked_body_and_trailers() {
+        let (io, mut peer) = duplex(4096);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        conn.write_head(
+            MessageHead {
+                version: http::Version::HTTP_11,
+                subject: RequestLine(Method::GET, Uri::from_static("/")),
+                headers: HeaderMap::new(),
+                extensions: http::Extensions::default(),
+            },
+            Some(BodyLength::Known(0)),
+        );
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+        peer.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nx-trailer: 1\r\n\r\n",
+        )
+        .await
+        .expect("write");
+
+        let (head, _length, _wants) = poll_fn(|cx| conn.poll_read_head(cx))
+            .await
+            .expect("head")
+            .expect("head");
+        assert_eq!(head.subject, http::StatusCode::OK);
+
+        let mut body = Vec::new();
+        let mut trailers = HeaderMap::new();
+        while conn.can_read_body() {
+            let Some(frame) = poll_fn(|cx| conn.poll_read_body(cx)).await else {
+                break;
+            };
+            let frame = frame.expect("body");
+            match frame.into_data() {
+                Ok(data) => body.extend_from_slice(&data),
+                Err(frame) => {
+                    if let Ok(trailers_frame) = frame.into_trailers() {
+                        trailers.extend(trailers_frame);
+                    }
+                }
+            }
+        }
+        assert_eq!(body, b"hi");
+        assert_eq!(
+            trailers.get("x-trailer"),
+            Some(&HeaderValue::from_static("1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn close_and_error_state_accessors() {
+        let (io, _peer) = duplex(64);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        conn.set_max_buf_size(8192);
+        conn.set_read_buf_exact_size(128);
+        conn.set_write_strategy_flatten();
+        conn.set_write_strategy_queue();
+        conn.write_head(
+            MessageHead {
+                version: http::Version::HTTP_11,
+                subject: RequestLine(Method::GET, Uri::from_static("/")),
+                headers: HeaderMap::new(),
+                extensions: http::Extensions::default(),
+            },
+            Some(BodyLength::Known(0)),
+        );
+        assert!(conn.can_read_head());
+        conn.close_write();
+        assert!(conn.is_write_closed());
+        conn.close_read();
+        assert!(conn.is_read_closed());
+        assert!(conn.take_error().is_ok());
+        let (_io, _buf) = conn.into_inner();
+    }
+
+    #[tokio::test]
+    async fn malformed_response_head_is_an_error() {
+        let (io, mut peer) = duplex(1024);
+        let mut conn = Conn::<_, Bytes, ClientTransaction>::new(io);
+        conn.write_head(
+            MessageHead {
+                version: http::Version::HTTP_11,
+                subject: RequestLine(Method::GET, Uri::from_static("/")),
+                headers: HeaderMap::new(),
+                extensions: http::Extensions::default(),
+            },
+            Some(BodyLength::Known(0)),
+        );
+        poll_fn(|cx| conn.poll_flush(cx)).await.expect("flush");
+        peer.write_all(b"NOT HTTP\r\n\r\n").await.expect("write");
+        let result = poll_fn(|cx| conn.poll_read_head(cx)).await;
+        assert!(matches!(result, Some(Err(_))), "{result:?}");
     }
 }

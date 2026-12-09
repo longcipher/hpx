@@ -3,6 +3,38 @@
 //! Kept outside the `v8` feature module so the CDP session can name the type
 //! even when the engine is built without V8.
 
+/// One argument to `Runtime.callFunctionOn`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallArgument {
+    /// A JSON-serialisable value.
+    Json(serde_json::Value),
+    /// A CDP `unserializableValue` literal such as `NaN`, `-0`, or `10n`.
+    Unserializable(String),
+    /// A live object previously returned as `objectId: "obj-<id>"`.
+    Object(u64),
+    /// A DOM node, stored as the page's real node id.
+    Node(u64),
+}
+
+/// One property returned by `Runtime.getProperties`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyInfo {
+    /// Property name.
+    pub name: String,
+    /// Property value.
+    pub value: ScriptResult,
+    /// Live handle for object/function values.
+    pub object_id: Option<u64>,
+    /// Whether the property is writable.
+    pub writable: bool,
+    /// Whether the property is enumerable.
+    pub enumerable: bool,
+    /// Whether the property is configurable.
+    pub configurable: bool,
+    /// Whether the property belongs to the object itself.
+    pub is_own: bool,
+}
+
 /// Structured result of a JavaScript evaluation.
 ///
 /// `value` is JSON when the value is JSON-compatible. `unserializable_value`

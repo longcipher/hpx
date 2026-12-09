@@ -473,3 +473,112 @@ impl ProxyConfigOptions {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::client::conn::tcp_tuning::TcpTuning;
+
+    #[test]
+    fn transport_group_setters_round_trip() {
+        let options = TransportConfigOptions::new()
+            .connect_timeout(Some(Duration::from_secs(1)))
+            .connection_verbose(true)
+            .tcp_nodelay(false)
+            .tcp_reuse_address(true)
+            .tcp_keepalive(Some(Duration::from_secs(2)))
+            .tcp_keepalive_interval(Some(Duration::from_secs(3)))
+            .tcp_keepalive_retries(Some(4))
+            .tcp_send_buffer_size(Some(8192))
+            .tcp_recv_buffer_size(Some(4096))
+            .tcp_happy_eyeballs_timeout(Some(Duration::from_millis(250)))
+            .tcp_low_latency(TcpTuning::new().with_quickack(true));
+        assert_eq!(options.connect_timeout, Some(Duration::from_secs(1)));
+        assert!(options.connection_verbose);
+        assert!(!options.tcp_nodelay);
+        assert!(options.tcp_reuse_address);
+        assert_eq!(options.tcp_keepalive, Some(Duration::from_secs(2)));
+        assert_eq!(options.tcp_keepalive_interval, Some(Duration::from_secs(3)));
+        assert_eq!(options.tcp_keepalive_retries, Some(4));
+        assert_eq!(options.tcp_send_buffer_size, Some(8192));
+        assert_eq!(options.tcp_recv_buffer_size, Some(4096));
+        assert_eq!(
+            options.tcp_happy_eyeballs_timeout,
+            Some(Duration::from_millis(250))
+        );
+        assert!(options.tcp_low_latency.quickack());
+        let _ = options.tcp_connect_options;
+    }
+
+    #[test]
+    fn pool_group_setters_round_trip() {
+        let options = PoolConfigOptions::new()
+            .idle_timeout(Some(Duration::from_secs(5)))
+            .stale_after(Some(Duration::from_secs(6)))
+            .max_idle_per_host(7)
+            .max_size(Some(8));
+        assert_eq!(options.idle_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(options.stale_after, Some(Duration::from_secs(6)));
+        assert_eq!(options.max_idle_per_host, 7);
+        assert_eq!(options.max_size, NonZeroU32::new(8));
+        let cleared = PoolConfigOptions::new().max_size(None);
+        assert_eq!(cleared.max_size, None);
+    }
+
+    #[test]
+    fn tls_group_setters_round_trip() {
+        let options = TlsConfigOptions::new()
+            .cert_store(CertStore::default())
+            .cert_verification(false)
+            .verify_hostname(false)
+            .tls_sni(false)
+            .tls_info(true)
+            .keylog(KeyLog::from_env())
+            .min_tls_version(TlsVersion::TLS_1_2)
+            .max_tls_version(TlsVersion::TLS_1_3);
+        assert!(!options.cert_verification);
+        assert!(!options.verify_hostname);
+        assert!(!options.tls_sni);
+        assert!(options.tls_info);
+        assert_eq!(options.min_version, Some(TlsVersion::TLS_1_2));
+        assert_eq!(options.max_version, Some(TlsVersion::TLS_1_3));
+    }
+
+    #[test]
+    fn protocol_group_setters_round_trip() {
+        let options = ProtocolConfigOptions::new()
+            .http_version_preference(HttpVersionPreference::Http2)
+            .https_only(true)
+            .retry_policy(retry::Policy::default())
+            .redirect_policy(redirect::Policy::none())
+            .referer(false)
+            .timeout_options(TimeoutOptions::default())
+            .recoveries(Recoveries::new());
+        assert_eq!(
+            options.http_version_preference,
+            HttpVersionPreference::Http2
+        );
+        assert!(options.https_only);
+        assert!(!options.referer);
+        let _ = options.retry_policy;
+        let _ = options.redirect_policy;
+        let _ = options.timeout_options;
+    }
+
+    #[test]
+    fn proxy_group_setters_round_trip() {
+        let proxy = Proxy::http("http://127.0.0.1:8080").expect("proxy");
+        let options = ProxyConfigOptions::new().proxy(proxy.clone());
+        assert_eq!(options.proxies.len(), 1);
+        assert!(!options.auto_system_proxy);
+        let options = options.system_proxy(true);
+        assert!(options.auto_system_proxy);
+        let options = options.proxies(vec![proxy]);
+        assert_eq!(options.proxies.len(), 1);
+        let options = options.no_proxy();
+        assert!(options.proxies.is_empty());
+        assert!(!options.auto_system_proxy);
+    }
+}

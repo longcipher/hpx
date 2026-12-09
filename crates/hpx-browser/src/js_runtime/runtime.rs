@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,9 +22,13 @@ use crate::{
         },
         state::{DomState, FetchState},
     },
-    js_value::ScriptResult,
+    js_value::{CallArgument, PropertyInfo, ScriptResult},
     net::{HttpClient, NetConfig, SharedNetConfig},
 };
+
+/// Cap on `Runtime.getProperties` to keep a hostile object from exhausting
+/// memory or the CDP frame budget.
+const MAX_PROPERTIES: usize = 1000;
 
 /// Convert a V8 value into the structured form used by CDP.
 fn script_result<'s>(
@@ -191,8 +196,48 @@ fn script_result<'s>(
     }
 }
 
+/// Convert one CDP call argument into a V8 value.
+fn local_argument_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    argument: &CallArgument,
+    handle: Option<&v8::Global<v8::Value>>,
+) -> Result<v8::Local<'s, v8::Value>, JsError> {
+    match argument {
+        CallArgument::Json(value) => {
+            serde_v8::to_v8(scope, value).map_err(|error| JsError::Execution(error.to_string()))
+        }
+        CallArgument::Unserializable(source) => {
+            let source = v8::String::new(&*scope, source)
+                .ok_or_else(|| JsError::Execution("invalid unserializable value".into()))?;
+            let script = v8::Script::compile(&*scope, source, None)
+                .ok_or_else(|| JsError::Execution("invalid unserializable value".into()))?;
+            script
+                .run(&*scope)
+                .ok_or_else(|| JsError::Execution("unserializable value evaluation failed".into()))
+        }
+        CallArgument::Object(_) => handle
+            .map(|handle| v8::Local::new(scope, handle))
+            .ok_or_else(|| JsError::Execution("unknown object id".into())),
+        CallArgument::Node(node) => {
+            let source = format!("__hpx_wrapNode({node})");
+            let source = v8::String::new(&*scope, &source)
+                .ok_or_else(|| JsError::Execution("invalid node argument".into()))?;
+            let script = v8::Script::compile(&*scope, source, None)
+                .ok_or_else(|| JsError::Execution("invalid node argument".into()))?;
+            script
+                .run(&*scope)
+                .ok_or_else(|| JsError::Execution("node argument evaluation failed".into()))
+        }
+    }
+}
+
 pub struct BrowserJsRuntime {
     inner: JsRuntime,
+    /// Live V8 values returned by `Runtime.evaluate` with
+    /// `returnByValue: false`. The map lives next to the isolate so handles
+    /// are dropped before the isolate is torn down.
+    object_handles: HashMap<u64, v8::Global<v8::Value>>,
+    next_object_id: u64,
 }
 
 impl BrowserJsRuntime {
@@ -257,6 +302,10 @@ impl BrowserJsRuntime {
 
         runtime.op_state().borrow_mut().put(state);
         runtime.op_state().borrow_mut().put(TimerState::new());
+        runtime
+            .op_state()
+            .borrow_mut()
+            .put(crate::js_runtime::extensions::nav_ext::NavState::new());
 
         let initial_config = net_config.load();
         let mut initial_client = HttpClient::with_session_and_proxy(
@@ -304,7 +353,11 @@ impl BrowserJsRuntime {
             )
             .map_err(|e| JsRuntimeError::bootstrap("stealth", e))?;
 
-        Ok(Self { inner: runtime })
+        Ok(Self {
+            inner: runtime,
+            object_handles: HashMap::new(),
+            next_object_id: 0,
+        })
     }
 
     /// Update the DOM reference in the runtime's state without re-creating the V8 isolate.
@@ -314,6 +367,64 @@ impl BrowserJsRuntime {
         let mut state = state.borrow_mut();
         let dom_state = state.borrow_mut::<DomState>();
         dom_state.dom = dom;
+    }
+
+    /// Serialize the runtime's current DOM back to HTML.
+    ///
+    /// JS DOM mutations happen on the runtime's copy; the page layer calls
+    /// this after script execution so `Page::content`, CDP `DOM.getDocument`
+    /// and extraction see the live document.
+    pub fn dom_html(&self) -> Option<String> {
+        let state = self.inner.op_state();
+        let state = state.borrow();
+        let dom_state = state.borrow::<DomState>();
+        Some(dom_state.dom.serialize_html(dom_state.dom.document()))
+    }
+
+    /// Replace the HTTP client used by JS `fetch()`.
+    ///
+    /// The page layer rebuilds this client from the active stealth profile so
+    /// JS-originated requests carry the same UA, client hints and TLS profile
+    /// as navigations.
+    pub fn set_fetch_client(&mut self, client: crate::net::HttpClient) {
+        let state = self.inner.op_state();
+        let mut state = state.borrow_mut();
+        let fetch_state = state.borrow_mut::<FetchState>();
+        fetch_state.last_config = fetch_state.net_config.load_full();
+        fetch_state.client = client;
+    }
+
+    /// Update the document base URL used by `document.URL` and relative fetch.
+    pub fn set_base_url(&mut self, url: Option<url::Url>) {
+        let state = self.inner.op_state();
+        let mut state = state.borrow_mut();
+        state.borrow_mut::<DomState>().base_url = url.clone();
+        // sessionStorage is per top-level browsing context/document; a new
+        // document (navigation) starts empty, while localStorage persists per
+        // origin.
+        state
+            .borrow_mut::<DomState>()
+            .storage
+            .retain(|key, _| !key.ends_with("|session"));
+        state.borrow_mut::<FetchState>().page_origin =
+            url.and_then(|url| url.origin().ascii_serialization().parse().ok());
+    }
+
+    /// Append an injected stylesheet to the runtime DOM.
+    ///
+    /// The page layer also injects it into its layout DOM; keeping the runtime
+    /// copy in sync means JS `getComputedStyle` and the write-back after a
+    /// script see the same styles.
+    pub fn append_style(&mut self, css: &str) {
+        let Ok(css) = serde_json::to_string(css) else {
+            return;
+        };
+        let _ = self.inner.execute_script(
+            "<append-style>",
+            format!(
+                "(function(){{var s=document.createElement('style');s.textContent={css};document.head.appendChild(s);}})();"
+            ),
+        );
     }
 
     /// Default wall-clock budget for a synchronous page script.
@@ -367,6 +478,266 @@ impl BrowserJsRuntime {
         v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
         let local = v8::Local::new(scope, result);
         Ok(script_result(scope, local))
+    }
+
+    /// Execute a script and retain object/function results as live handles.
+    ///
+    /// The returned id addresses the value in [`Self::call_function_on`] and
+    /// can be dropped with [`Self::release_object`].
+    pub fn execute_script_object_with_timeout(
+        &mut self,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<(ScriptResult, Option<u64>), JsError> {
+        let result = self.execute_raw(code, timeout)?;
+        let structured = {
+            let __ctx = self.inner.main_context();
+            v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
+            let local = v8::Local::new(scope, result.clone());
+            script_result(scope, local)
+        };
+        let object_id = matches!(structured.js_type, "object" | "function").then(|| {
+            self.next_object_id += 1;
+            let id = self.next_object_id;
+            self.object_handles.insert(id, result);
+            id
+        });
+        Ok((structured, object_id))
+    }
+
+    /// Drop a live object handle created by
+    /// [`Self::execute_script_object_with_timeout`].
+    pub fn release_object(&mut self, id: u64) -> bool {
+        self.object_handles.remove(&id).is_some()
+    }
+
+    /// Take a navigation requested by script (`location.href = ...`).
+    pub fn take_pending_navigation(&mut self) -> Option<String> {
+        self.inner
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<crate::js_runtime::extensions::nav_ext::NavState>()
+            .take()
+    }
+
+    /// Enumerate properties of a live object or DOM node.
+    ///
+    /// Returns `(name, value, object_id, writable, enumerable, configurable)`
+    /// per property. Object values get a live handle so CDP clients can keep
+    /// navigating without a second round-trip.
+    pub fn get_properties(
+        &mut self,
+        target: &CallArgument,
+        own_only: bool,
+    ) -> Result<Vec<PropertyInfo>, JsError> {
+        let handle = self.object_handle_for(Some(target))?;
+        let __ctx = self.inner.main_context();
+        v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
+
+        let object = match target {
+            CallArgument::Object(_) => {
+                let value = v8::Local::new(
+                    &*scope,
+                    handle
+                        .as_ref()
+                        .ok_or_else(|| JsError::Execution("unknown object id".into()))?,
+                );
+                value
+                    .to_object(&*scope)
+                    .ok_or_else(|| JsError::Execution("objectId is not an object".into()))?
+            }
+            CallArgument::Node(_) => {
+                let value = local_argument_value(scope, target, None)?;
+                value
+                    .to_object(&*scope)
+                    .ok_or_else(|| JsError::Execution("node wrapper is not an object".into()))?
+            }
+            _ => {
+                return Err(JsError::Execution(
+                    "Runtime.getProperties requires an object or node".into(),
+                ));
+            }
+        };
+
+        let names = object
+            .get_property_names(
+                &*scope,
+                v8::GetPropertyNamesArgs {
+                    mode: if own_only {
+                        v8::KeyCollectionMode::OwnOnly
+                    } else {
+                        v8::KeyCollectionMode::IncludePrototypes
+                    },
+                    property_filter: v8::PropertyFilter::ALL_PROPERTIES
+                        | v8::PropertyFilter::SKIP_SYMBOLS,
+                    index_filter: v8::IndexFilter::IncludeIndices,
+                    key_conversion: v8::KeyConversionMode::ConvertToString,
+                },
+            )
+            .ok_or_else(|| JsError::Execution("failed to enumerate properties".into()))?;
+
+        let mut properties = Vec::new();
+        for index in 0..names.length() {
+            if properties.len() >= MAX_PROPERTIES {
+                break;
+            }
+            let key = v8::Integer::new(&*scope, index as i32);
+            let Some(key) = names.get(&*scope, key.into()) else {
+                continue;
+            };
+            let Some(name) = key.to_string(&*scope) else {
+                continue;
+            };
+            let name = name.to_rust_string_lossy(&*scope);
+            let Some(value) = object.get(&*scope, key) else {
+                continue;
+            };
+            let structured = script_result(scope, value);
+            let object_id = matches!(structured.js_type, "object" | "function").then(|| {
+                self.next_object_id += 1;
+                let id = self.next_object_id;
+                self.object_handles
+                    .insert(id, v8::Global::new(&*scope, value));
+                id
+            });
+            let attributes = object
+                .get_property_attributes(&*scope, key)
+                .unwrap_or(v8::PropertyAttribute::NONE);
+            let is_own = if key.is_name() {
+                object
+                    .has_own_property(&*scope, key.cast::<v8::Name>())
+                    .unwrap_or(true)
+            } else {
+                false
+            };
+            properties.push(PropertyInfo {
+                name,
+                value: structured,
+                object_id,
+                writable: !attributes.is_read_only(),
+                enumerable: !attributes.is_dont_enum(),
+                configurable: !attributes.is_dont_delete(),
+                is_own,
+            });
+        }
+        Ok(properties)
+    }
+
+    /// Invoke a CDP function declaration against a live `this` value and live
+    /// arguments.
+    ///
+    /// `await_promise` drives the runtime event loop and reads the settled
+    /// value, mirroring `Runtime.evaluate` with `awaitPromise: true`.
+    pub async fn call_function_on(
+        &mut self,
+        this: Option<CallArgument>,
+        declaration: &str,
+        arguments: &[CallArgument],
+        await_promise: bool,
+        event_loop_timeout: Duration,
+        script_timeout: Duration,
+    ) -> Result<(ScriptResult, Option<u64>), JsError> {
+        let this_handle = self.object_handle_for(this.as_ref())?;
+        let argument_handles = arguments
+            .iter()
+            .map(|argument| self.object_handle_for(Some(argument)))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Install the receiver and arguments on the global object. The
+        // declaration is compiled and applied by the generated script, which
+        // keeps object arguments live without stringifying them.
+        {
+            let __ctx = self.inner.main_context();
+            v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
+            let global = scope.get_current_context().global(&*scope);
+
+            let this_value = match this.as_ref() {
+                Some(argument) => local_argument_value(scope, argument, this_handle.as_ref())?,
+                None => v8::undefined(&*scope).into(),
+            };
+            let key = v8::String::new(&*scope, "__hpx_call_this")
+                .ok_or_else(|| JsError::Execution("failed to allocate call key".into()))?;
+            let _ = global.set(&*scope, key.into(), this_value);
+
+            let array = v8::Array::new(&*scope, arguments.len() as i32);
+            for (index, argument) in arguments.iter().enumerate() {
+                let value =
+                    local_argument_value(scope, argument, argument_handles[index].as_ref())?;
+                let key = v8::Integer::new(&*scope, index as i32);
+                let _ = array.set(&*scope, key.into(), value);
+            }
+            let key = v8::String::new(&*scope, "__hpx_call_args")
+                .ok_or_else(|| JsError::Execution("failed to allocate call key".into()))?;
+            let _ = global.set(&*scope, key.into(), array.into());
+        }
+
+        let outcome = if await_promise {
+            let wrapper = format!(
+                "globalThis.__hpx_await_result = {{ state: 'pending' }};\n\
+                 (async () => {{\n\
+                   try {{ globalThis.__hpx_await_result = {{ state: 'fulfilled', value: await (({declaration}).apply(globalThis.__hpx_call_this, globalThis.__hpx_call_args)) }}; }}\n\
+                   catch (error) {{ globalThis.__hpx_await_result = {{ state: 'rejected', error: String(error && error.stack || error) }}; }}\n\
+                 }})();"
+            );
+            self.execute_script_async(&wrapper, event_loop_timeout, script_timeout)
+                .await?;
+            let state = self.execute_script_result_with_timeout(
+                "globalThis.__hpx_await_result.state",
+                script_timeout,
+            )?;
+            if state.value.as_ref().and_then(serde_json::Value::as_str) == Some("rejected") {
+                let error = self.execute_script_result_with_timeout(
+                    "globalThis.__hpx_await_result.error",
+                    script_timeout,
+                )?;
+                Err(JsError::Execution(
+                    error
+                        .value
+                        .and_then(|value| value.as_str().map(ToString::to_string))
+                        .unwrap_or_else(|| "promise rejected".into()),
+                ))
+            } else {
+                self.execute_script_object_with_timeout(
+                    "globalThis.__hpx_await_result.value",
+                    script_timeout,
+                )
+            }
+        } else {
+            let source = format!(
+                "({declaration}).apply(globalThis.__hpx_call_this, globalThis.__hpx_call_args)"
+            );
+            self.execute_script_object_with_timeout(&source, script_timeout)
+        };
+
+        self.clear_call_globals();
+        outcome
+    }
+
+    /// Clone the handle for an object argument, if it needs one.
+    fn object_handle_for(
+        &self,
+        argument: Option<&CallArgument>,
+    ) -> Result<Option<v8::Global<v8::Value>>, JsError> {
+        match argument {
+            Some(CallArgument::Object(id)) => self
+                .object_handles
+                .get(id)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| JsError::Execution(format!("unknown objectId obj-{id}"))),
+            _ => Ok(None),
+        }
+    }
+
+    fn clear_call_globals(&mut self) {
+        let __ctx = self.inner.main_context();
+        v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
+        let global = scope.get_current_context().global(&*scope);
+        for name in ["__hpx_call_this", "__hpx_call_args"] {
+            if let Some(key) = v8::String::new(&*scope, name) {
+                let _ = global.set(&*scope, key.into(), v8::undefined(&*scope).into());
+            }
+        }
     }
 
     /// Execute a script under a V8 termination watchdog.
@@ -499,6 +870,51 @@ impl BrowserJsRuntime {
         let _ = self.inner.execute_script(
             "<set-stealth>",
             format!("globalThis.__hpx_stealth = {};", enabled),
+        );
+    }
+
+    /// Apply a stealth profile's non-identity fields as JS globals.
+    ///
+    /// `navigator.userAgent`/`platform` are set by [`Self::set_user_agent`] and
+    /// [`Self::set_platform`]; this method carries screen, hardware, plugin,
+    /// locale, WebGL and seed values. The bootstrap script reads
+    /// `globalThis.__hpx_profile` and uses these values instead of generating
+    /// random ones.
+    pub fn apply_profile(&mut self, profile: &crate::stealth::StealthProfile) {
+        let payload = serde_json::json!({
+            "screen": {
+                "width": profile.screen_width,
+                "height": profile.screen_height,
+                "availWidth": profile.screen_avail_width,
+                "availHeight": profile.screen_avail_height,
+                "availTop": profile.screen_avail_top,
+                "colorDepth": profile.screen_color_depth,
+                "devicePixelRatio": profile.device_pixel_ratio,
+                "innerWidth": profile.inner_width,
+                "innerHeight": profile.inner_height,
+                "outerWidth": profile.outer_width,
+                "outerHeight": profile.outer_height,
+            },
+            "hardwareConcurrency": profile.cpu_cores,
+            "deviceMemory": profile.device_memory,
+            "maxTouchPoints": profile.max_touch_points,
+            "pluginCount": profile.plugins_count,
+            "mimeTypeCount": profile.mime_types_count,
+            "pdfViewerEnabled": profile.pdf_viewer_enabled,
+            "language": profile.language,
+            "languages": profile.languages,
+            "timezone": profile.timezone,
+            "webglVendor": profile.webgl_vendor,
+            "webglRenderer": profile.webgl_renderer,
+            "canvasSeed": profile.canvas_seed,
+            "audioSeed": profile.audio_seed,
+        });
+        let Ok(json) = serde_json::to_string(&payload) else {
+            return;
+        };
+        let _ = self.inner.execute_script(
+            "<apply-profile>",
+            format!("globalThis.__hpx_profile = {json};"),
         );
     }
 

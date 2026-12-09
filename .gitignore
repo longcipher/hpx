@@ -23,4 +23,8 @@ crates/*/fuzz/corpus/
 crates/*/fuzz/artifacts/
 crates/*/fuzz/Cargo.lock
 
+# The vendored HTTP/2 fork is its own workspace root; its lockfile is
+# regenerated on demand and would otherwise shadow the root lockfile.
+crates/hpx-http2/Cargo.lock
+
 *.profraw

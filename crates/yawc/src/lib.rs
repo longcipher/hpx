@@ -202,6 +202,12 @@ pub enum WebSocketError {
     #[cfg(not(target_arch = "wasm32"))]
     InvalidSecWebSocketProtocol,
 
+    /// The server returned an extension/parameters the client did not offer
+    /// (RFC 6455 §4.1, RFC 7692 §7).
+    #[error("Invalid Sec-WebSocket-Extensions header")]
+    #[cfg(not(target_arch = "wasm32"))]
+    InvalidExtensions,
+
     /// Connection has been closed.
     #[error("Connection is closed")]
     ConnectionClosed,

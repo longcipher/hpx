@@ -25,6 +25,13 @@ pub enum FrameError {
     Settings(SettingsError),
     InvalidStreamId(InvalidStreamId),
     InvalidPushId(InvalidPushId),
+    /// A HEADERS frame declared more bytes than the local hard cap.
+    FrameTooLarge {
+        /// Declared frame length.
+        len: u64,
+        /// Maximum accepted length.
+        max: u64,
+    },
 }
 
 impl std::error::Error for FrameError {}
@@ -40,6 +47,9 @@ impl fmt::Display for FrameError {
             FrameError::Settings(x) => write!(f, "invalid settings: {}", x),
             FrameError::InvalidStreamId(x) => write!(f, "{}", x),
             FrameError::InvalidPushId(x) => write!(f, "{}", x),
+            FrameError::FrameTooLarge { len, max } => {
+                write!(f, "frame length {len} exceeds maximum {max}")
+            }
         }
     }
 }
@@ -98,6 +108,16 @@ impl Frame<PayloadLen> {
             .get_var()
             .map_err(|_| FrameError::Incomplete(remaining + 1))?;
 
+        // A HEADERS frame declares its encoded (QPACK) length before the
+        // payload; cap it before waiting for/buffering the whole block.
+        const MAX_HEADERS_FRAME_SIZE: u64 = 16 * 1024 * 1024;
+        if ty == FrameType::HEADERS && len > MAX_HEADERS_FRAME_SIZE {
+            return Err(FrameError::FrameTooLarge {
+                len,
+                max: MAX_HEADERS_FRAME_SIZE,
+            });
+        }
+
         if ty == FrameType::DATA {
             return Ok(Frame::Data((len as usize).into()));
         }
@@ -131,13 +151,20 @@ impl Frame<PayloadLen> {
             // a logic bug; return a malformed error instead of panicking.
             FrameType::WEBTRANSPORT_BI_STREAM | FrameType::DATA => Err(FrameError::Malformed),
             _ => {
-                buf.advance(len as usize);
+                // Consume the unknown frame's payload through the `Take`
+                // cursor; `buf` is already advanced by `take` and cannot be
+                // borrowed again while `payload` is alive.
+                payload.advance(len as usize);
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
                 //# Endpoints MUST
                 //# NOT consider these frames to have any meaning upon receipt.
                 Err(FrameError::UnknownFrame(ty.0))
             }
         };
+
+        if frame.is_ok() && payload.has_remaining() {
+            return Err(FrameError::Malformed);
+        }
 
         if let Ok(_frame) = &frame {
             #[cfg(feature = "tracing")]
@@ -462,7 +489,7 @@ setting_identifiers! {
     WEBTRANSPORT_MAX_SESSIONS = 0x2b603743,
 }
 
-const SETTINGS_LEN: usize = 8;
+const SETTINGS_LEN: usize = 12;
 
 #[derive(Debug, PartialEq)]
 pub struct Settings {
@@ -500,6 +527,19 @@ impl Settings {
             return Err(SettingsError::Exceeded);
         }
 
+        //= https://www.rfc-editor.org/rfc/rfc9297#section-2.1.1
+        //# The value of the H3_DATAGRAM setting MUST be 0 or 1.
+        // RFC 9220 §3 makes the same requirement for ENABLE_CONNECT_PROTOCOL.
+        if matches!(
+            id,
+            SettingId::H3_DATAGRAM
+                | SettingId::ENABLE_CONNECT_PROTOCOL
+                | SettingId::ENABLE_WEBTRANSPORT
+        ) && value > 1
+        {
+            return Err(SettingsError::InvalidSettingValue(id, value));
+        }
+
         //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
         //# The same setting identifier MUST NOT occur more than once in the
         //# SETTINGS frame.
@@ -510,6 +550,10 @@ impl Settings {
         self.entries[self.len] = (id, value);
         self.len += 1;
         Ok(())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (SettingId, u64)> + '_ {
+        self.entries[..self.len].iter().copied()
     }
 
     pub fn get(&self, id: SettingId) -> Option<u64> {
@@ -681,6 +725,10 @@ mod tests {
                     (SettingId::NONE, 0),
                     (SettingId::NONE, 0),
                     (SettingId::NONE, 0),
+                    (SettingId::NONE, 0),
+                    (SettingId::NONE, 0),
+                    (SettingId::NONE, 0),
+                    (SettingId::NONE, 0),
                 ],
                 len: 4,
             }),
@@ -694,6 +742,10 @@ mod tests {
                     (SettingId::QPACK_MAX_BLOCKED_STREAMS, 0xfad3),
                     // check without the Grease setting because this is ignored
                     (SettingId(0), 0),
+                    (SettingId::NONE, 0),
+                    (SettingId::NONE, 0),
+                    (SettingId::NONE, 0),
+                    (SettingId::NONE, 0),
                     (SettingId::NONE, 0),
                     (SettingId::NONE, 0),
                     (SettingId::NONE, 0),

@@ -93,6 +93,7 @@ use tokio_util::codec;
 
 use crate::{
     Role, WebSocketError,
+    close::CloseCode,
     frame::{self, Frame, OpCode},
 };
 
@@ -439,6 +440,19 @@ impl codec::Encoder<Frame> for Encoder {
             };
         }
 
+        // RFC 6455 §7.4.1: reserved/status codes must never appear on the
+        // wire, and 1010 is client-only.
+        if frame.opcode() == OpCode::Close && frame.payload.len() >= 2 {
+            let code = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
+            let allowed = match self.role {
+                Role::Client => CloseCode::from(code).is_allowed_by_client(),
+                Role::Server => CloseCode::from(code).is_allowed_by_server(),
+            };
+            if !allowed {
+                return Err(WebSocketError::InvalidCloseCode);
+            }
+        }
+
         // Reserve exactly the bytes this frame needs. Over-reserving by
         // `MAX_HEAD_SIZE` (16) on every frame makes `BytesMut` grow its
         // allocation up to 12 bytes larger than necessary, which on the
@@ -736,6 +750,44 @@ mod tests {
             encoder.encode(frame, &mut buf),
             Err(crate::WebSocketError::ControlFrameTooLarge)
         ));
+    }
+
+    #[test]
+    fn encoder_rejects_close_codes_that_must_never_be_sent() {
+        // 1004 is reserved, 1005/1006/1015 are status-only pseudo codes.
+        for code in [
+            CloseCode::Reserved1004,
+            CloseCode::Status,
+            CloseCode::Abnormal,
+            CloseCode::Tls,
+        ] {
+            let mut encoder = Encoder::new(Role::Client);
+            let mut buf = BytesMut::new();
+            assert!(
+                matches!(
+                    encoder.encode(Frame::close(code, ""), &mut buf),
+                    Err(WebSocketError::InvalidCloseCode)
+                ),
+                "{code:?} must never appear on the wire"
+            );
+        }
+    }
+
+    #[test]
+    fn encoder_rejects_client_only_close_code_from_the_server() {
+        let mut encoder = Encoder::new(Role::Server);
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            encoder.encode(Frame::close(CloseCode::Extension, ""), &mut buf),
+            Err(WebSocketError::InvalidCloseCode)
+        ));
+
+        // The same code is legal from a client.
+        let mut encoder = Encoder::new(Role::Client);
+        let mut buf = BytesMut::new();
+        encoder
+            .encode(Frame::close(CloseCode::Extension, ""), &mut buf)
+            .expect("1010 is a client-only but valid code");
     }
 
     #[test]

@@ -111,12 +111,18 @@ test:
 test-slow:
   cargo nextest run --workspace --all-features --ignore-default-filter -E 'test(/memory_benchmark|reload_html_100_times_no_leak|create_and_drop_100_pages_no_leak/)'
 
+# Run the vendored HTTP/2 fork's own unit tests. The fork is its own workspace
+# (so upstream fixtures never join `cargo test --workspace`), and these tests
+# cover the frame/codec/HPACK fixes the fork carries over upstream `h2`.
+test-http2:
+  cargo test --manifest-path crates/hpx-http2/Cargo.toml --lib
+
 # Doctests are skipped by nextest but are part of the contract
 doctest:
   cargo test --workspace --all-features --doc
 
-# Full test suite: fast path, slow path, and doctests
-test-all: test test-slow doctest
+# Full test suite: fast path, slow path, vendored fork, and doctests
+test-all: test test-slow test-http2 doctest
 
 # Run the pinned Web Platform Tests subset (opt-in; needs a WPT checkout)
 wpt root="wpt":
@@ -336,8 +342,8 @@ publish: check-publish-features
   VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
   echo "Publishing workspace crates v$VERSION..."
   echo ""
-  # Dependency order: hpx-yawc, hpx-h3 → hpx → {hpx-browser, hpx-dl, hpx-emulation, hpx-streams, hpx-transport} → {hpxless, hpx-cli}
-  CRATES="hpx-yawc hpx-h3 hpx hpx-browser hpx-dl hpx-emulation hpx-streams hpx-transport hpxless hpx-cli"
+  # Dependency order: hpx-yawc, hpx-h3, hpx-http2 → hpx → {hpx-browser, hpx-dl, hpx-emulation, hpx-streams, hpx-transport} → {hpxless, hpx-cli}
+  CRATES="hpx-yawc hpx-h3 hpx-http2 hpx hpx-browser hpx-dl hpx-emulation hpx-streams hpx-transport hpxless hpx-cli"
   for crate in $CRATES; do
   	# Check if already published at this version
   	if cargo search "$crate" --limit 1 2>/dev/null | grep -q "^$crate = \"$VERSION\""; then
@@ -345,7 +351,13 @@ publish: check-publish-features
   		continue
   	fi
   	echo "  Publishing $crate..."
-  	OUTPUT=$(cargo publish -p "$crate" --allow-dirty 2>&1) && RC=0 || RC=$?
+        # `hpx-http2` is its own workspace root, so it cannot be selected with
+        # `-p` from the hpx workspace.
+        if [ "$crate" = "hpx-http2" ]; then
+            OUTPUT=$(cargo publish --manifest-path crates/hpx-http2/Cargo.toml --allow-dirty 2>&1) && RC=0 || RC=$?
+        else
+            OUTPUT=$(cargo publish -p "$crate" --allow-dirty 2>&1) && RC=0 || RC=$?
+        fi
   	if [ $RC -eq 0 ] || echo "$OUTPUT" | grep -qi "already exists"; then
   		echo "  ✓ $crate published (or already exists)"
   		sleep 30

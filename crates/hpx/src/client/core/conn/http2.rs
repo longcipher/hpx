@@ -15,6 +15,7 @@ use std::{
 
 use http::{Request, Response};
 use http_body::Body;
+use http2::ext::{HeadersDependency, HeadersPriority};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
@@ -391,7 +392,16 @@ where
                 builder.experimental_settings(experimental_settings);
             }
             if let Some(stream_dependency) = self.opts.headers_stream_dependency {
-                builder.headers_stream_dependency(stream_dependency);
+                let parent = if stream_dependency.dependency_id().as_u32() == 0 {
+                    HeadersDependency::Root
+                } else {
+                    HeadersDependency::Declared(stream_dependency.dependency_id())
+                };
+                builder.headers_priority(HeadersPriority::new(
+                    parent,
+                    stream_dependency.weight(),
+                    stream_dependency.is_exclusive(),
+                ));
             }
             if let Some(order) = self.opts.headers_pseudo_order {
                 builder.headers_pseudo_order(order);

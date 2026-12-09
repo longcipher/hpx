@@ -160,11 +160,139 @@ jobs:
         run: |
           cargo llvm-cov nextest --workspace --all-features --summary-only
           cargo llvm-cov report --summary-only | tee coverage-summary.txt
+          # Coverage must stay at or above 90% lines.
+          cargo llvm-cov report --fail-under-lines 90 --summary-only >/dev/null
+
+  wpt:
+    name: Web Platform Tests (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+
+      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        with:
+          tool: just
+
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev
+
+      - name: Check out the pinned WPT revision
+        run: |
+          revision="$(sed -n 's/^pub const WPT_REVISION: &str = "\([0-9a-f]*\)";$/\1/p' crates/hpx-wpt/src/lib.rs)"
+          git clone --filter=blob:none https://github.com/web-platform-tests/wpt.git wpt
+          git -C wpt checkout "$revision"
+
+      - name: Run the pinned WPT subset
+        run: just wpt wpt
+
+      - name: Upload the WPT report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: wpt-report
+          path: |
+            target/wpt-report.json
+            target/wpt-report.md
+          if-no-files-found: ignore
+
+  h2spec:
+    name: h2spec (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+
+      - name: Install h2spec
+        run: go install github.com/summerwind/h2spec/cmd/h2spec@v2.2.1
+
+      - name: Build the HTTP/2 test server
+        run: cargo build --manifest-path crates/hpx-http2/Cargo.toml --example h2_server --release
+
+      - name: Run h2spec
+        run: |
+          set +e
+          crates/hpx-http2/target/release/examples/h2_server &
+          server=$!
+          sleep 2
+          "$(go env GOPATH)/bin/h2spec" -h 127.0.0.1 -p 8080 -o 5 | tee h2spec.txt
+          status=${PIPESTATUS[0]}
+          kill "$server" 2>/dev/null || true
+          exit "$status"
+
+      - name: Upload the h2spec report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: h2spec-report
+          path: h2spec.txt
+          if-no-files-found: ignore
+
+  autobahn:
+    name: Autobahn WebSocket (manual)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run the Autobahn fuzzing client
+        run: deno run -A crates/yawc/autobahn/server-test.js
+
+      - name: Upload the Autobahn report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: autobahn-report
+          path: crates/yawc/autobahn/reports/
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS (cargo check)
+    runs-on: macos-14
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+
+      # The rustls feature set avoids the BoringSSL native build while still
+      # compiling the client on Apple Silicon.
+      - name: Check the rustls build
+        run: cargo check -p hpx --no-default-features --features rustls-tls,http1,http2
 
   ci-success:
     name: CI Success
     if: always()
-    needs: [ci, msrv, fuzz, coverage]
+    needs: [ci, msrv, fuzz, coverage, macos]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0

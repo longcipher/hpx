@@ -10,7 +10,7 @@
 
 ## Scope
 
-- `crates/hpx` is the core HTTP client; `crates/hpx-browser` the headless browser engine; `crates/hpx-mcp` the stdio MCP server; `crates/hpx-wpt` the opt-in fixed-revision Web Platform Tests runner; `crates/hpx-dl` the segmented download engine; `crates/hpx-emulation` the browser fingerprint profiles; `crates/hpx-h3` a vendored `hyperium/h3` fork; `crates/hpx-streams` the response-stream codecs; `crates/hpx-transport` the exchange transport governance layer (quota pools, dynamic auth, order-book resync); `crates/yawc` (package `hpx-yawc`) the WebSocket client/server.
+- `crates/hpx` is the core HTTP client; `crates/hpx-browser` the headless browser engine; `crates/hpx-mcp` the stdio MCP server; `crates/hpx-wpt` the opt-in fixed-revision Web Platform Tests runner; `crates/hpx-dl` the segmented download engine; `crates/hpx-emulation` the browser fingerprint profiles; `crates/hpx-h3` a vendored `hyperium/h3` fork; `crates/hpx-http2` a vendored `0x676e67/http2` fork (HTTP/2 fingerprint extensions) built outside the workspace; `crates/hpx-streams` the response-stream codecs; `crates/hpx-transport` the exchange transport governance layer (quota pools, dynamic auth, order-book resync); `crates/yawc` (package `hpx-yawc`) the WebSocket client/server.
 - `bin/hpx-cli` is the CLI; `bin/hpxless` is the standalone CDP-compatible browser server.
 - `crates/yawc/yawcc` is its own workspace root and is not part of this workspace.
 - The `fuzz` directories under `crates/*/fuzz` are excluded from the workspace on purpose: they pin their own graph, need nightly, and use `libfuzzer-sys`.
@@ -94,7 +94,7 @@ temp file and run `cargo mutants --in-diff <diff-file>` for that file only, with
 - `--all-features` builds must stay green on macOS: BoringSSL FIPS is intentionally disabled because its `objcopy` step needs GNU `objcopy`.
 - `hpx-h3` is a vendored fork: keep changes minimal and upstream-shaped, and never enable mutation testing on it.
 - Fuzz targets are per crate under `crates/<crate>/fuzz`; build them with `just fuzz-build` and gate them with `just fuzz-smoke`. A crash is a finding, not a flake.
-- Publishing order is dependency order: `hpx-yawc`, `hpx-h3`, `hpx`, `hpx-browser`, `hpx-dl`, `hpx-emulation`, `hpx-streams`, `hpx-transport`, `hpxless`, `hpx-cli`. Use `just publish`.
+- Publishing order is dependency order: `hpx-yawc`, `hpx-h3`, `hpx-http2`, `hpx`, `hpx-browser`, `hpx-dl`, `hpx-emulation`, `hpx-streams`, `hpx-transport`, `hpxless`, `hpx-cli`. Use `just publish`.
 - Always keep `check-publish-features` as a dependency of both `just ci` and `just publish` when touching features or publishing: `cargo check --workspace --all-features` unifies workspace features, so only an isolated `cargo check -p <crate>` per publishable crate reproduces the feature set that `cargo publish --verify` compiles.
 - Always strip the brackets from an IPv6 literal before using it as a TLS server name, a DNS query or a SOCKS address, and add them back (only if missing) when building `host:port` authorities or dial targets: `http::Uri::host` and `Url::host_str` both keep the brackets, so `ServerName::try_from(uri.host())` fails for `[::1]`.
 

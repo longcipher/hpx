@@ -288,3 +288,64 @@ fn keystroke_timings_positive() {
         assert!(t.flight_ms >= 0.0, "flight_ms should be non-negative");
     }
 }
+
+/// The HTTP request and the JS navigator must describe the same browser.
+///
+/// A profile that reports Chrome 148 Windows in JS but sends Chrome 142/macOS
+/// on the wire is trivially detectable and was the default behaviour before
+/// the profile was wired into `HttpClient`.
+#[cfg(feature = "v8")]
+#[tokio::test]
+async fn profile_is_consistent_between_http_and_javascript() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::oneshot,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = socket.read(&mut buf).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&buf[..read]);
+        }
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await;
+        let _ = tx.send(String::from_utf8_lossy(&head).into_owned());
+    });
+
+    let mut page = Page::from_html("<html><body>hi</body></html>", true)
+        .await
+        .unwrap();
+    page.set_allow_private_network(true);
+    page.set_profile(chrome_148_windows());
+    page.navigate(&format!("http://{addr}/")).await.unwrap();
+
+    let head = rx.await.unwrap().to_ascii_lowercase();
+    assert!(head.contains("chrome/148"), "HTTP UA: {head}");
+    assert!(head.contains("sec-ch-ua"), "missing client hints: {head}");
+    assert!(
+        head.contains("sec-fetch-user"),
+        "missing sec-fetch-user: {head}"
+    );
+    assert!(!head.contains("chrome/142"), "stale profile UA: {head}");
+
+    assert_eq!(page.evaluate("navigator.hardwareConcurrency").unwrap(), "8");
+    assert_eq!(page.evaluate("navigator.deviceMemory").unwrap(), "8");
+    assert_eq!(page.evaluate("navigator.plugins.length").unwrap(), "5");
+    assert_eq!(page.evaluate("screen.width").unwrap(), "1920");
+    assert_eq!(page.evaluate("screen.availHeight").unwrap(), "1040");
+    assert_eq!(
+        page.evaluate("navigator.languages.join(',')").unwrap(),
+        "en-US,en"
+    );
+}

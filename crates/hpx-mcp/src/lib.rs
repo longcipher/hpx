@@ -4,6 +4,19 @@
 //! small, deterministic tool surface for agents: navigate, snapshot, click,
 //! fill, evaluate, article extraction, screenshots and PDF.
 
+// Unit tests are allowed to panic, unwrap, and print.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::allow_attributes,
+        clippy::assert_is_empty,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unwrap_used,
+        unfulfilled_lint_expectations,
+    )
+)]
+
 use std::time::Duration;
 
 use base64_simd::STANDARD as BASE64;
@@ -13,6 +26,22 @@ use hpx_browser::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;
+
+/// Latest MCP protocol revision implemented by this server.
+pub const LATEST_PROTOCOL_VERSION: &str = "2026-07-28";
+
+/// Protocol revisions this server accepts on `initialize`.
+///
+/// The tool surface is transport-version independent, so older clients keep
+/// working; an unknown revision is negotiated down to
+/// [`LATEST_PROTOCOL_VERSION`].
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+    "2026-07-28",
+];
 
 /// Server configuration.
 #[derive(Debug, Clone)]
@@ -107,11 +136,24 @@ impl McpServer {
         };
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let result = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "hpx-mcp", "version": env!("CARGO_PKG_VERSION") }
-            })),
+            "initialize" => {
+                // Negotiate the protocol version: echo a version we
+                // understand, otherwise advertise the latest one. The
+                // server's tool surface is version-independent, so older
+                // clients can keep using their revision.
+                let requested = message
+                    .get("params")
+                    .and_then(|params| params.get("protocolVersion"))
+                    .and_then(Value::as_str);
+                let protocol_version = requested
+                    .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
+                    .unwrap_or(LATEST_PROTOCOL_VERSION);
+                Ok(json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "hpx-mcp", "version": env!("CARGO_PKG_VERSION") }
+                }))
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_definitions() })),
             "resources/list" => Ok(json!({ "resources": [] })),
@@ -198,9 +240,9 @@ impl McpServer {
                     .page
                     .extract_article(&options)
                     .map_err(|error| McpError::Browser(error.to_string()))?;
-                Ok(vec![text(
-                    serde_json::to_string(&article).unwrap_or_default(),
-                )])
+                let json = serde_json::to_string(&article)
+                    .map_err(|error| McpError::Browser(error.to_string()))?;
+                Ok(vec![text(json)])
             }
             "browser_evaluate" => {
                 let expression = string_arg(name, arguments, "expression")?;
@@ -219,6 +261,11 @@ impl McpServer {
                         "(() => {{ const el = document.querySelector({selector}); if (!el) return 'not-found'; el.click(); return 'clicked'; }})()"
                     ))
                     .map_err(|error| McpError::Browser(error.to_string()))?;
+                if result == "not-found" {
+                    return Err(McpError::Browser(format!(
+                        "no element matched selector {selector}"
+                    )));
+                }
                 Ok(vec![text(result)])
             }
             "browser_fill" => {
@@ -232,6 +279,11 @@ impl McpServer {
                         "(() => {{ const el = document.querySelector({selector}); if (!el) return 'not-found'; el.value = {value}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return 'filled'; }})()"
                     ))
                     .map_err(|error| McpError::Browser(error.to_string()))?;
+                if result == "not-found" {
+                    return Err(McpError::Browser(format!(
+                        "no element matched selector {selector}"
+                    )));
+                }
                 Ok(vec![text(result)])
             }
             "browser_screenshot" => {
@@ -392,7 +444,6 @@ pub async fn run_stdio(options: McpOptions) -> Result<(), Box<dyn std::error::Er
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests may unwrap")]
 mod tests {
     use super::*;
 
@@ -442,8 +493,127 @@ mod tests {
     }
 }
 
+#[tokio::test]
+async fn protocol_negotiation_and_metadata_methods() {
+    let mut server = McpServer::new(McpOptions::default()).await.unwrap();
+    let response = server
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(response["result"]["protocolVersion"], "2025-03-26");
+
+    let response = server
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "initialize",
+            "params": { "protocolVersion": "unknown" }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        response["result"]["protocolVersion"],
+        LATEST_PROTOCOL_VERSION
+    );
+
+    for method in ["ping", "resources/list", "prompts/list"] {
+        let response = server
+            .handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": method }))
+            .await
+            .unwrap();
+        assert!(response.get("result").is_some(), "{method}: {response}");
+    }
+
+    assert!(
+        server
+            .handle(&json!({ "jsonrpc": "2.0", "method": "ping" }))
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn tool_call_error_paths() {
+    let mut server = McpServer::new(McpOptions {
+        navigation_timeout: Duration::ZERO,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let missing_name = server
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(missing_name["error"]["code"], -32602);
+
+    for (name, arguments) in [
+        ("browser_navigate", json!({})),
+        ("browser_evaluate", json!({})),
+        ("browser_click", json!({})),
+        ("browser_fill", json!({"selector": "#x"})),
+        ("nope", json!({})),
+    ] {
+        let response = server
+            .handle(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response["result"]["isError"], true, "{name}: {response}");
+    }
+
+    let not_found = server
+        .handle(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "browser_click", "arguments": { "selector": "#missing" } }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(not_found["result"]["isError"], true);
+
+    let fill_missing = server
+            .handle(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "browser_fill", "arguments": { "selector": "#missing", "value": "v" } }
+            }))
+            .await
+            .unwrap();
+    assert_eq!(fill_missing["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn content_tools_return_data() {
+    let mut server = McpServer::new(McpOptions::default()).await.unwrap();
+    server.page.reload_html(
+        "<html><head><title>T</title></head><body><h1>Heading</h1><p>Text</p></body></html>",
+        "https://example.com/",
+    );
+    for (id, name, arguments) in [
+        (1, "browser_snapshot", json!({})),
+        (2, "browser_markdown", json!({})),
+        (3, "browser_visible_text", json!({"policy": "off"})),
+        (4, "browser_article", json!({"selector": "body"})),
+        (5, "browser_screenshot", json!({})),
+        (6, "browser_pdf", json!({})),
+    ] {
+        let response = server
+            .handle(&json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+        assert!(!response["result"]["content"].as_array().unwrap().is_empty());
+    }
+}
+
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests may unwrap")]
 mod integration_tests {
     use axum::{Router, response::Html, routing::get};
 

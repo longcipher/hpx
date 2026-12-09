@@ -633,16 +633,32 @@ mod tests {
     use super::*;
     use crate::client::core::rt::{ArcTimer, TokioTimer};
     async fn build_ping_pong() -> PingPong {
+        use std::{future::Future, task::Poll};
+
         let (client_io, server_io) = duplex(1024);
 
-        let client = tokio::spawn(async move { http2::client::handshake(client_io).await });
-        let server = tokio::spawn(async move { http2::server::handshake(server_io).await });
+        // The vendored h2 fork buffers the client preface and lets the
+        // connection driver write it, so the server handshake only completes
+        // once the client connection is polled. Drive both until the server
+        // handshake resolves, then drop the pair.
+        let (_, mut client_conn) = http2::client::handshake(client_io)
+            .await
+            .expect("client handshake");
+        let ping_pong = client_conn.ping_pong().expect("ping_pong");
 
-        let (client_res, server_res) = tokio::join!(client, server);
-        let (_, mut client_conn) = client_res.expect("client join").expect("client handshake");
-        let _server_conn = server_res.expect("server join").expect("server handshake");
+        let mut server = std::pin::pin!(http2::server::handshake(server_io));
+        let mut client_conn = std::pin::pin!(client_conn);
+        let _server_conn = std::future::poll_fn(|cx| {
+            if let Poll::Ready(res) = server.as_mut().poll(cx) {
+                return Poll::Ready(res);
+            }
+            let _ = client_conn.as_mut().poll(cx);
+            Poll::Pending
+        })
+        .await
+        .expect("server handshake");
 
-        client_conn.ping_pong().expect("ping_pong")
+        ping_pong
     }
 
     #[test]
@@ -690,5 +706,121 @@ mod tests {
 
         let _ = release_tx.send(());
         let _ = lock_handle.join();
+    }
+    #[test]
+    fn bdp_calculate_grows_then_stabilizes() {
+        let mut bdp = Bdp {
+            current: 1024,
+            max_bandwidth: 0.0,
+            rtt: 0.0,
+            ping_delay: Duration::from_millis(100),
+            stable_count: 0,
+        };
+        assert_eq!(bdp.calculate(1024, Duration::from_millis(100)), Some(2048));
+        assert_eq!(bdp.current, 2048);
+        assert_eq!(bdp.ping_delay, Duration::from_millis(50));
+        assert_eq!(bdp.stable_count, 0);
+
+        // A sample below 2/3 of the current BDP does not grow the window.
+        assert_eq!(bdp.calculate(10, Duration::from_millis(100)), None);
+        assert_eq!(bdp.stable_count, 1);
+        assert_eq!(bdp.calculate(10, Duration::from_millis(100)), None);
+        assert_eq!(bdp.ping_delay, Duration::from_millis(200));
+        assert_eq!(bdp.stable_count, 0);
+
+        // At the hard limit the BDP is capped and the delay stabilizes.
+        bdp.current = BDP_LIMIT as u32;
+        assert_eq!(bdp.calculate(usize::MAX, Duration::from_millis(1)), None);
+        assert_eq!(bdp.current, BDP_LIMIT as u32);
+    }
+
+    #[test]
+    fn bdp_slow_sample_keeps_window() {
+        let mut bdp = Bdp {
+            current: 1024,
+            max_bandwidth: 100_000.0,
+            rtt: 0.1,
+            ping_delay: Duration::from_millis(100),
+            stable_count: 0,
+        };
+        assert_eq!(bdp.calculate(1, Duration::from_millis(100)), None);
+        assert_eq!(bdp.current, 1024);
+    }
+
+    #[test]
+    fn seconds_converts_durations() {
+        assert!((seconds(Duration::from_millis(1500)) - 1.5).abs() < f64::EPSILON);
+        assert_eq!(seconds(Duration::from_secs(2)), 2.0);
+    }
+
+    #[test]
+    fn config_enablement() {
+        let disabled = Config::new(false, 0, None, Duration::from_secs(1), false);
+        assert!(!disabled.is_enabled());
+        let bdp = Config::new(true, 1024, None, Duration::from_secs(1), false);
+        assert!(bdp.is_enabled());
+        let keepalive = Config::new(
+            false,
+            0,
+            Some(Duration::from_secs(1)),
+            Duration::from_secs(1),
+            false,
+        );
+        assert!(keepalive.is_enabled());
+    }
+
+    #[test]
+    fn disabled_recorder_is_a_noop() {
+        let recorder = disabled();
+        recorder.record_data(10);
+        recorder.record_non_data();
+        assert!(!recorder.is_conn_closed());
+        assert!(recorder.closed_notified().is_none());
+        assert!(recorder.ensure_not_timed_out().is_ok());
+        assert!(recorder.shared.is_none());
+    }
+
+    #[test]
+    fn keep_alive_timeout_converts_to_error() {
+        let err = KeepAliveTimedOut.crate_error();
+        assert!(err.is_timeout());
+        assert!(err.to_string().contains("http2 error"));
+        let source = std::error::Error::source(&err).expect("source");
+        assert!(source.to_string().contains("keep-alive timed out"));
+        assert!(std::error::Error::source(&KeepAliveTimedOut).is_some());
+    }
+
+    #[tokio::test]
+    async fn ponger_connection_state_notifies_waiters() {
+        let ping_pong = build_ping_pong().await;
+        let config = Config::new(
+            false,
+            0,
+            Some(Duration::from_secs(60)),
+            Duration::from_secs(5),
+            true,
+        );
+        let timer = Time::Timer(ArcTimer::new(TokioTimer::new()));
+        let (recorder, ponger) = channel(ping_pong, config, timer);
+        assert!(!recorder.is_conn_closed());
+        let _ = ponger.is_idle();
+        let notified = recorder.closed_notified().expect("notifier");
+        let handle = tokio::spawn(async move { notified.await });
+        tokio::task::yield_now().await;
+        ponger.mark_conn_closed();
+        assert!(recorder.is_conn_closed());
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("notified")
+            .expect("join");
+
+        // A timed-out recorder rejects requests.
+        recorder
+            .shared
+            .as_ref()
+            .expect("shared")
+            .is_keep_alive_timed_out
+            .store(true, Ordering::Release);
+        assert!(recorder.ensure_not_timed_out().is_err());
     }
 }

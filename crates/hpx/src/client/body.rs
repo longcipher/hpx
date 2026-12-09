@@ -694,7 +694,7 @@ impl AsSendBody for () {
 mod tests {
     use http_body::Body as _;
 
-    use super::Body;
+    use super::{Body, ClientResponseBody};
 
     #[test]
     fn test_as_bytes() {
@@ -717,5 +717,97 @@ mod tests {
         let stream_body = Body::wrap(empty_body);
         assert!(stream_body.is_end_stream());
         assert_eq!(stream_body.size_hint().exact(), Some(0));
+    }
+    #[tokio::test]
+    async fn reader_and_stream_bodies() {
+        use std::io;
+
+        use bytes::Bytes;
+        use futures_util::stream;
+        use http_body_util::BodyExt;
+        use tokio::io::AsyncReadExt;
+
+        let body = Body::from("hello world");
+        let mut reader = body.reader();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.expect("read");
+        assert_eq!(out, b"hello world");
+
+        let stream = stream::iter(vec![
+            Ok::<_, io::Error>(Bytes::from_static(b"ab")),
+            Ok(Bytes::from_static(b"cd")),
+        ]);
+        let body = Body::wrap_stream(stream);
+        let bytes = body.collect().await.expect("collect").to_bytes();
+        assert_eq!(&bytes[..], b"abcd");
+
+        let failing = stream::iter(vec![Err::<Bytes, _>(io::Error::other("boom"))]);
+        let body = Body::wrap_stream(failing);
+        assert!(body.collect().await.is_err());
+
+        #[derive(Debug)]
+        struct Failing;
+        impl http_body::Body for Failing {
+            type Data = Bytes;
+            type Error = io::Error;
+            fn poll_frame(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                std::task::Poll::Ready(Some(Err(io::Error::other("fail"))))
+            }
+        }
+        let body = Body::wrap(Failing);
+        assert!(body.collect().await.is_err());
+    }
+
+    #[test]
+    fn body_conversions_and_clones() {
+        use bytes::Bytes;
+
+        for body in [
+            Body::from(String::from("owned")),
+            Body::from(Bytes::from_static(b"bytes")),
+            Body::from(vec![1u8, 2, 3]),
+            Body::from("static"),
+            Body::default(),
+        ] {
+            let _ = format!("{body:?}");
+            let _ = body.try_clone();
+        }
+        let body = Body::from("clone me");
+        let clone = body.try_clone().expect("clone");
+        assert_eq!(clone.as_bytes(), body.as_bytes());
+
+        let response = ClientResponseBody::from(String::from("resp"));
+        let cloned = response.try_clone().expect("response clone");
+        assert_eq!(cloned.as_bytes(), Some(&b"resp"[..]));
+        let body = Body::from(ClientResponseBody::from(vec![9u8, 8]));
+        assert_eq!(body.as_bytes(), Some(&[9, 8][..]));
+        let _ = format!("{:?}", ClientResponseBody::from(Bytes::new()));
+        assert_eq!(
+            ClientResponseBody::wrap(http_body_util::Full::new(Bytes::from_static(b"x")))
+                .size_hint()
+                .exact(),
+            Some(1)
+        );
+    }
+
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn file_body_streams() {
+        use http_body_util::BodyExt;
+        use tokio::io::AsyncWriteExt;
+
+        let path = std::env::temp_dir().join("hpx-body-file-test.txt");
+        let mut file = tokio::fs::File::create(&path).await.expect("create");
+        file.write_all(b"file-body").await.expect("write");
+        drop(file);
+        let file = tokio::fs::File::open(&path).await.expect("open");
+        let body = Body::from(file);
+        let bytes = body.collect().await.expect("collect").to_bytes();
+        assert_eq!(&bytes[..], b"file-body");
+        let _ = tokio::fs::remove_file(path).await;
     }
 }

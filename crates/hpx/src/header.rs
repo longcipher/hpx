@@ -4,6 +4,8 @@
 //! number of types used for interacting with `HeaderMap`. These types allow representing both
 //! HTTP/1 and HTTP/2 headers.
 
+use std::collections::HashMap;
+
 pub use http::header::*;
 pub use name::OrigHeaderName;
 
@@ -25,101 +27,108 @@ pub trait IntoOrigHeaderName: sealed::Sealed {
 
 /// A map from header names to their original casing as received in an HTTP message.
 ///
-/// [`OrigHeaderMap`] not only preserves the original case of each header name as it appeared
-/// in the request or response, but also maintains the insertion order of headers. This makes
-/// it suitable for use cases where the order of headers matters, such as HTTP/1.x message
-/// serialization, proxying, or reproducing requests/responses exactly as received.
+/// The map keeps entries in insertion order. Duplicate normalized names are
+/// allowed (the same header can arrive with different spellings); serialization
+/// uses the first spelling and writes every value under it.
 #[derive(Debug, Clone, Default)]
-pub struct OrigHeaderMap(HeaderMap<OrigHeaderName>);
-
-// ===== impl OrigHeaderMap =====
+pub struct OrigHeaderMap {
+    entries: Vec<(HeaderName, OrigHeaderName)>,
+    first: HashMap<HeaderName, usize>,
+}
 
 impl OrigHeaderMap {
     /// Creates a new, empty [`OrigHeaderMap`].
     #[inline]
     pub fn new() -> Self {
-        Self(HeaderMap::default())
+        Self::default()
     }
 
     /// Creates an empty [`OrigHeaderMap`] with the specified capacity.
     #[inline]
     pub fn with_capacity(size: usize) -> Self {
-        Self(HeaderMap::with_capacity(size))
+        Self {
+            entries: Vec::with_capacity(size),
+            first: HashMap::with_capacity(size),
+        }
     }
 
     /// Insert a new header name into the collection.
     ///
-    /// If the map did not previously have this key present, then `false` is
-    /// returned.
-    ///
-    /// If the map did have this key present, the new value is pushed to the end
-    /// of the list of values currently associated with the key. The key is not
-    /// updated, though; this matters for types that can be `==` without being
-    /// identical.
+    /// Returns `true` when a header with the same normalized name was already
+    /// present. Every insert is retained so duplicate spellings survive.
     #[inline]
     pub fn insert<N>(&mut self, orig: N) -> bool
     where
         N: IntoOrigHeaderName,
     {
         let orig_header_name = orig.into_orig_header_name();
-        match &orig_header_name.kind {
-            name::Kind::Cased(bytes) => HeaderName::from_bytes(bytes)
-                .is_ok_and(|name| self.0.append(name, orig_header_name)),
-            name::Kind::Standard(header_name) => {
-                self.0.append(header_name.clone(), orig_header_name)
-            }
-        }
+        let name = match &orig_header_name.kind {
+            name::Kind::Cased(bytes) => match HeaderName::from_bytes(bytes) {
+                Ok(name) => name,
+                Err(_) => return false,
+            },
+            name::Kind::Standard(name) => name.clone(),
+        };
+        let existed = self.first.contains_key(&name);
+        self.push(name, orig_header_name);
+        existed
     }
 
     /// Extends the map with all entries from another [`OrigHeaderMap`], preserving order.
     #[inline]
     pub fn extend(&mut self, iter: Self) {
-        self.0.extend(iter.0);
+        for (name, orig) in iter.entries {
+            self.push(name, orig);
+        }
     }
 
     /// Returns the number of headers stored in the map.
-    ///
-    /// This number represents the total number of **values** stored in the map.
-    /// This number can be greater than or equal to the number of **keys**
-    /// stored given that a single key may have more than one associated value.
     #[inline]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 
     /// Returns true if the map contains no elements.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
 
     /// Returns an iterator over all header names and their original spellings, in insertion order.
     #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (&HeaderName, &OrigHeaderName)> {
-        self.0.iter()
+    pub fn iter(&self) -> OrigHeaderMapIter<'_> {
+        OrigHeaderMapIter {
+            inner: self.entries.iter(),
+        }
     }
-}
 
-impl OrigHeaderMap {
+    fn push(&mut self, name: HeaderName, orig: OrigHeaderName) {
+        if !self.first.contains_key(&name) {
+            self.first.insert(name.clone(), self.entries.len());
+        }
+        self.entries.push((name, orig));
+    }
+
     /// Sorts headers by this map, preserving original casing.
     /// Headers in the map come first, others follow.
     pub(crate) fn sort_headers(&self, headers: &mut HeaderMap) {
-        if headers.len() <= 1 || self.0.is_empty() {
+        if headers.len() <= 1 || self.entries.is_empty() {
             return;
         }
 
-        // Create a new header map to store the sorted headers
         let mut sorted_headers = HeaderMap::with_capacity(headers.keys_len());
-
-        // First insert headers in the specified order
-        for name in self.0.keys() {
+        let mut seen = std::collections::HashSet::new();
+        for (name, _) in &self.entries {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
             for value in headers.get_all(name) {
                 sorted_headers.append(name.clone(), value.clone());
             }
             headers.remove(name);
         }
 
-        // Then insert any remaining headers that were not ordered
+        // Then insert any remaining headers that were not ordered.
         let mut prev_name: Option<HeaderName> = None;
         for (name, value) in headers.drain() {
             match (name, &prev_name) {
@@ -143,46 +152,83 @@ impl OrigHeaderMap {
     where
         F: FnMut(&[u8], &HeaderValue),
     {
-        // Preserve the current behavior for duplicate normalized names in OrigHeaderMap:
-        // only the first original spelling for a given HeaderName drives output.
-        for (name, orig_name) in self.iter() {
-            let Some(first_orig_name) = self.0.get_all(name).iter().next() else {
-                continue;
-            };
-            if !std::ptr::eq(first_orig_name, orig_name) {
+        let mut seen = std::collections::HashSet::new();
+        for (name, orig_name) in &self.entries {
+            if !seen.insert(name) {
                 continue;
             }
-
             for value in headers.get_all(name) {
                 dst(orig_name.as_ref(), value);
             }
         }
 
         for (name, value) in headers {
-            if !self.0.contains_key(name) {
+            if !self.first.contains_key(name) {
                 dst(name.as_ref(), value);
             }
         }
     }
 }
 
-impl<'a> IntoIterator for &'a OrigHeaderMap {
-    type Item = (&'a HeaderName, &'a OrigHeaderName);
-    type IntoIter = <&'a HeaderMap<OrigHeaderName> as IntoIterator>::IntoIter;
+/// Iterator over an [`OrigHeaderMap`] by reference.
+#[derive(Debug, Clone)]
+pub struct OrigHeaderMapIter<'a> {
+    inner: std::slice::Iter<'a, (HeaderName, OrigHeaderName)>,
+}
 
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+impl<'a> Iterator for OrigHeaderMapIter<'a> {
+    type Item = (&'a HeaderName, &'a OrigHeaderName);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(name, orig)| (name, orig))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
     }
 }
 
-impl IntoIterator for OrigHeaderMap {
-    type Item = (Option<HeaderName>, OrigHeaderName);
-    type IntoIter = <HeaderMap<OrigHeaderName> as IntoIterator>::IntoIter;
+impl ExactSizeIterator for OrigHeaderMapIter<'_> {}
+
+impl<'a> IntoIterator for &'a OrigHeaderMap {
+    type Item = (&'a HeaderName, &'a OrigHeaderName);
+    type IntoIter = OrigHeaderMapIter<'a>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.iter()
+    }
+}
+
+/// Owned iterator over an [`OrigHeaderMap`].
+#[derive(Debug)]
+pub struct OrigHeaderMapIntoIter {
+    inner: std::vec::IntoIter<(HeaderName, OrigHeaderName)>,
+}
+
+impl Iterator for OrigHeaderMapIntoIter {
+    type Item = (Option<HeaderName>, OrigHeaderName);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(name, orig)| (Some(name), orig))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl ExactSizeIterator for OrigHeaderMapIntoIter {}
+
+impl IntoIterator for OrigHeaderMap {
+    type Item = (Option<HeaderName>, OrigHeaderName);
+    type IntoIter = OrigHeaderMapIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        OrigHeaderMapIntoIter {
+            inner: self.entries.into_iter(),
+        }
     }
 }
 
@@ -321,7 +367,11 @@ mod test {
         orig_headers: &'a OrigHeaderMap,
         name: &HeaderName,
     ) -> impl Iterator<Item = impl AsRef<[u8]> + 'a> + 'a {
-        orig_headers.0.get_all(name).into_iter()
+        let name = name.clone();
+        orig_headers
+            .iter()
+            .filter(move |entry| entry.0.as_str() == name.as_str())
+            .map(|(_, orig)| orig)
     }
 
     #[test]

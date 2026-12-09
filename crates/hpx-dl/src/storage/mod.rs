@@ -53,6 +53,19 @@ impl DownloadRecord {
 
     /// Strip sensitive credentials (proxy userinfo) before persisting.
     pub fn sanitize_for_persistence(&mut self) {
+        // Never persist credentials that can be replayed. The URL itself is
+        // kept because resume needs it, but the SQLite file is created 0600.
+        const SENSITIVE: &[&str] = &[
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "x-api-key",
+            "api-key",
+            "x-auth-token",
+        ];
+        self.request
+            .headers
+            .retain(|name, _| !SENSITIVE.iter().any(|s| name.eq_ignore_ascii_case(s)));
         if let Some(ref mut proxy) = self.request.proxy
             && let Ok(mut url) = url::Url::parse(&proxy.url)
         {
@@ -185,6 +198,7 @@ mod tests {
                     url: proxy_url.to_string(),
                     kind: ProxyKind::Http,
                 }),
+                retry_max_attempts: None,
             },
             state: crate::DownloadState::Queued,
             etag: None,

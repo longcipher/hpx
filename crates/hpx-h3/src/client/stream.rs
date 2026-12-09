@@ -98,91 +98,145 @@ where
     /// [`recv_data()`]: #method.recv_data
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub async fn recv_response(&mut self) -> Result<Response<()>, StreamError> {
-        let mut frame = future::poll_fn(|cx| self.inner.stream.poll_next(cx))
-            .await
-            .map_err(|e| self.handle_frame_stream_error_on_request_stream(e))?
-            .ok_or_else(|| {
+        loop {
+            let frame = future::poll_fn(|cx| self.inner.stream.poll_next(cx))
+                .await
+                .map_err(|e| self.handle_frame_stream_error_on_request_stream(e))?
+                .ok_or_else(|| {
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+                    //# Receipt of an invalid sequence of frames MUST be treated as a
+                    //# connection error of type H3_FRAME_UNEXPECTED.
+                    self.handle_connection_error_on_stream(InternalConnectionError::new(
+                        Code::H3_FRAME_UNEXPECTED,
+                        "Stream finished without receiving response headers".to_string(),
+                    ))
+                })?;
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
+            //= type=TODO
+            //# A client MUST treat
+            //# receipt of a PUSH_PROMISE frame that contains a larger push ID than
+            //# the client has advertised as a connection error of H3_ID_ERROR.
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
+            //= type=TODO
+            //# If a client
+            //# receives a push ID that has already been promised and detects a
+            //# mismatch, it MUST respond with a connection error of type
+            //# H3_GENERAL_PROTOCOL_ERROR.
+
+            let decoded = if let Frame::Headers(ref encoded) = frame {
+                let stream_id = self.inner.recv_id();
+                let mut epoch = self.inner.conn_state.qpack_epoch_rx.clone();
+                loop {
+                    let result = {
+                        let decoder = self
+                            .inner
+                            .conn_state
+                            .qpack_decoder
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut block = &encoded[..];
+                        decoder
+                            .decode_header_with_limit(&mut block, self.inner.max_field_section_size)
+                    };
+                    match result {
+                        //= https://www.rfc-editor.org/rfc/rfc9204#section-2.1.2
+                        //# If the decoder encounters a reference to a dynamic
+                        //# table entry that has not yet been received, it MUST
+                        //# treat the field block as blocked and wait.
+                        Err(qpack::DecoderError::MissingRefs(_)) => {
+                            if self.inner.conn_state.get_conn_error().is_some() {
+                                return Err(self.handle_connection_error_on_stream(
+                                    InternalConnectionError {
+                                        code: Code::QPACK_DECOMPRESSION_FAILED,
+                                        message:
+                                            "connection closed while waiting for QPACK references"
+                                                .to_string(),
+                                    },
+                                ));
+                            }
+                            if epoch.changed().await.is_err() {
+                                return Err(self.handle_connection_error_on_stream(
+                                    InternalConnectionError {
+                                        code: Code::QPACK_DECOMPRESSION_FAILED,
+                                        message: "QPACK encoder stream closed while waiting for references"
+                                            .to_string(),
+                                    },
+                                ));
+                            }
+                        }
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+                        //# An HTTP/3 implementation MAY impose a limit on the maximum size of
+                        //# the message header it will accept on an individual HTTP message.
+                        Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
+                            self.inner.stop_sending(Code::H3_REQUEST_CANCELLED);
+                            return Err(StreamError::HeaderTooBig {
+                                actual_size: cancel_size,
+                                max_size: self.inner.max_field_section_size,
+                            });
+                        }
+                        Ok(decoded) => {
+                            let mut ack = Vec::new();
+                            qpack::ack_header(stream_id, &mut ack);
+                            self.inner.conn_state.push_qpack_acks(&ack);
+                            break decoded;
+                        }
+                        Err(_e) => {
+                            return Err(self.handle_connection_error_on_stream(
+                                InternalConnectionError {
+                                    code: Code::QPACK_DECOMPRESSION_FAILED,
+                                    message: "Failed to decode headers".to_string(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            } else {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
                 //# Receipt of an invalid sequence of frames MUST be treated as a
                 //# connection error of type H3_FRAME_UNEXPECTED.
-                self.handle_connection_error_on_stream(InternalConnectionError::new(
-                    Code::H3_FRAME_UNEXPECTED,
-                    "Stream finished without receiving response headers".to_string(),
-                ))
-            })?;
 
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
-        //= type=TODO
-        //# A client MUST treat
-        //# receipt of a PUSH_PROMISE frame that contains a larger push ID than
-        //# the client has advertised as a connection error of H3_ID_ERROR.
+                return Err(
+                    self.handle_connection_error_on_stream(InternalConnectionError::new(
+                        Code::H3_FRAME_UNEXPECTED,
+                        "First response frame is not headers".to_string(),
+                    )),
+                );
+            };
 
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
-        //= type=TODO
-        //# If a client
-        //# receives a push ID that has already been promised and detects a
-        //# mismatch, it MUST respond with a connection error of type
-        //# H3_GENERAL_PROTOCOL_ERROR.
+            let qpack::Decoded { fields, .. } = decoded;
 
-        let decoded = if let Frame::Headers(ref mut encoded) = frame {
-            match qpack::decode_stateless(encoded, self.inner.max_field_section_size) {
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-                //# An HTTP/3 implementation MAY impose a limit on the maximum size of
-                //# the message header it will accept on an individual HTTP message.
-                Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
-                    self.inner.stop_sending(Code::H3_REQUEST_CANCELLED);
-                    return Err(StreamError::HeaderTooBig {
-                        actual_size: cancel_size,
-                        max_size: self.inner.max_field_section_size,
-                    });
-                }
-                Ok(decoded) => decoded,
-                Err(_e) => {
-                    return Err(
-                        self.handle_connection_error_on_stream(InternalConnectionError {
-                            code: Code::QPACK_DECOMPRESSION_FAILED,
-                            message: "Failed to decode headers".to_string(),
-                        }),
-                    );
-                }
+            let (status, headers) = Header::try_from(fields)
+                .map_err(|_e| {
+                    self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+                    StreamError::StreamError {
+                        code: Code::H3_MESSAGE_ERROR,
+                        reason: "Received malformed header".to_string(),
+                    }
+                })?
+                .into_response_parts()
+                .map_err(|_e| {
+                    self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
+                    StreamError::StreamError {
+                        code: Code::H3_MESSAGE_ERROR,
+                        reason: "Received malformed header".to_string(),
+                    }
+                })?;
+
+            // RFC 9114 §4.1: one or more 1xx HEADERS may precede the final
+            // response. They are informational, not a response.
+            if status.is_informational() {
+                continue;
             }
-        } else {
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-            //# Receipt of an invalid sequence of frames MUST be treated as a
-            //# connection error of type H3_FRAME_UNEXPECTED.
 
-            return Err(
-                self.handle_connection_error_on_stream(InternalConnectionError::new(
-                    Code::H3_FRAME_UNEXPECTED,
-                    "First response frame is not headers".to_string(),
-                )),
-            );
-        };
+            let mut resp = Response::new(());
+            *resp.status_mut() = status;
+            *resp.headers_mut() = headers;
+            *resp.version_mut() = http::Version::HTTP_3;
 
-        let qpack::Decoded { fields, .. } = decoded;
-
-        let (status, headers) = Header::try_from(fields)
-            .map_err(|_e| {
-                self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                StreamError::StreamError {
-                    code: Code::H3_MESSAGE_ERROR,
-                    reason: "Received malformed header".to_string(),
-                }
-            })?
-            .into_response_parts()
-            .map_err(|_e| {
-                self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                StreamError::StreamError {
-                    code: Code::H3_MESSAGE_ERROR,
-                    reason: "Received malformed header".to_string(),
-                }
-            })?;
-        let mut resp = Response::new(());
-        *resp.status_mut() = status;
-        *resp.headers_mut() = headers;
-        *resp.version_mut() = http::Version::HTTP_3;
-
-        Ok(resp)
+            return Ok(resp);
+        }
     }
 
     /// Receive some of the response body.

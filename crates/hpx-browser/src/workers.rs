@@ -102,8 +102,8 @@ mod tests {
 
     #[test]
     fn create_worker() {
-        let worker = WebWorker::new("const x = 42;");
-        assert!(worker.is_ok());
+        let worker = WebWorker::new("const x = 42;").expect("worker");
+        assert!(!worker.is_terminated());
     }
 
     #[test]

@@ -372,6 +372,15 @@ pub(crate) fn op_dom_get_base_url(state: &mut OpState) -> String {
 
 // --- Storage ops ---
 
+fn storage_bucket(state: &DomState, area: &str) -> String {
+    let origin = state
+        .base_url
+        .as_ref()
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "null".to_string());
+    format!("{origin}|{area}")
+}
+
 #[op2]
 #[string]
 pub(crate) fn op_dom_storage_get(
@@ -380,7 +389,11 @@ pub(crate) fn op_dom_storage_get(
     #[string] key: String,
 ) -> Option<String> {
     let state = state.borrow::<DomState>();
-    state.storage.get(&area).and_then(|m| m.get(&key)).cloned()
+    state
+        .storage
+        .get(&storage_bucket(state, &area))
+        .and_then(|map| map.get(&key))
+        .cloned()
 }
 
 #[op2(fast)]
@@ -391,9 +404,8 @@ pub(crate) fn op_dom_storage_set(
     #[string] value: String,
 ) {
     let state = state.borrow_mut::<DomState>();
-    if let Some(m) = state.storage.get_mut(&area) {
-        m.insert(key, value);
-    }
+    let bucket = storage_bucket(state, &area);
+    state.storage.entry(bucket).or_default().insert(key, value);
 }
 
 #[op2(fast)]
@@ -403,16 +415,18 @@ pub(crate) fn op_dom_storage_remove(
     #[string] key: String,
 ) {
     let state = state.borrow_mut::<DomState>();
-    if let Some(m) = state.storage.get_mut(&area) {
-        m.remove(&key);
+    let bucket = storage_bucket(state, &area);
+    if let Some(map) = state.storage.get_mut(&bucket) {
+        map.remove(&key);
     }
 }
 
 #[op2(fast)]
 pub(crate) fn op_dom_storage_clear(state: &mut OpState, #[string] area: String) {
     let state = state.borrow_mut::<DomState>();
-    if let Some(m) = state.storage.get_mut(&area) {
-        m.clear();
+    let bucket = storage_bucket(state, &area);
+    if let Some(map) = state.storage.get_mut(&bucket) {
+        map.clear();
     }
 }
 
@@ -420,10 +434,11 @@ pub(crate) fn op_dom_storage_clear(state: &mut OpState, #[string] area: String) 
 #[serde]
 pub(crate) fn op_dom_storage_keys(state: &mut OpState, #[string] area: String) -> Vec<String> {
     let state = state.borrow::<DomState>();
+    let bucket = storage_bucket(state, &area);
     state
         .storage
-        .get(&area)
-        .map(|m| m.keys().cloned().collect())
+        .get(&bucket)
+        .map(|map| map.keys().cloned().collect())
         .unwrap_or_default()
 }
 

@@ -42,7 +42,7 @@ impl ChildIframe {
         _profile: &crate::stealth::StealthProfile,
     ) -> Result<Self, crate::event_loop::EventLoopError> {
         let html = html.to_string();
-        Self::spawn(node_id, move |ready| async move {
+        Self::spawn(node_id, move || async move {
             let dom = crate::html_parser::parse_html(&html);
             let scripts = dom.collect_inline_scripts();
             let mut runtime = crate::js_runtime::BrowserJsRuntime::new(dom)?;
@@ -53,7 +53,32 @@ impl ChildIframe {
             let _ = event_loop
                 .run_until_idle(std::time::Duration::from_secs(5))
                 .await;
-            let _ = ready.send(Ok(()));
+            Ok(event_loop)
+        })
+        .await
+    }
+
+    /// Create a child iframe from already-fetched HTML at `url`.
+    pub async fn from_html_at_url(
+        node_id: NodeId,
+        html: &str,
+        url: &str,
+        _profile: &crate::stealth::StealthProfile,
+    ) -> Result<Self, crate::event_loop::EventLoopError> {
+        let html = html.to_string();
+        let url = url.to_string();
+        Self::spawn(node_id, move || async move {
+            let dom = crate::html_parser::parse_html(&html);
+            let scripts = dom.collect_inline_scripts();
+            let base = url::Url::parse(&url).ok();
+            let mut runtime = crate::js_runtime::BrowserJsRuntime::with_base_url(dom, base)?;
+            for script in scripts {
+                let _ = runtime.execute_script(&script);
+            }
+            let mut event_loop = crate::event_loop::BrowserEventLoop::with_runtime(runtime);
+            let _ = event_loop
+                .run_until_idle(std::time::Duration::from_secs(10))
+                .await;
             Ok(event_loop)
         })
         .await
@@ -68,7 +93,7 @@ impl ChildIframe {
     ) -> Result<Self, crate::event_loop::EventLoopError> {
         let url = url.to_string();
         let client = client.clone();
-        Self::spawn(node_id, move |ready| async move {
+        Self::spawn(node_id, move || async move {
             let resp = client
                 .request("GET", &url, None, &[], RedirectPolicy::Manual)
                 .await
@@ -94,7 +119,6 @@ impl ChildIframe {
             let _ = event_loop
                 .run_until_idle(std::time::Duration::from_secs(10))
                 .await;
-            let _ = ready.send(Ok(()));
             Ok(event_loop)
         })
         .await
@@ -105,7 +129,7 @@ impl ChildIframe {
         build: F,
     ) -> Result<Self, crate::event_loop::EventLoopError>
     where
-        F: FnOnce(tokio::sync::oneshot::Sender<Result<(), String>>) -> Fut + Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<
                 Output = Result<
                     crate::event_loop::BrowserEventLoop,
@@ -128,9 +152,15 @@ impl ChildIframe {
             };
             let local = tokio::task::LocalSet::new();
             rt.block_on(local.run_until(async move {
-                let mut event_loop = match build(ready_tx).await {
-                    Ok(event_loop) => event_loop,
-                    Err(_) => return,
+                let mut event_loop = match build().await {
+                    Ok(event_loop) => {
+                        let _ = ready_tx.send(Ok(()));
+                        event_loop
+                    }
+                    Err(error) => {
+                        let _ = ready_tx.send(Err(error.to_string()));
+                        return;
+                    }
                 };
                 while let Some(command) = rx.recv().await {
                     match command {
@@ -232,5 +262,109 @@ fn collect_iframes(dom: &Dom, node_id: NodeId, iframes: &mut Vec<IframeInfo>) {
             }
         }
         collect_iframes(dom, child_id, iframes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_iframes_collects_srcdoc_and_src() {
+        let dom = crate::html_parser::parse_html(
+            "<html><body><iframe srcdoc=\"<p>a</p>\"></iframe><div><iframe src=\"/b\"></iframe></div><iframe></iframe></body></html>",
+        );
+        let iframes = find_iframes(&dom);
+        assert_eq!(iframes.len(), 3);
+        assert!(
+            iframes[0]
+                .srcdoc
+                .as_deref()
+                .unwrap_or_default()
+                .contains("<p>")
+        );
+        assert_eq!(iframes[1].src.as_deref(), Some("/b"));
+        assert!(iframes[2].srcdoc.is_none());
+        assert!(iframes[2].src.is_none());
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn srcdoc_iframe_evaluates_and_queries_text() {
+        let dom = crate::html_parser::parse_html("<html><body></body></html>");
+        let node = dom.document();
+        let iframe = ChildIframe::from_srcdoc(
+            node,
+            "<html><body><p id=\"p\">hello</p><script>globalThis.x = 3;</script></body></html>",
+            &crate::stealth::StealthProfile::default(),
+        )
+        .await
+        .expect("iframe");
+        assert_eq!(iframe.evaluate("1 + 2").await.expect("eval"), "3");
+        assert_eq!(iframe.evaluate("globalThis.x").await.expect("script"), "3");
+        assert_eq!(iframe.query_text("#p").await.as_deref(), Some("hello"));
+        assert!(iframe.query_text("#missing").await.is_none());
+        assert!(iframe.evaluate("throw new Error('boom')").await.is_err());
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn html_at_url_iframe_sets_base_url() {
+        let dom = crate::html_parser::parse_html("<html><body></body></html>");
+        let iframe = ChildIframe::from_html_at_url(
+            dom.document(),
+            "<html><body><script>globalThis.base = location.href;</script></body></html>",
+            "https://example.com/dir/page.html",
+            &crate::stealth::StealthProfile::default(),
+        )
+        .await
+        .expect("iframe");
+        let value = iframe.evaluate("globalThis.base").await.expect("base");
+        assert!(value.contains("example.com"), "{value}");
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn url_iframe_fetches_and_handles_status_errors() {
+        use axum::{Router, routing::get};
+
+        let app = Router::new()
+            .route(
+                "/ok",
+                get(|| async { "<html><body><p id=\"p\">ok</p></body></html>" }),
+            )
+            .route(
+                "/bad",
+                get(|| async { (axum::http::StatusCode::NOT_FOUND, "no") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = crate::net::HttpClient::new(hpx::BrowserProfile::Chrome)
+            .expect("client")
+            .allow_private_network(true);
+        let dom = crate::html_parser::parse_html("<html><body></body></html>");
+        let iframe =
+            ChildIframe::from_url(dom.document(), &format!("http://{addr}/ok"), &client, None)
+                .await
+                .expect("iframe");
+        assert_eq!(iframe.query_text("#p").await.as_deref(), Some("ok"));
+
+        let err = match ChildIframe::from_url(
+            dom.document(),
+            &format!("http://{addr}/bad"),
+            &client,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected status error"),
+            Err(error) => error,
+        };
+        assert!(err.to_string().contains("404"), "{err}");
     }
 }

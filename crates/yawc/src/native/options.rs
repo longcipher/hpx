@@ -98,7 +98,7 @@ pub struct Options {
     /// If `true`, the [`super::ReadHalf`] will validate that received text frames contain valid UTF-8
     /// data, closing the connection on any validation failure.
     ///
-    /// Default: `false`
+    /// Default: `true`
     pub check_utf8: bool,
 
     /// Flag to disable [Nagle's Algorithm](https://en.wikipedia.org/wiki/Nagle%27s_algorithm) on the TCP socket.
@@ -140,7 +140,7 @@ impl Default for Options {
             max_read_buffer: None,
             compression: None,
             fragmentation: None,
-            check_utf8: false,
+            check_utf8: true,
             no_delay: true,
             max_backpressure_write_boundary: None,
             protocols: Vec::new(),
@@ -771,8 +771,9 @@ impl DeflateOptions {
                 (Some(None), Some(s)) => Some(Some(s)),
                 // Client offers parameter without value, server has no preference: use the minimum value
                 (Some(None), None) => Some(Some(9)),
-                // Client doesn't offer, use server's preference (if any)
-                (None, s) => s.map(Some),
+                // Client doesn't offer: the response MUST NOT include the
+                // parameter (RFC 7692 §7.1.2.1/§7.1.2.2).
+                (None, _) => None,
             },
             #[cfg(feature = "zlib")]
             server_max_window_bits: match (
@@ -787,8 +788,9 @@ impl DeflateOptions {
                 (Some(None), Some(s)) => Some(Some(s)),
                 // Client offers parameter without value, server has no preference: use the minimum value
                 (Some(None), None) => Some(Some(9)),
-                // Client doesn't offer, use server's preference (if any)
-                (None, s) => s.map(Some),
+                // Client doesn't offer: the response MUST NOT include the
+                // parameter (RFC 7692 §7.1.2.2).
+                (None, _) => None,
             },
             #[cfg(not(feature = "zlib"))]
             client_max_window_bits: None,
@@ -927,9 +929,10 @@ mod tests {
 
         let merged = server.merge(&client_offer);
 
-        // When client doesn't specify, use server's preference
-        assert_eq!(merged.server_max_window_bits, Some(Some(14)));
-        assert_eq!(merged.client_max_window_bits, Some(Some(13)));
+        // When the client doesn't offer window bits, the response must not
+        // contain them (RFC 7692 §7.1.2.1/§7.1.2.2).
+        assert_eq!(merged.server_max_window_bits, None);
+        assert_eq!(merged.client_max_window_bits, None);
     }
 
     #[cfg(feature = "zlib")]
@@ -1089,14 +1092,16 @@ mod tests {
 
             let merged = server.merge(&client_offer);
 
-            // Server should respond with its preference
+            // Server should respond with its preference for the offered
+            // parameter, but must not add server_max_window_bits because the
+            // client did not offer it.
             assert_eq!(merged.client_max_window_bits, Some(Some(12)));
-            assert_eq!(merged.server_max_window_bits, Some(Some(15)));
+            assert_eq!(merged.server_max_window_bits, None);
 
-            // Verify the response string includes the value
+            // Verify the response string includes the offered value only.
             let response = merged.to_string();
             assert!(response.contains("client_max_window_bits=12"));
-            assert!(response.contains("server_max_window_bits=15"));
+            assert!(!response.contains("server_max_window_bits"));
         }
 
         #[cfg(not(feature = "zlib"))]
@@ -1114,5 +1119,80 @@ mod tests {
             assert_eq!(merged.client_max_window_bits, None);
             assert_eq!(merged.server_max_window_bits, None);
         }
+    }
+    #[test]
+    fn options_builder_setters_apply() {
+        let options = Options::default()
+            .with_limits(1024, 2048)
+            .with_low_latency_compression()
+            .with_compression_level(CompressionLevel::new(3))
+            .with_protocols(["chat", "superchat"])
+            .with_max_payload_read(4096)
+            .with_max_read_buffer(8192)
+            .with_utf8()
+            .with_no_delay()
+            .with_fragment_timeout(Duration::from_secs(7))
+            .with_max_fragment_size(512)
+            .with_backpressure_boundary(1024)
+            .server_no_context_takeover()
+            .client_no_context_takeover();
+        assert_eq!(options.max_payload_read, Some(4096));
+        assert_eq!(options.max_read_buffer, Some(8192));
+        assert_eq!(options.protocols, vec!["chat", "superchat"]);
+        assert!(options.check_utf8);
+        assert!(options.no_delay);
+        assert_eq!(options.max_backpressure_write_boundary, Some(1024));
+        let compression = options.compression.expect("compression");
+        assert_eq!(compression.level, CompressionLevel::new(3));
+        assert!(compression.server_no_context_takeover);
+        assert!(compression.client_no_context_takeover);
+        let fragmentation = options.fragmentation.expect("fragmentation");
+        assert_eq!(fragmentation.timeout, Some(Duration::from_secs(7)));
+        assert_eq!(fragmentation.fragment_size, Some(512));
+
+        #[cfg(feature = "zlib")]
+        {
+            let options = Options::default()
+                .with_client_max_window_bits(12)
+                .with_server_max_window_bits(10);
+            let compression = options.compression.expect("compression");
+            assert_eq!(compression.client_max_window_bits, Some(12));
+            assert_eq!(compression.server_max_window_bits, Some(10));
+        }
+
+        assert!(
+            Options::default()
+                .without_compression()
+                .compression
+                .is_none()
+        );
+        assert!(
+            Options::default()
+                .with_high_compression()
+                .compression
+                .is_some()
+        );
+        assert!(
+            Options::default()
+                .with_balanced_compression()
+                .compression
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn compression_presets_have_expected_levels() {
+        assert_eq!(
+            DeflateOptions::low_latency().level,
+            CompressionLevel::fast()
+        );
+        assert_eq!(
+            DeflateOptions::high_compression().level,
+            CompressionLevel::best()
+        );
+        assert_eq!(
+            DeflateOptions::balanced().level,
+            CompressionLevel::default()
+        );
     }
 }

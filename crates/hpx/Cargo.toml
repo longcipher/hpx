@@ -87,7 +87,7 @@ webpki-roots = ["dep:webpki-root-certs"]
 system-proxy = ["dep:system-configuration", "dep:windows-registry"]
 
 # Enable tracing logging.
-tracing = ["http2/tracing", "dep:tracing", "hpx-h3?/tracing"]
+tracing = ["hpx-http2/tracing", "dep:tracing", "hpx-h3?/tracing"]
 
 # Enable hotpath profiling instrumentation.
 hotpath = ["dep:hotpath", "hpx-yawc/hotpath"]
@@ -149,7 +149,7 @@ rustls-tls-quic = ["rustls-tls"]
 http1 = ["dep:httparse", "dep:smallvec", "tracing", "stream"]
 
 # Enable HTTP/2 support.
-http2 = ["dep:http2"]
+http2 = ["dep:hpx-http2"]
 
 # Enable HTTP/3 support (opt-in; pulls in quinn + hpx-h3 with quinn transport).
 http3 = ["dep:quinn", "dep:hpx-h3", "hpx-h3/quinn", "rustls-tls-quic", "dep:scc"]
@@ -237,11 +237,11 @@ hotpath = { workspace = true, features = [
 ], optional = true }
 # HTTP/3 protocol stack (gated by the `http3` feature).
 hpx-h3 = { workspace = true, optional = true }
+hpx-http2 = { workspace = true, features = ["unstable", "tracing"], optional = true }
 hpx-yawc = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
-http2 = { workspace = true, features = ["unstable", "tracing"], optional = true }
 httparse = { workspace = true, optional = true }
 ipnet = { workspace = true }
 md-5.workspace = true
@@ -307,7 +307,6 @@ axum = { workspace = true, features = ["ws"] }
 base64-simd = { workspace = true }
 criterion = { workspace = true }
 futures = { workspace = true, features = ["std"] }
-hpx-emulation = { workspace = true }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = [
     "http1",

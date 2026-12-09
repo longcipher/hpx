@@ -76,6 +76,7 @@ use hpx::{
     },
 };
 use hpx_h3::error::Code;
+use http_body_util::{BodyExt, Full};
 use quinn::{Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
 use rustls::{
     RootCertStore, ServerConfig as RustlsServerConfig,
@@ -784,44 +785,54 @@ async fn http3_request_full() -> TestResult<()> {
                 Ok(quinn_conn) => {
                     tokio::spawn(async move {
                         let h3_quinn_conn = hpx_h3::quinn::Connection::new(quinn_conn);
+                        // Advertise dynamic QPACK so both the client's
+                        // request encoder and the server's response encoder
+                        // exercise the dynamic table.
+                        let mut server_builder = hpx_h3::server::builder();
+                        server_builder
+                            .qpack_max_table_capacity(4096)
+                            .qpack_blocked_streams(100);
                         let mut h3_conn: hpx_h3::server::Connection<
                             hpx_h3::quinn::Connection,
                             bytes::Bytes,
-                        > = match hpx_h3::server::Connection::new(h3_quinn_conn).await {
+                        > = match server_builder.build(h3_quinn_conn).await {
                             Ok(c) => c,
                             Err(_) => return,
                         };
                         loop {
                             match h3_conn.accept().await {
                                 Ok(Some(resolver)) => {
-                                    let (_req, mut stream) = match resolver.resolve_request().await
-                                    {
-                                        Ok(parts) => parts,
-                                        Err(_) => continue,
-                                    };
-                                    let resp = match http::Response::builder()
-                                        .status(http::StatusCode::OK)
-                                        .body(())
-                                    {
-                                        Ok(r) => r,
-                                        Err(_) => continue,
-                                    };
-                                    if stream.send_response(resp).await.is_err() {
-                                        continue;
-                                    }
-                                    // Send the response body `hello, h3`.
-                                    if stream
-                                        .send_data(bytes::Bytes::from_static(b"hello, h3"))
-                                        .await
-                                        .is_err()
-                                    {
-                                        continue;
-                                    }
-                                    // Drain the request body so the underlying
-                                    // `quinn::RecvStream` is marked
-                                    // `all_data_read` before drop.
-                                    while matches!(stream.recv_data().await, Ok(Some(_))) {}
-                                    let _ = stream.finish().await;
+                                    // Handle the request on its own task so
+                                    // the accept loop keeps polling QPACK
+                                    // encoder instructions while
+                                    // `resolve_request` waits for them.
+                                    tokio::spawn(async move {
+                                        let (_req, mut stream) =
+                                            match resolver.resolve_request().await {
+                                                Ok(parts) => parts,
+                                                Err(_) => return,
+                                            };
+                                        let resp = match http::Response::builder()
+                                            .status(http::StatusCode::OK)
+                                            .header("x-hpx-dynamic", "response-value")
+                                            .body(())
+                                        {
+                                            Ok(r) => r,
+                                            Err(_) => return,
+                                        };
+                                        if stream.send_response(resp).await.is_err() {
+                                            return;
+                                        }
+                                        if stream
+                                            .send_data(bytes::Bytes::from_static(b"hello, h3"))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        while matches!(stream.recv_data().await, Ok(Some(_))) {}
+                                        let _ = stream.finish().await;
+                                    });
                                 }
                                 Ok(None) => break,
                                 Err(_) => break,
@@ -903,11 +914,17 @@ async fn http3_request_full() -> TestResult<()> {
     //    `QuicConnector::call` → `H3Connection` → `PoolTx::Http3` →
     //    `drive_request` → response.
     let url = format!("https://127.0.0.1:{}/hello", server_addr.port());
-    let response = tokio::time::timeout(Duration::from_secs(10), client.get(url).send())
-        .await
-        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
-            "GET request should resolve within 10s".into()
-        })??;
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        client
+            .get(url.clone())
+            .header("x-hpx-dynamic", "request-value")
+            .send(),
+    )
+    .await
+    .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+        "GET request should resolve within 10s".into()
+    })??;
 
     // 10. Assert: response status is 200 OK.
     assert_eq!(
@@ -925,6 +942,14 @@ async fn http3_request_full() -> TestResult<()> {
 
     // 12. Assert: response body is `hello, h3`. The body is read via the
     //     standard `Response::bytes().await` API.
+    assert_eq!(
+        response
+            .headers()
+            .get("x-hpx-dynamic")
+            .and_then(|value| value.to_str().ok()),
+        Some("response-value"),
+        "dynamic response header missing"
+    );
     let body = response.bytes().await?;
     assert_eq!(
         body.as_ref(),
@@ -932,6 +957,252 @@ async fn http3_request_full() -> TestResult<()> {
         "expected response body to be 'hello, h3', got {:?}",
         std::str::from_utf8(body.as_ref()).unwrap_or("<non-utf8>")
     );
+
+    // A second request reuses the dynamic table entry for the custom header.
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        client
+            .get(url)
+            .header("x-hpx-dynamic", "request-value")
+            .send(),
+    )
+    .await
+    .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+        "second GET request should resolve within 10s".into()
+    })??;
+    assert_eq!(second.status(), http::StatusCode::OK);
+    assert_eq!(
+        second
+            .headers()
+            .get("x-hpx-dynamic")
+            .and_then(|value| value.to_str().ok()),
+        Some("response-value")
+    );
+
+    Ok(())
+}
+
+/// Response and request trailers must use the shared dynamic QPACK table.
+///
+/// Both trailer field names (`x-hpx-request-trailer`,
+/// `x-hpx-response-trailer`) are absent from the QPACK static table, so the
+/// only way these blocks decode is through an encoder instruction that inserts
+/// the name into the dynamic table followed by a dynamic reference. A stateless
+/// decoder rejects that reference, and a stateless encoder cannot produce it.
+#[tokio::test]
+async fn http3_trailers_use_dynamic_qpack() -> TestResult<()> {
+    use tower::Service;
+
+    // 1. Self-signed certificate for the QUIC server.
+    let certified_key = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])?;
+    let cert_der: CertificateDer<'static> = certified_key.cert.der().clone();
+    let key_der: PrivateKeyDer<'static> =
+        PrivatePkcs8KeyDer::from(certified_key.signing_key.serialize_der()).into();
+
+    // 2. Server TLS config with ALPN `h3`.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut server_rustls_config = RustlsServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("bad protocol versions: {e}").into()
+        })?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)?;
+    server_rustls_config.alpn_protocols = vec![b"h3".to_vec()];
+
+    // 3. QUIC server endpoint on an ephemeral loopback port.
+    let server_quic_config = QuicServerConfig::try_from(Arc::new(server_rustls_config))?;
+    let server_config = ServerConfig::with_crypto(Arc::new(server_quic_config));
+    let server_endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
+    let server_addr: SocketAddr = server_endpoint.local_addr()?;
+
+    // 4. Server: advertise dynamic QPACK, decode request trailers, and send
+    //    response trailers that also need the dynamic table.
+    let (request_trailer_tx, mut request_trailer_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = server_endpoint.accept().await {
+            let Ok(quinn_conn) = incoming.await else {
+                break;
+            };
+            let request_trailer_tx = request_trailer_tx.clone();
+            tokio::spawn(async move {
+                let h3_quinn_conn = hpx_h3::quinn::Connection::new(quinn_conn);
+                let mut server_builder = hpx_h3::server::builder();
+                server_builder
+                    .qpack_max_table_capacity(4096)
+                    .qpack_blocked_streams(100);
+                let mut h3_conn: hpx_h3::server::Connection<
+                    hpx_h3::quinn::Connection,
+                    bytes::Bytes,
+                > = match server_builder.build(h3_quinn_conn).await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
+                loop {
+                    match h3_conn.accept().await {
+                        Ok(Some(resolver)) => {
+                            let request_trailer_tx = request_trailer_tx.clone();
+                            tokio::spawn(async move {
+                                let (_req, mut stream) = match resolver.resolve_request().await {
+                                    Ok(parts) => parts,
+                                    Err(_) => return,
+                                };
+                                while matches!(stream.recv_data().await, Ok(Some(_))) {}
+                                let observed = match stream.recv_trailers().await {
+                                    Ok(Some(trailers)) => trailers
+                                        .get("x-hpx-request-trailer")
+                                        .and_then(|value| value.to_str().ok())
+                                        .map(str::to_owned),
+                                    _ => None,
+                                };
+                                let _ = request_trailer_tx.send(observed);
+
+                                let resp = match http::Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("x-hpx-response-header", "response-value")
+                                    .body(())
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => return,
+                                };
+                                if stream.send_response(resp).await.is_err() {
+                                    return;
+                                }
+                                if stream
+                                    .send_data(bytes::Bytes::from_static(b"trailer-body"))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert(
+                                    "x-hpx-response-trailer",
+                                    http::HeaderValue::from_static("response-trailer-value"),
+                                );
+                                if stream.send_trailers(trailers).await.is_err() {
+                                    return;
+                                }
+                                let _ = stream.finish().await;
+                            });
+                        }
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    });
+    let _ = server_task;
+
+    // 5. Client TLS config trusting the self-signed certificate.
+    let mut root_store = RootCertStore::empty();
+    root_store.add(cert_der.clone())?;
+    let client_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut client_tls_config = rustls::ClientConfig::builder_with_provider(client_provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("bad protocol versions: {e}").into()
+        })?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    client_tls_config.alpn_protocols = vec![b"h3".to_vec()];
+    let tls_config: Arc<rustls::ClientConfig> = Arc::new(client_tls_config);
+
+    // 6. quinn client endpoint + `QuicConnector`.
+    let client_endpoint = build_quinn_endpoint("127.0.0.1:0".parse()?)?;
+    let transport_config = Arc::new(quinn::TransportConfig::default());
+    let mut connector = QuicConnector::new(
+        client_endpoint,
+        transport_config,
+        tls_config,
+        Http3Options::default(),
+    );
+    let waker = futures_util::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    match connector.poll_ready(&mut cx) {
+        std::task::Poll::Ready(Ok(())) => {}
+        other => {
+            return Err(format!("poll_ready should be Ok, got {other:?}").into());
+        }
+    }
+
+    // 7. Client with the injected connector.
+    let client = Client::builder()
+        .no_proxy()
+        .http3_only()
+        .__test_with_quic_connector(connector)
+        .build()?;
+    let url = format!("https://127.0.0.1:{}/trailers", server_addr.port());
+
+    // 8. Two requests: the second reuses the dynamic trailer entries inserted
+    //    by the first request/response pair.
+    for round in 0..2 {
+        let body = Full::new(Bytes::from_static(b"trailer-body")).with_trailers(async {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert(
+                "x-hpx-request-trailer",
+                http::HeaderValue::from_static("request-trailer-value"),
+            );
+            Some(Ok(trailers))
+        });
+        let mut response = tokio::time::timeout(
+            Duration::from_secs(10),
+            client
+                .post(url.clone())
+                .header("x-hpx-dynamic", "request-value")
+                .body(hpx::Body::wrap(body))
+                .send(),
+        )
+        .await
+        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("trailer request {round} should resolve within 10s").into()
+        })??;
+
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-hpx-response-header")
+                .and_then(|value| value.to_str().ok()),
+            Some("response-value"),
+            "dynamic response header missing"
+        );
+
+        let mut received_body = Vec::new();
+        let mut received_trailers = http::HeaderMap::new();
+        while let Some(frame) = response.frame().await {
+            match frame?.into_data() {
+                Ok(data) => received_body.extend_from_slice(&data),
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        received_trailers.extend(trailers);
+                    }
+                }
+            }
+        }
+        assert_eq!(received_body, b"trailer-body");
+        assert_eq!(
+            received_trailers
+                .get("x-hpx-response-trailer")
+                .and_then(|value| value.to_str().ok()),
+            Some("response-trailer-value"),
+            "dynamic response trailer missing in round {round}"
+        );
+
+        let observed = tokio::time::timeout(Duration::from_secs(5), request_trailer_rx.recv())
+            .await
+            .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                format!("server did not report request trailers in round {round}").into()
+            })?
+            .ok_or("server request trailer channel closed")?;
+        assert_eq!(
+            observed.as_deref(),
+            Some("request-trailer-value"),
+            "dynamic request trailer missing in round {round}"
+        );
+    }
 
     Ok(())
 }
@@ -1779,28 +2050,36 @@ async fn http3_stop_sending_no_error_graceful() -> TestResult<()> {
         .build()?;
 
     // 8. Send a GET request. The server resets the stream with H3_NO_ERROR;
-    //    drive_request should handle this gracefully by returning an empty
-    //    200 OK response.
+    //    cancellation is an error, not a fabricated response.
     let url = format!("https://127.0.0.1:{}/", server_addr.port());
-    let response = tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
-        .await
-        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
-            "GET request should resolve within 10s".into()
-        })??;
+    let result = tokio::time::timeout(Duration::from_secs(10), client.get(&url).send()).await;
+    let error = match result {
+        Err(_) => return Err("GET request should resolve within 10s".into()),
+        Ok(Ok(response)) => {
+            return Err(format!(
+                "H3_NO_ERROR STOP_SENDING must not be reported as a response: {}",
+                response.status()
+            )
+            .into());
+        }
+        Ok(Err(error)) => error,
+    };
 
-    // 9. Assert: response status is 200 OK (graceful EOF).
-    assert_eq!(
-        response.status(),
-        http::StatusCode::OK,
-        "expected 200 OK from H3_NO_ERROR STOP_SENDING (graceful EOF)"
-    );
-
-    // 10. Assert: response body is empty (no data was sent by the server).
-    let body = response.bytes().await?;
+    // 9. Assert: the cancellation is surfaced as an error carrying an H3Error
+    //    in its source chain (a STOP_SENDING can arrive before response
+    //    headers, so the outer error is `SendRequest`).
+    let mut source: Option<&(dyn std::error::Error + 'static)> = error.source();
+    let mut found_h3_error = false;
+    while let Some(inner) = source {
+        if inner.downcast_ref::<H3Error>().is_some() {
+            found_h3_error = true;
+            break;
+        }
+        source = inner.source();
+    }
     assert!(
-        body.is_empty(),
-        "expected empty body from H3_NO_ERROR STOP_SENDING, got {} bytes",
-        body.len()
+        found_h3_error,
+        "expected the error source chain to contain an H3Error, got: {error}"
     );
 
     Ok(())
@@ -1809,8 +2088,8 @@ async fn http3_stop_sending_no_error_graceful() -> TestResult<()> {
 /// BDD Scenario: `http3_transport.feature::HTTP/3 STOP_SENDING with H3_INTERNAL_ERROR surfaces error`.
 ///
 /// Verifies that when the server sends RESET_STREAM (STOP_SENDING) with
-/// `H3_INTERNAL_ERROR` (0x0102), the error is surfaced as
-/// `H3Error::StreamReset` and satisfies `is_body()`.
+/// `H3_INTERNAL_ERROR` (0x0102), the error source chain carries
+/// `H3Error::StreamReset` with that code.
 ///
 /// The server completes the h3 handshake via `hpx_h3::server::Connection`,
 /// then intercepts the request stream and resets it with
@@ -1858,9 +2137,9 @@ async fn http3_stop_sending_internal_error() -> TestResult<()> {
                 };
 
             // 4. Accept the request, drain the request body, then wait a
-            //    moment for the client's `finish()` to arrive, then send
-            //    STOP_SENDING with H3_INTERNAL_ERROR. The delay ensures
-            //    the client's `finish()` completes before we reset, so the
+            //    moment for the client's `finish()` to arrive, then reset
+            //    the stream with H3_INTERNAL_ERROR. The delay ensures the
+            //    client's `finish()` completes before the reset, so the
             //    error surfaces in `recv_response()` rather than `finish()`.
             loop {
                 match h3_conn.accept().await {
@@ -1870,13 +2149,12 @@ async fn http3_stop_sending_internal_error() -> TestResult<()> {
                             Err(_) => continue,
                         };
                         // Drain the request body so the client's `finish()`
-                        // completes before we send STOP_SENDING.
+                        // completes before we reset the stream.
                         while matches!(stream.recv_data().await, Ok(Some(_))) {}
                         // Brief delay to let the client's `finish()` (FIN)
-                        // propagate before we send STOP_SENDING.
+                        // propagate before the reset.
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        stream.stop_sending(Code::H3_INTERNAL_ERROR);
-                        let _ = stream.finish().await;
+                        stream.stop_stream(Code::H3_INTERNAL_ERROR);
                     }
                     Ok(None) => break,
                     Err(_) => break,
@@ -1926,52 +2204,42 @@ async fn http3_stop_sending_internal_error() -> TestResult<()> {
         .build()?;
 
     // 8. Send a GET request. The server resets the stream with
-    //    H3_INTERNAL_ERROR; drive_request returns a response with a
-    //    failing body channel. The error surfaces when reading the body
-    //    via `bytes()`, not during `send()`.
+    //    H3_INTERNAL_ERROR; the cancellation surfaces from `send()`.
     let url = format!("https://127.0.0.1:{}/", server_addr.port());
-    let response = tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
-        .await
-        .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
-            "GET request should resolve within 10s".into()
-        })??;
-
-    // 9. Assert: reading the body fails with an error.
-    let body_result = response.bytes().await;
-    let err = match body_result {
-        Err(e) => e,
-        Ok(_) => {
-            return Err(
-                "expected H3_INTERNAL_ERROR STOP_SENDING to surface an error in body".into(),
-            );
+    let result = tokio::time::timeout(Duration::from_secs(10), client.get(&url).send()).await;
+    let err = match result {
+        Err(_) => return Err("GET request should resolve within 10s".into()),
+        Ok(Ok(response)) => {
+            return Err(format!(
+                "H3_INTERNAL_ERROR STOP_SENDING must not be a response: {}",
+                response.status()
+            )
+            .into());
         }
+        Ok(Err(error)) => error,
     };
 
-    // 10. Assert: the error satisfies `is_body()` (per BDD contract).
-    assert!(
-        err.is_body(),
-        "expected is_body() to be true for H3_INTERNAL_ERROR STOP_SENDING, got: {err}"
-    );
-
-    // 11. Assert: the error source chain contains an H3Error (any variant).
-    //     When the server sends STOP_SENDING before the client has received
-    //     response headers, the h3 library surfaces this as
-    //     StreamError::ConnectionError, which maps to H3Error::Other.
-    //     The BDD contract requires the error to be an H3Error and satisfy
-    //     is_body(); the specific variant depends on timing.
+    // 9-11. Assert: the STOP_SENDING/RESET_STREAM surfaces as an error whose
+    //       source chain carries the H3 stream reset. A reset that arrives
+    //       before response headers fails `send()`, so `is_body()` does not
+    //       apply here.
     let mut source: Option<&(dyn std::error::Error + 'static)> = err.source();
-    let mut found_h3_error = false;
+    let mut found_h3_error = None;
     while let Some(inner) = source {
-        if inner.downcast_ref::<H3Error>().is_some() {
-            found_h3_error = true;
+        if let Some(h3) = inner.downcast_ref::<H3Error>() {
+            found_h3_error = Some(h3);
             break;
         }
         source = inner.source();
     }
-    assert!(
-        found_h3_error,
-        "expected error source chain to contain an H3Error, got: {err}"
-    );
+    match found_h3_error {
+        Some(H3Error::StreamReset { code, .. }) => assert_eq!(
+            *code, 0x0102,
+            "expected H3_INTERNAL_ERROR (0x0102), got {code:#x}"
+        ),
+        Some(other) => panic!("expected H3Error::StreamReset, got {other:?}"),
+        None => panic!("expected the error source chain to contain an H3Error, got: {err}"),
+    }
 
     Ok(())
 }
@@ -3670,6 +3938,71 @@ async fn http3_idle_timeout_closes_connection() -> TestResult<()> {
     Ok(())
 }
 
+/// Strip a client WebSocket mask and re-encode the frame the way a server
+/// must send it (RFC 6455 §5.1: server-to-client frames are never masked).
+///
+/// Returns the encoded frame and the number of input bytes it consumed, or
+/// `None` when the buffer does not yet hold a complete frame.
+fn echo_server_frame(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let first = buf[0];
+    let second = buf[1];
+    let masked = second & 0x80 != 0;
+    let mut len = u64::from(second & 0x7f);
+    let mut pos = 2;
+    if len == 126 {
+        if buf.len() < 4 {
+            return None;
+        }
+        len = u64::from(u16::from_be_bytes([buf[2], buf[3]]));
+        pos = 4;
+    } else if len == 127 {
+        if buf.len() < 10 {
+            return None;
+        }
+        len = u64::from_be_bytes(buf[2..10].try_into().ok()?);
+        pos = 10;
+    }
+    let len = usize::try_from(len).ok()?;
+    let mask = if masked {
+        if buf.len() < pos + 4 + len {
+            return None;
+        }
+        let mask = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+        pos += 4;
+        Some(mask)
+    } else {
+        if buf.len() < pos + len {
+            return None;
+        }
+        None
+    };
+
+    let mut payload = buf[pos..pos + len].to_vec();
+    if let Some(mask) = mask {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[i & 3];
+        }
+    }
+
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    // Preserve FIN and opcode; clear RSV bits and the mask bit.
+    frame.push(first & 0x8F);
+    if payload.len() <= 125 {
+        frame.push(payload.len() as u8);
+    } else if let Ok(len16) = u16::try_from(payload.len()) {
+        frame.push(126);
+        frame.extend_from_slice(&len16.to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&payload);
+    Some((frame, pos + len))
+}
+
 /// BDD Scenario: `websocket_over_h3.feature::Extended CONNECT for WebSocket-over-h3`.
 ///
 /// Verifies the RFC 9220 Extended CONNECT mechanism for WebSocket-over-h3:
@@ -3755,12 +4088,20 @@ async fn http3_extended_connect_websocket() -> TestResult<()> {
                                         }
 
                                         // Echo loop: read data from the
-                                        // client and send it back.
+                                        // client, strip the client mask, and
+                                        // send back an unmasked server frame
+                                        // (RFC 6455 §5.1).
+                                        let mut buf = Vec::new();
                                         while let Ok(Some(mut data)) = stream.recv_data().await {
                                             let len = data.remaining();
-                                            let chunk = data.copy_to_bytes(len);
-                                            if stream.send_data(chunk).await.is_err() {
-                                                break;
+                                            buf.extend_from_slice(&data.copy_to_bytes(len));
+                                            while let Some((frame, consumed)) =
+                                                echo_server_frame(&buf)
+                                            {
+                                                buf.drain(..consumed);
+                                                if stream.send_data(frame.into()).await.is_err() {
+                                                    break;
+                                                }
                                             }
                                         }
                                         let _ = stream.finish().await;

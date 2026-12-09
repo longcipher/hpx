@@ -490,3 +490,87 @@ impl Default for Http2Options {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_setters_round_trip() {
+        let opts = Http2Options::builder()
+            .adaptive_window(true)
+            .initial_window_size(1024u32)
+            .initial_connection_window_size(2048u32)
+            .initial_max_send_streams(10usize)
+            .initial_stream_id(3u32)
+            .max_frame_size(16_384u32)
+            .max_header_list_size(32_768)
+            .header_table_size(4096u32)
+            .max_concurrent_streams(50u32)
+            .keep_alive_interval(Duration::from_secs(2))
+            .keep_alive_timeout(Duration::from_secs(3))
+            .keep_alive_while_idle(true)
+            .enable_push(false)
+            .enable_connect_protocol(true)
+            .no_rfc7540_priorities(true)
+            .max_concurrent_reset_streams(4)
+            .max_send_buf_size(64 * 1024)
+            .max_pending_accept_reset_streams(5usize)
+            .headers_stream_dependency(StreamDependency::new(1u32, 16, false))
+            .headers_pseudo_order(PseudoOrder::builder().build())
+            .experimental_settings(ExperimentalSettings::builder().build())
+            .settings_order(SettingsOrder::builder().build())
+            .priorities(Priorities::builder().build())
+            .build();
+
+        assert_eq!(opts.initial_window_size, 1024);
+        assert_eq!(opts.initial_conn_window_size, 2048);
+        assert_eq!(opts.initial_max_send_streams, 10);
+        assert_eq!(opts.initial_stream_id, Some(3));
+        assert!(!opts.adaptive_window);
+        assert_eq!(opts.max_frame_size, Some(16_384));
+        assert_eq!(opts.max_header_list_size, Some(32_768));
+        assert_eq!(opts.header_table_size, Some(4096));
+        assert_eq!(opts.max_concurrent_streams, Some(50));
+        assert_eq!(opts.keep_alive_interval, Some(Duration::from_secs(2)));
+        assert_eq!(opts.keep_alive_timeout, Duration::from_secs(3));
+        assert!(opts.keep_alive_while_idle);
+        assert_eq!(opts.enable_push, Some(false));
+        assert_eq!(opts.enable_connect_protocol, Some(true));
+        assert_eq!(opts.no_rfc7540_priorities, Some(true));
+        assert_eq!(opts.max_concurrent_reset_streams, Some(4));
+        assert_eq!(opts.max_send_buffer_size, 64 * 1024);
+        assert_eq!(opts.max_pending_accept_reset_streams, Some(5));
+        assert!(opts.headers_stream_dependency.is_some());
+        assert!(opts.headers_pseudo_order.is_some());
+        assert!(opts.experimental_settings.is_some());
+        assert!(opts.settings_order.is_some());
+        assert!(opts.priorities.is_some());
+    }
+
+    #[test]
+    fn builder_ignores_none_values() {
+        let defaults = Http2Options::builder().build();
+        let opts = Http2Options::builder()
+            .initial_window_size(None)
+            .initial_connection_window_size(None)
+            .initial_max_send_streams(None)
+            .initial_stream_id(None)
+            .max_frame_size(None)
+            .header_table_size(None)
+            .max_concurrent_streams(None)
+            .keep_alive_interval(None)
+            .max_pending_accept_reset_streams(None)
+            .headers_stream_dependency(None)
+            .headers_pseudo_order(None)
+            .experimental_settings(None)
+            .settings_order(None)
+            .priorities(None)
+            .build();
+        assert_eq!(opts.initial_window_size, defaults.initial_window_size);
+        assert_eq!(opts.initial_stream_id, None);
+        assert_eq!(opts.max_frame_size, None);
+        assert_eq!(opts.headers_stream_dependency, None);
+        assert_eq!(opts.priorities, None);
+    }
+}

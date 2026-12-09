@@ -140,3 +140,22 @@ fn truncate(s: &str, max: usize) -> &str {
     }
     &s[..end]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_keeps_short_strings() {
+        assert_eq!(truncate("abc", 3), "abc");
+        assert_eq!(truncate("abc", 10), "abc");
+    }
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate("hello", 4), "hell");
+        assert_eq!(truncate("日本語", 4), "日");
+        assert_eq!(truncate("日本語", 0), "");
+        assert_eq!(truncate("日本語", 8), "日本");
+    }
+}

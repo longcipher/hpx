@@ -94,3 +94,62 @@ impl From<ConnectionErrorIncoming> for ErrorOrigin {
         ErrorOrigin::Quic(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        frame::FrameProtocolError,
+        proto::{frame::SettingsError, push::PushId, stream::InvalidStreamId, varint::VarInt},
+    };
+
+    #[test]
+    fn frame_errors_map_to_connection_codes() {
+        let invalid_stream = InternalConnectionError::got_frame_error(
+            FrameProtocolError::InvalidStreamId(InvalidStreamId(7)),
+        );
+        assert_eq!(invalid_stream.code, Code::H3_ID_ERROR);
+        assert!(invalid_stream.message.contains('7'));
+
+        let invalid_push =
+            InternalConnectionError::got_frame_error(FrameProtocolError::InvalidPushId(
+                PushId::try_from(VarInt::MAX.0 + 1).expect_err("invalid push id"),
+            ));
+        assert_eq!(invalid_push.code, Code::H3_ID_ERROR);
+        assert!(
+            invalid_push
+                .message
+                .contains(&format!("{:x}", VarInt::MAX.0 + 1))
+        );
+
+        let settings = InternalConnectionError::got_frame_error(FrameProtocolError::Settings(
+            SettingsError::Malformed,
+        ));
+        assert_eq!(settings.code, Code::H3_SETTINGS_ERROR);
+        assert_eq!(settings.message, "malformed settings frame");
+
+        let forbidden =
+            InternalConnectionError::got_frame_error(FrameProtocolError::ForbiddenFrame(0x5));
+        assert_eq!(forbidden.code, Code::H3_FRAME_UNEXPECTED);
+        assert!(forbidden.message.contains('5'));
+
+        let invalid_frame =
+            InternalConnectionError::got_frame_error(FrameProtocolError::InvalidFrameValue);
+        assert_eq!(invalid_frame.code, Code::H3_FRAME_ERROR);
+        let malformed = InternalConnectionError::got_frame_error(FrameProtocolError::Malformed);
+        assert_eq!(malformed.code, Code::H3_FRAME_ERROR);
+        assert_eq!(invalid_frame.message, malformed.message);
+    }
+
+    #[test]
+    fn error_origin_displays_and_converts() {
+        let internal = InternalConnectionError::new(Code::H3_INTERNAL_ERROR, "boom".to_string());
+        let origin = ErrorOrigin::from(internal.clone());
+        assert!(matches!(origin, ErrorOrigin::Internal(_)));
+        assert_eq!(origin.to_string(), "Internal Error: boom");
+
+        let quic = ErrorOrigin::from(ConnectionErrorIncoming::Timeout);
+        assert!(matches!(quic, ErrorOrigin::Quic(_)));
+        assert!(quic.to_string().starts_with("Quic Error: "));
+    }
+}

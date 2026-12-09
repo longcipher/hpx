@@ -325,3 +325,42 @@ fn h2_to_io_error(e: http2::Error) -> std::io::Error {
         std::io::Error::other(e)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::IoSlice;
+
+    use bytes::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn send_buf_variants_buffer_correctly() {
+        let mut buf = SendBuf::Buf(Bytes::from_static(b"hello"));
+        assert_eq!(buf.remaining(), 5);
+        assert_eq!(buf.chunk(), b"hello");
+        {
+            let mut vectored = [IoSlice::new(b"x")];
+            assert_eq!(buf.chunks_vectored(&mut vectored), 1);
+        }
+        buf.advance(2);
+        assert_eq!(buf.chunk(), b"llo");
+
+        let mut cursor = SendBuf::<Bytes>::Cursor(Cursor::new(Box::new(*b"world")));
+        assert_eq!(cursor.remaining(), 5);
+        assert_eq!(cursor.chunk(), b"world");
+        cursor.advance(1);
+        assert_eq!(cursor.chunk(), b"orld");
+
+        let mut none = SendBuf::<Bytes>::None;
+        assert_eq!(none.remaining(), 0);
+        assert_eq!(none.chunk(), b"");
+        none.advance(1);
+        assert_eq!(none.chunks_vectored(&mut []), 0);
+    }
+
+    #[test]
+    fn spec_window_size_matches_http2_default() {
+        assert_eq!(SPEC_WINDOW_SIZE, 65_535);
+    }
+}

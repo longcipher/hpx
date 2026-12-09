@@ -18,6 +18,9 @@ pub(crate) struct JsonArrayCodec<T> {
 struct JsonCursor {
     pub(crate) current_offset: usize,
     pub(crate) array_is_opened: bool,
+    /// Set once the top-level `]` has been consumed; any later non-whitespace
+    /// byte is trailing garbage.
+    pub(crate) array_closed: bool,
     pub(crate) delimiter_expected: bool,
     pub(crate) quote_opened: bool,
     /// Quote state for strings inside nested objects/arrays (`opened_brackets > 0`).
@@ -37,6 +40,7 @@ impl<T> JsonArrayCodec<T> {
         let initial_cursor = JsonCursor {
             current_offset: 0,
             array_is_opened: false,
+            array_closed: false,
             delimiter_expected: false,
             quote_opened: false,
             nested_quote_opened: false,
@@ -92,6 +96,14 @@ where
                 ));
             }
 
+            if self.json_cursor.array_closed && !current_ch.is_ascii_whitespace() {
+                return Err(StreamBodyError::new(
+                    StreamBodyKind::CodecError,
+                    None,
+                    Some("trailing data after JSON array".into()),
+                ));
+            }
+
             match *current_ch {
                 b'[' if !self.json_cursor.quote_opened && self.json_cursor.opened_brackets == 0 => {
                     if self.json_cursor.array_is_opened {
@@ -127,9 +139,17 @@ where
                             buf.advance(abs_pos + 1);
                             self.json_cursor.current_offset = 0;
                             self.json_cursor.delimiter_expected = false;
+                            self.json_cursor.array_closed = true;
                             return result.map(Some);
                         }
                     }
+                    // Consume the closing bracket and mark the array closed.
+                    // Returning `None` here is correct: there is no further
+                    // item, and `decode_eof` will see `array_closed`.
+                    buf.advance(abs_pos + 1);
+                    self.json_cursor.current_offset = 0;
+                    self.json_cursor.array_closed = true;
+                    return Ok(None);
                 }
                 b']' if !self.json_cursor.nested_quote_opened
                     && self.json_cursor.opened_brackets > 0 =>
@@ -293,7 +313,17 @@ where
         if let Some(item) = self.decode(buf)? {
             return Ok(Some(item));
         }
-        // EOF without closing bracket — emit any pending primitive
+        if self.json_cursor.array_closed {
+            return Ok(None);
+        }
+        if self.json_cursor.array_is_opened {
+            return Err(StreamBodyError::new(
+                StreamBodyKind::CodecError,
+                None,
+                Some("unterminated JSON array".into()),
+            ));
+        }
+        // EOF without closing bracket — emit any pending primitive.
         if let Some(prim_start) = self.json_cursor.current_primitive_start.take() {
             let obj_slice = trim_ascii(&buf[prim_start..buf.len()]);
             if !obj_slice.is_empty() {
@@ -382,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn eof_without_closing_bracket_emits_pending_primitive() {
+    fn eof_without_closing_bracket_is_an_error() {
         let mut codec = JsonArrayCodec::<i64>::new_with_max_length(1024);
         let mut buf = BytesMut::from(&b"[1, 2, 3"[..]);
         // First two values emit via comma delimiter
@@ -390,8 +420,8 @@ mod tests {
         assert_eq!(codec.decode(&mut buf).unwrap().unwrap(), 2);
         // Third value has no trailing comma or bracket — decode returns None
         assert!(matches!(codec.decode(&mut buf), Ok(None)));
-        // decode_eof should emit the pending value
-        assert_eq!(codec.decode_eof(&mut buf).unwrap().unwrap(), 3);
+        // Truncated arrays must not be silently accepted.
+        assert!(codec.decode_eof(&mut buf).is_err());
     }
 
     #[test]
@@ -541,17 +571,14 @@ mod tests {
     }
 
     #[test]
-    fn decode_eof_flushes_final_object() {
-        // The codec's decode_eof only flushes pending primitives, not incomplete objects.
-        // Test that a pending primitive at EOF is flushed correctly.
+    fn decode_eof_truncated_object_is_an_error() {
         let mut codec = JsonArrayCodec::<i64>::new_with_max_length(1024);
         let data = b"[42";
         let mut buf = BytesMut::from(&data[..]);
         // decode returns None (no delimiter or closing bracket)
         assert!(matches!(codec.decode(&mut buf), Ok(None)));
-        // decode_eof should flush the pending primitive
-        let item = codec.decode_eof(&mut buf).unwrap().unwrap();
-        assert_eq!(item, 42);
+        // A body that ends before `]` is truncated, not a clean end.
+        assert!(codec.decode_eof(&mut buf).is_err());
     }
 
     #[test]

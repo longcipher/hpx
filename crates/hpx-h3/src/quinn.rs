@@ -673,3 +673,85 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_errors_convert() {
+        let app = convert_connection_error(quinn::ConnectionError::ApplicationClosed(
+            quinn::ApplicationClose {
+                error_code: VarInt::from_u32(7),
+                reason: Bytes::from_static(b"bye"),
+            },
+        ));
+        assert!(matches!(
+            app,
+            ConnectionErrorIncoming::ApplicationClose { error_code } if error_code == 7
+        ));
+        assert!(matches!(
+            convert_connection_error(quinn::ConnectionError::TimedOut),
+            ConnectionErrorIncoming::Timeout
+        ));
+        for error in [
+            quinn::ConnectionError::VersionMismatch,
+            quinn::ConnectionError::Reset,
+            quinn::ConnectionError::LocallyClosed,
+            quinn::ConnectionError::CidsExhausted,
+        ] {
+            assert!(matches!(
+                convert_connection_error(error),
+                ConnectionErrorIncoming::Undefined(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn read_errors_convert() {
+        assert!(matches!(
+            convert_read_error_to_stream_error(ReadError::Reset(VarInt::from_u32(9))),
+            StreamErrorIncoming::StreamTerminated { error_code: 9 }
+        ));
+        assert!(matches!(
+            convert_read_error_to_stream_error(ReadError::ConnectionLost(
+                quinn::ConnectionError::TimedOut
+            )),
+            StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: ConnectionErrorIncoming::Timeout
+            }
+        ));
+        assert!(matches!(
+            convert_read_error_to_stream_error(ReadError::ClosedStream),
+            StreamErrorIncoming::Unknown(_)
+        ));
+        assert!(matches!(
+            convert_read_error_to_stream_error(ReadError::ZeroRttRejected),
+            StreamErrorIncoming::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn write_errors_convert() {
+        assert!(matches!(
+            convert_write_error_to_stream_error(quinn::WriteError::Stopped(VarInt::from_u32(3))),
+            StreamErrorIncoming::StreamTerminated { error_code: 3 }
+        ));
+        assert!(matches!(
+            convert_write_error_to_stream_error(quinn::WriteError::ConnectionLost(
+                quinn::ConnectionError::TimedOut
+            )),
+            StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: ConnectionErrorIncoming::Timeout
+            }
+        ));
+        assert!(matches!(
+            convert_write_error_to_stream_error(quinn::WriteError::ClosedStream),
+            StreamErrorIncoming::Unknown(_)
+        ));
+        assert!(matches!(
+            convert_write_error_to_stream_error(quinn::WriteError::ZeroRttRejected),
+            StreamErrorIncoming::Unknown(_)
+        ));
+    }
+}

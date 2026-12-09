@@ -5,6 +5,7 @@
   globalThis.fetch = async (input, init = {}) => {
     const url = typeof input === "string" ? input : input.url || String(input);
     const method = (init.method || "GET").toUpperCase();
+    const credentials = init.credentials || "same-origin";
 
     const headers = [];
     if (init.headers) {
@@ -18,7 +19,13 @@
     }
 
     // Async op: resolves to the JSON payload produced by `op_fetch`.
-    const result = await core.ops.op_fetch(url, method, JSON.stringify(headers), body);
+    const result = await core.ops.op_fetch(
+      url,
+      method,
+      JSON.stringify(headers),
+      body,
+      credentials,
+    );
 
     let parsed;
     try {

@@ -50,6 +50,20 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// Set the dynamic table capacity advertised by the peer.
+    pub fn set_max_size(&mut self, size: usize) -> Result<(), EncoderError> {
+        self.table
+            .set_max_size(size)
+            .map_err(EncoderError::Insertion)
+    }
+
+    /// Set the peer's maximum number of blocked streams.
+    pub fn set_max_blocked(&mut self, max: usize) -> Result<(), EncoderError> {
+        self.table
+            .set_max_blocked(max)
+            .map_err(EncoderError::Insertion)
+    }
+
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn encode<W, T, H>(
         &mut self,
@@ -57,19 +71,22 @@ impl Encoder {
         block: &mut W,
         encoder_buf: &mut W,
         fields: T,
-    ) -> Result<usize, EncoderError>
+    ) -> Result<(usize, u64), EncoderError>
     where
         W: BufMut,
         T: IntoIterator<Item = H>,
         H: AsRef<HeaderField>,
     {
         let mut required_ref = 0;
+        let mut mem_size = 0u64;
         let mut block_buf = Vec::new();
         let mut encoder = self.table.encoder(stream_id);
 
         for field in fields {
+            let field = field.as_ref();
+            mem_size = mem_size.saturating_add(field.mem_size() as u64);
             if let Some(reference) =
-                Self::encode_field(&mut encoder, &mut block_buf, encoder_buf, field.as_ref())?
+                Self::encode_field(&mut encoder, &mut block_buf, encoder_buf, field)?
             {
                 required_ref = cmp::max(required_ref, reference);
             }
@@ -86,7 +103,7 @@ impl Encoder {
 
         encoder.commit(required_ref);
 
-        Ok(required_ref)
+        Ok((required_ref, mem_size))
     }
 
     pub fn on_decoder_recv<R: Buf>(&mut self, read: &mut R) -> Result<(), EncoderError> {
@@ -189,32 +206,6 @@ impl Default for Encoder {
             table: DynamicTable::new(),
         }
     }
-}
-
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn encode_stateless<W, T, H>(block: &mut W, fields: T) -> Result<u64, EncoderError>
-where
-    W: BufMut,
-    T: IntoIterator<Item = H>,
-    H: AsRef<HeaderField>,
-{
-    let mut size = 0;
-
-    HeaderPrefix::new(0, 0, 0, 0).encode(block);
-    for field in fields {
-        let field = field.as_ref();
-
-        if let Some(index) = StaticTable::find(field) {
-            Indexed::Static(index).encode(block);
-        } else if let Some(index) = StaticTable::find_name(&field.name) {
-            LiteralWithNameRef::new_static(index, field.value.clone()).encode(block)?;
-        } else {
-            Literal::new(field.name.clone(), field.value.clone()).encode(block)?;
-        }
-
-        size += field.mem_size() as u64;
-    }
-    Ok(size)
 }
 
 #[cfg(test)]
@@ -497,10 +488,10 @@ mod tests {
         ]
         .into_iter();
 
-        assert_eq!(
-            encoder.encode(1, &mut block, &mut encoder_buf, fields),
-            Ok(7)
-        );
+        let (required, _) = encoder
+            .encode(1, &mut block, &mut encoder_buf, fields)
+            .expect("encode");
+        assert_eq!(required, 7);
 
         let mut read_block = Cursor::new(&mut block);
         let mut read_encoder = Cursor::new(&mut encoder_buf);

@@ -562,4 +562,165 @@ mod tests {
         // Should not panic and should process without error
         hook.on_response(StatusCode::OK, &headers).unwrap();
     }
+
+    #[derive(Default)]
+    struct CountingBefore(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl BeforeRequestHook for CountingBefore {
+        fn on_request(&self, _request: &mut Request<Body>) -> Result<(), Error> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct FailingBefore;
+
+    impl BeforeRequestHook for FailingBefore {
+        fn on_request(&self, _request: &mut Request<Body>) -> Result<(), Error> {
+            Err(Error::request("before hook failed"))
+        }
+    }
+
+    struct CountingAfter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl AfterResponseHook for CountingAfter {
+        fn on_response(&self, _status: StatusCode, _headers: &HeaderMap) -> Result<(), Error> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct FailingAfter;
+
+    impl AfterResponseHook for FailingAfter {
+        fn on_response(&self, _status: StatusCode, _headers: &HeaderMap) -> Result<(), Error> {
+            Err(Error::request("after hook failed"))
+        }
+    }
+
+    struct CountingError(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl OnErrorHook for CountingError {
+        fn on_error(&self, _error: &Error) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn hooks_builder_populates_every_stage() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let before = Arc::new(AtomicUsize::new(0));
+        let after = Arc::new(AtomicUsize::new(0));
+        let errors = Arc::new(AtomicUsize::new(0));
+        let hooks = Hooks::builder()
+            .before_request(Arc::new(CountingBefore(before.clone())))
+            .after_response(Arc::new(CountingAfter(after.clone())))
+            .on_error(Arc::new(CountingError(errors.clone())))
+            .build();
+        assert!(!hooks.is_empty());
+        assert!(format!("{hooks:?}").contains("before_request: 1"));
+        assert!(format!("{:?}", Hooks::builder()).contains("HooksBuilder"));
+
+        let mut request = Request::builder()
+            .uri("https://example.com")
+            .body(Body::empty())
+            .expect("request");
+        hooks.run_before_request(&mut request).expect("before");
+        hooks
+            .run_after_response(StatusCode::OK, &HeaderMap::new())
+            .expect("after");
+        hooks.run_on_error(&Error::request("boom"));
+
+        assert_eq!(before.load(Ordering::SeqCst), 1);
+        assert_eq!(after.load(Ordering::SeqCst), 1);
+        assert_eq!(errors.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hooks_service_runs_after_hooks_on_success() {
+        let after = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hooks = Hooks::builder()
+            .after_response(Arc::new(CountingAfter(after.clone())))
+            .build();
+        let service = tower::service_fn(|_request: Request<Body>| async {
+            Ok::<_, Error>(Response::new(()))
+        });
+        let mut service = HooksLayer::new(hooks).layer(service);
+        assert!(format!("{service:?}").contains("HooksService"));
+
+        let request = Request::builder()
+            .uri("https://example.com")
+            .body(Body::empty())
+            .expect("request");
+        let response = service.call(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(after.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hooks_service_reports_before_and_after_failures() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let errors = Arc::new(AtomicUsize::new(0));
+        let hooks = Hooks::builder()
+            .before_request(Arc::new(FailingBefore))
+            .on_error(Arc::new(CountingError(errors.clone())))
+            .build();
+        let service = tower::service_fn(|_request: Request<Body>| async {
+            Ok::<_, Error>(Response::new(()))
+        });
+        let mut service = HooksLayer::new(hooks).layer(service);
+        let request = Request::builder()
+            .uri("https://example.com")
+            .body(Body::empty())
+            .expect("request");
+        assert!(service.call(request).await.is_err());
+        assert_eq!(errors.load(Ordering::SeqCst), 1);
+
+        let errors = Arc::new(AtomicUsize::new(0));
+        let hooks = Hooks::builder()
+            .after_response(Arc::new(FailingAfter))
+            .on_error(Arc::new(CountingError(errors.clone())))
+            .build();
+        let service = tower::service_fn(|_request: Request<Body>| async {
+            Ok::<_, Error>(Response::new(()))
+        });
+        let mut service = HooksLayer::new(hooks).layer(service);
+        let request = Request::builder()
+            .uri("https://example.com")
+            .body(Body::empty())
+            .expect("request");
+        assert!(service.call(request).await.is_err());
+        assert_eq!(errors.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hooks_service_reports_inner_errors() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let errors = Arc::new(AtomicUsize::new(0));
+        let hooks = Hooks::builder()
+            .on_error(Arc::new(CountingError(errors.clone())))
+            .build();
+        let service = tower::service_fn(|_request: Request<Body>| async {
+            Err::<Response<()>, _>(Error::request("inner failure"))
+        });
+        let mut service = HooksLayer::new(hooks).layer(service);
+        let request = Request::builder()
+            .uri("https://example.com")
+            .body(Body::empty())
+            .expect("request");
+        assert!(service.call(request).await.is_err());
+        assert_eq!(errors.load(Ordering::SeqCst), 1);
+    }
 }

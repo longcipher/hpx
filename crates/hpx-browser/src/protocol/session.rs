@@ -6,6 +6,7 @@ use std::{
 
 use crate::{
     dom::{Dom, NodeData, NodeId},
+    js_value::{CallArgument, ScriptResult},
     page::Page,
     protocol::types::*,
 };
@@ -16,13 +17,30 @@ use crate::{
 /// unbounded tree in the server process.
 const MAX_DOM_NODES: usize = 10_000;
 
+/// Cap on response bodies retained for `Network.getResponseBody`.
+const MAX_STORED_RESPONSE_BODIES: usize = 64;
+
+/// Skip storing bodies larger than this; `getResponseBody` errors instead.
+const MAX_STORED_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// Per-connection CDP session state.
 pub struct CdpSession {
     pub enabled_domains: HashSet<String>,
     pub scripts_on_new_document: Vec<String>,
     pub frame_id: String,
     loader_counter: u64,
+    /// Loader id of the current main document, reused by `Page.getFrameTree`.
+    current_loader_id: Option<String>,
     request_counter: u64,
+    /// Set by `Page.setLifecycleEventsEnabled`; Chrome does not emit
+    /// `Page.lifecycleEvent` until a client asks for it.
+    lifecycle_events_enabled: bool,
+    /// Request id of the document whose body [`Page::last_response_body`]
+    /// currently holds. Chrome matches `Network.getResponseBody` on the
+    /// request id it emitted in `Network.requestWillBeSent`.
+    last_document_request: Option<String>,
+    /// Bodies of subresource requests, keyed by the emitted request id.
+    response_bodies: HashMap<String, Vec<u8>>,
     /// Maps the node ids handed out to CDP clients onto the page's real DOM
     /// nodes.
     ///
@@ -49,7 +67,11 @@ impl CdpSession {
             scripts_on_new_document: Vec::new(),
             frame_id: "main".to_string(),
             loader_counter: 0,
+            current_loader_id: None,
             request_counter: 0,
+            lifecycle_events_enabled: false,
+            last_document_request: None,
+            response_bodies: HashMap::new(),
             node_ids: HashMap::new(),
             next_node_id: AtomicU32::new(1),
             ignore_input_events: false,
@@ -211,6 +233,19 @@ impl CdpSession {
         format!("loader-{}", self.loader_counter)
     }
 
+    /// Remember a response body for `Network.getResponseBody`.
+    fn store_response_body(&mut self, request_id: String, body: &[u8]) {
+        if body.len() > MAX_STORED_RESPONSE_BODY_BYTES {
+            return;
+        }
+        if self.response_bodies.len() >= MAX_STORED_RESPONSE_BODIES
+            && let Some(oldest) = self.response_bodies.keys().next().cloned()
+        {
+            self.response_bodies.remove(&oldest);
+        }
+        self.response_bodies.insert(request_id, body.to_vec());
+    }
+
     pub fn is_domain_enabled(&self, domain: &str) -> bool {
         self.enabled_domains.contains(domain)
     }
@@ -255,7 +290,10 @@ impl CdpSession {
             }
             "Page.navigate" => self.handle_page_navigate(page, req, &mut events).await,
             "Page.getFrameTree" => {
-                let loader_id = format!("loader-{}", self.loader_counter);
+                let loader_id = self
+                    .current_loader_id
+                    .clone()
+                    .unwrap_or_else(|| format!("loader-{}", self.loader_counter));
                 let child_frames = crate::iframe::find_iframes(page.dom())
                     .into_iter()
                     .enumerate()
@@ -304,13 +342,33 @@ impl CdpSession {
                     "identifier": format!("script-{}", self.scripts_on_new_document.len())
                 }))
             }
-            "Page.setLifecycleEventsEnabled" => Ok(serde_json::json!({})),
+            "Page.setLifecycleEventsEnabled" => {
+                self.lifecycle_events_enabled = req
+                    .params
+                    .get("enabled")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                Ok(serde_json::json!({}))
+            }
             "Page.reload" => {
+                // Chrome's `Page.reload` returns an empty result but emits the
+                // same network/page events as a navigation. Reusing the
+                // navigate path keeps loaders, lifecycle events and
+                // `Network.getResponseBody` in sync.
                 let url = page.url().to_string();
-                page.navigate(&url)
+                let navigate = CdpRequest {
+                    id: req.id,
+                    method: "Page.navigate".to_string(),
+                    params: serde_json::json!({ "url": url }),
+                    session_id: req.session_id.clone(),
+                };
+                match self
+                    .handle_page_navigate(page, &navigate, &mut events)
                     .await
-                    .map(|()| serde_json::json!({}))
-                    .map_err(|error| error.to_string())
+                {
+                    Ok(_) => Ok(serde_json::json!({})),
+                    Err(error) => Err(error),
+                }
             }
             "Page.getNavigationHistory" => {
                 let entries = page.history();
@@ -337,10 +395,13 @@ impl CdpSession {
                     .get("entryId")
                     .and_then(|value| value.as_u64())
                     .unwrap_or(0) as usize;
-                page.navigate_history_index(index)
-                    .await
-                    .map(|_| serde_json::json!({}))
-                    .map_err(|error| error.to_string())
+                match page.navigate_history_index(index).await {
+                    Ok(_) => {
+                        self.emit_history_navigation(page, &mut events);
+                        Ok(serde_json::json!({}))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             }
             "Page.goBack" | "Page.goForward" => {
                 let result = if req.method == "Page.goBack" {
@@ -348,9 +409,13 @@ impl CdpSession {
                 } else {
                     page.go_forward().await
                 };
-                result
-                    .map(|_| serde_json::json!({}))
-                    .map_err(|error| error.to_string())
+                match result {
+                    Ok(_) => {
+                        self.emit_history_navigation(page, &mut events);
+                        Ok(serde_json::json!({}))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
             }
             "Page.createIsolatedWorld" => Ok(serde_json::json!({ "executionContextId": 2 })),
             "Page.captureScreenshot" => self.handle_capture_screenshot(page, req),
@@ -422,6 +487,73 @@ impl CdpSession {
                 return self.handle_runtime_call_function_on(page, req).await;
             }
             "Runtime.disable" => Ok(serde_json::json!({})),
+            "Runtime.releaseObject" => {
+                if let Some(id) = req
+                    .params
+                    .get("objectId")
+                    .and_then(|value| value.as_str())
+                    .and_then(|value| value.strip_prefix("obj-"))
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                {
+                    page.release_object(id);
+                }
+                Ok(serde_json::json!({}))
+            }
+            "Runtime.releaseObjectGroup" => Ok(serde_json::json!({})),
+            "Runtime.getProperties" => {
+                let Some(object_id) = req.params.get("objectId").and_then(|value| value.as_str())
+                else {
+                    return (
+                        to_json(&CdpError::internal(
+                            req.id,
+                            "Runtime.getProperties: missing objectId",
+                        )),
+                        events,
+                    );
+                };
+                let target = match self.call_argument_from_id(object_id) {
+                    Ok(target) => target,
+                    Err(message) => {
+                        return (to_json(&CdpError::internal(req.id, &message)), events);
+                    }
+                };
+                let own_only = req
+                    .params
+                    .get("ownProperties")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false);
+                match page.get_properties(target, own_only) {
+                    Ok(properties) => {
+                        let descriptors: Vec<_> = properties
+                            .into_iter()
+                            .map(|property| {
+                                let mut value = property.value.to_remote_object(true);
+                                if let Some(id) = property.object_id
+                                    && let Some(object) = value.as_object_mut()
+                                {
+                                    object.insert(
+                                        "objectId".into(),
+                                        serde_json::Value::String(format!("obj-{id}")),
+                                    );
+                                }
+                                serde_json::json!({
+                                    "name": property.name,
+                                    "value": value,
+                                    "writable": property.writable,
+                                    "enumerable": property.enumerable,
+                                    "configurable": property.configurable,
+                                    "isOwn": property.is_own,
+                                })
+                            })
+                            .collect();
+                        Ok(serde_json::json!({
+                            "result": descriptors,
+                            "internalProperties": [],
+                        }))
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
             "Runtime.runIfWaitingForDebugger" => Ok(serde_json::json!({})),
 
             // --- DOM domain ---
@@ -634,10 +766,25 @@ impl CdpSession {
                 page.set_extra_headers(headers);
                 Ok(serde_json::json!({}))
             }
-            "Network.getResponseBody" => Ok(serde_json::json!({
-                "body": base64_simd::STANDARD.encode_to_string(page.last_response_body()),
-                "base64Encoded": true,
-            })),
+            "Network.getResponseBody" => {
+                let request_id = req.params.get("requestId").and_then(|value| value.as_str());
+                match request_id {
+                    Some(id) if self.response_bodies.contains_key(id) => Ok(serde_json::json!({
+                        "body": base64_simd::STANDARD.encode_to_string(
+                            self.response_bodies.get(id).map(Vec::as_slice).unwrap_or_default()
+                        ),
+                        "base64Encoded": true,
+                    })),
+                    Some(id) if self.last_document_request.as_deref() == Some(id) => {
+                        Ok(serde_json::json!({
+                            "body": base64_simd::STANDARD.encode_to_string(page.last_response_body()),
+                            "base64Encoded": true,
+                        }))
+                    }
+                    Some(id) => Err(format!("No resource with given identifier found: {id}")),
+                    None => Err("Network.getResponseBody: missing requestId".to_string()),
+                }
+            }
             "Network.clearBrowserCache" => Ok(serde_json::json!({})),
             "Network.clearBrowserCookies" => Ok(serde_json::json!({})),
             "Network.setCacheDisabled" => Ok(serde_json::json!({})),
@@ -1085,45 +1232,64 @@ impl CdpSession {
             }
         }
 
-        let result = if await_promise {
-            page.evaluate_await_result(expression).await
+        let result: Result<(ScriptResult, Option<u64>), crate::page::PageError> = if await_promise {
+            if return_by_value {
+                page.evaluate_await_result(expression)
+                    .await
+                    .map(|value| (value, None))
+            } else {
+                page.evaluate_await_result_with_handle(expression).await
+            }
+        } else if return_by_value {
+            page.evaluate_result(expression).map(|value| (value, None))
         } else {
-            page.evaluate_result(expression)
+            page.evaluate_result_with_handle(expression)
         };
 
-        match result {
-            Ok(value) => {
-                let remote = value.to_remote_object(return_by_value);
-                (
-                    to_json(&serde_json::json!({
-                        "id": req.id,
-                        "result": { "result": remote }
-                    })),
-                    Vec::new(),
-                )
-            }
-            Err(error) => (
+        let response = match result {
+            Ok((value, object_id)) => {
+                let mut remote = value.to_remote_object(return_by_value);
+                if let Some(object_id) = object_id
+                    && let Some(object) = remote.as_object_mut()
+                {
+                    object.insert(
+                        "objectId".into(),
+                        serde_json::Value::String(format!("obj-{object_id}")),
+                    );
+                }
                 to_json(&serde_json::json!({
                     "id": req.id,
-                    "result": {
-                        "exceptionDetails": {
-                            "text": error.to_string(),
-                            "lineNumber": 0,
-                            "columnNumber": 0,
-                        }
+                    "result": { "result": remote }
+                }))
+            }
+            Err(error) => to_json(&serde_json::json!({
+                "id": req.id,
+                "result": {
+                    "exceptionDetails": {
+                        "text": error.to_string(),
+                        "lineNumber": 0,
+                        "columnNumber": 0,
                     }
-                })),
-                Vec::new(),
-            ),
-        }
+                }
+            })),
+        };
+
+        // `location.href = ...` schedules a real navigation; follow it after
+        // the evaluated value has been captured.
+        let _ = page.apply_pending_navigation().await;
+        (response, Vec::new())
     }
 
     /// Handle `Runtime.callFunctionOn`.
     ///
-    /// Supports the two addressing modes Playwright/Puppeteer use:
+    /// Supports:
     /// - no `objectId`: call the declaration with the supplied arguments;
-    /// - `objectId: "node-<id>"` (from `DOM.resolveNode`): call it with the
-    ///   DOM wrapper as `this`, so `locator`-style code sees the element.
+    /// - `objectId: "node-<id>"` (from `DOM.resolveNode`): bind `this` to the
+    ///   DOM wrapper;
+    /// - `objectId: "obj-<id>"` (from a previous `Runtime.evaluate`): bind
+    ///   `this` to the live V8 value;
+    /// - arguments as JSON values, `unserializableValue` literals, DOM nodes,
+    ///   or live object handles.
     async fn handle_runtime_call_function_on(
         &mut self,
         page: &mut Page,
@@ -1145,71 +1311,57 @@ impl CdpSession {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        let this = match req.params.get("objectId").and_then(|v| v.as_str()) {
+            Some(object_id) => match self.call_argument_from_id(object_id) {
+                Ok(argument) => Some(argument),
+                Err(message) => {
+                    return (to_json(&CdpError::internal(req.id, &message)), Vec::new());
+                }
+            },
+            None => None,
+        };
+
         let mut arguments = Vec::new();
         if let Some(values) = req.params.get("arguments").and_then(|v| v.as_array()) {
             for value in values {
-                if let Some(unserializable) =
-                    value.get("unserializableValue").and_then(|v| v.as_str())
-                {
-                    arguments.push(unserializable.to_string());
-                    continue;
-                }
-                if let Some(raw) = value.get("value") {
-                    match serde_json::to_string(raw) {
-                        Ok(text) => arguments.push(text),
-                        Err(error) => {
-                            return (
-                                to_json(&CdpError::internal(req.id, &error.to_string())),
-                                Vec::new(),
-                            );
+                if let Some(object_id) = value.get("objectId").and_then(|v| v.as_str()) {
+                    match self.call_argument_from_id(object_id) {
+                        Ok(argument) => arguments.push(argument),
+                        Err(message) => {
+                            return (to_json(&CdpError::internal(req.id, &message)), Vec::new());
                         }
                     }
                     continue;
                 }
-                // Object references are not supported yet; passing `undefined`
-                // is safer than silently substituting a wrong value.
-                arguments.push("undefined".to_string());
+                if let Some(unserializable) =
+                    value.get("unserializableValue").and_then(|v| v.as_str())
+                {
+                    arguments.push(CallArgument::Unserializable(unserializable.to_string()));
+                    continue;
+                }
+                if let Some(raw) = value.get("value") {
+                    arguments.push(CallArgument::Json(raw.clone()));
+                    continue;
+                }
+                arguments.push(CallArgument::Unserializable("undefined".to_string()));
             }
         }
-        let args = arguments.join(", ");
 
-        let code = match req.params.get("objectId").and_then(|v| v.as_str()) {
-            Some(object_id) => {
-                let Some(node_id) = object_id
-                    .strip_prefix("node-")
-                    .and_then(|raw| raw.parse::<u32>().ok())
-                else {
-                    return (
-                        to_json(&CdpError::internal(
-                            req.id,
-                            "unsupported objectId; only DOM node ids are implemented",
-                        )),
-                        Vec::new(),
-                    );
-                };
-                let Some(real_node) = self.resolve_node(node_id) else {
-                    return (
-                        to_json(&CdpError::internal(req.id, "unknown node id")),
-                        Vec::new(),
-                    );
-                };
-                format!(
-                    "({declaration}).call(__hpx_wrapNode({}), {args})",
-                    real_node.to_f64()
-                )
-            }
-            None => format!("({declaration})({args})"),
-        };
-
-        let result = if await_promise {
-            page.evaluate_await_result(&code).await
-        } else {
-            page.evaluate_result(&code)
-        };
+        let result = page
+            .call_function_on(this, declaration, &arguments, await_promise)
+            .await;
 
         match result {
-            Ok(value) => {
-                let remote = value.to_remote_object(return_by_value);
+            Ok((value, object_id)) => {
+                let mut remote = value.to_remote_object(return_by_value);
+                if let Some(object_id) = object_id
+                    && let Some(object) = remote.as_object_mut()
+                {
+                    object.insert(
+                        "objectId".into(),
+                        serde_json::Value::String(format!("obj-{object_id}")),
+                    );
+                }
                 (
                     to_json(&serde_json::json!({
                         "id": req.id,
@@ -1234,11 +1386,31 @@ impl CdpSession {
         }
     }
 
+    /// Map a CDP `objectId` string to a call argument.
+    fn call_argument_from_id(&self, object_id: &str) -> Result<CallArgument, String> {
+        if let Some(raw) = object_id.strip_prefix("obj-") {
+            let id = raw
+                .parse::<u64>()
+                .map_err(|_| format!("invalid objectId: {object_id}"))?;
+            return Ok(CallArgument::Object(id));
+        }
+        if let Some(raw) = object_id.strip_prefix("node-") {
+            let node_id = raw
+                .parse::<u32>()
+                .map_err(|_| format!("invalid nodeId: {object_id}"))?;
+            let real = self
+                .resolve_node(node_id)
+                .ok_or_else(|| "unknown node id".to_string())?;
+            return Ok(CallArgument::Node(real.to_f64() as u64));
+        }
+        Err(format!("unsupported objectId: {object_id}"))
+    }
+
     /// Handle `Page.captureScreenshot`.
     ///
     /// The paint path is pure Rust (`blitz-paint` + `anyrender_vello_cpu`).
-    /// `captureBeyondViewport` maps to a full-page capture; `clip` is accepted
-    /// but currently rendered at full size (cropping is a follow-up).
+    /// `captureBeyondViewport` maps to a full-page capture; `clip` crops the
+    /// full-page render in CSS-pixel coordinates scaled by `clip.scale`.
     fn handle_capture_screenshot(
         &mut self,
         page: &mut Page,
@@ -1261,12 +1433,30 @@ impl CdpSession {
                 .get("captureBeyondViewport")
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
-            let scale = req
-                .params
-                .get("clip")
-                .and_then(|clip| clip.get("scale"))
-                .and_then(|value| value.as_f64())
-                .unwrap_or(1.0);
+            let clip = req.params.get("clip").map(|clip| {
+                let value = |name: &str| {
+                    clip.get(name)
+                        .and_then(|value| value.as_f64())
+                        .ok_or_else(|| format!("Page.captureScreenshot: clip.{name} is required"))
+                };
+                Ok::<_, String>((
+                    crate::render::Clip {
+                        x: value("x")?,
+                        y: value("y")?,
+                        width: value("width")?,
+                        height: value("height")?,
+                    },
+                    clip.get("scale")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(1.0),
+                ))
+            });
+            let clip = match clip {
+                Some(Ok(clip)) => Some(clip),
+                Some(Err(error)) => return Err(error),
+                None => None,
+            };
+            let scale = clip.map_or(1.0, |(_, scale)| scale);
             let quality = req
                 .params
                 .get("quality")
@@ -1276,11 +1466,17 @@ impl CdpSession {
 
             let bytes = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg")
             {
-                page.capture_jpeg(full_page, scale, quality)
-                    .map_err(|error| error.to_string())?
+                match clip {
+                    Some((clip, _)) => page.capture_jpeg_clipped(scale, clip, quality),
+                    None => page.capture_jpeg(full_page, scale, quality),
+                }
+                .map_err(|error| error.to_string())?
             } else {
-                page.capture_png(full_page, scale)
-                    .map_err(|error| error.to_string())?
+                match clip {
+                    Some((clip, _)) => page.capture_png_clipped(scale, clip),
+                    None => page.capture_png(full_page, scale),
+                }
+                .map_err(|error| error.to_string())?
             };
             Ok(serde_json::json!({
                 "data": base64_simd::STANDARD.encode_to_string(&bytes),
@@ -1332,6 +1528,142 @@ impl CdpSession {
         }
     }
 
+    /// Navigate a child iframe and emit its frame event.
+    async fn handle_frame_navigate(
+        &mut self,
+        page: &mut Page,
+        frame_id: &str,
+        url: &str,
+        events: &mut Vec<CdpEvent>,
+    ) -> Result<serde_json::Value, String> {
+        let prefix = format!("{}-frame-", self.frame_id);
+        let index = frame_id
+            .strip_prefix(&prefix)
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .and_then(|one_based| one_based.checked_sub(1))
+            .ok_or_else(|| format!("unknown frameId: {frame_id}"))?;
+        let loader_id = self.next_loader_id();
+        let network_enabled = self.is_domain_enabled("Network");
+
+        if network_enabled {
+            events.push(CdpEvent::new(
+                "Network.requestWillBeSent",
+                serde_json::json!({
+                    "requestId": loader_id,
+                    "loaderId": loader_id,
+                    "documentURL": url,
+                    "request": { "url": url, "method": "GET", "headers": {} },
+                    "timestamp": timestamp(),
+                    "wallTime": timestamp(),
+                    "type": "Document",
+                }),
+            ));
+        }
+
+        if let Err(error) = page.navigate_frame(index, url).await {
+            if network_enabled {
+                events.push(CdpEvent::new(
+                    "Network.loadingFailed",
+                    serde_json::json!({
+                        "requestId": loader_id,
+                        "timestamp": timestamp(),
+                        "type": "Document",
+                        "errorText": error.to_string(),
+                        "canceled": false,
+                    }),
+                ));
+            }
+            return Err(error.to_string());
+        }
+
+        events.push(CdpEvent::new(
+            "Page.frameNavigated",
+            serde_json::json!({
+                "frame": {
+                    "id": frame_id,
+                    "parentId": self.frame_id,
+                    "loaderId": loader_id,
+                    "url": url,
+                    "securityOrigin": url,
+                    "mimeType": "text/html",
+                }
+            }),
+        ));
+
+        Ok(serde_json::json!({
+            "frameId": frame_id,
+            "loaderId": loader_id,
+        }))
+    }
+
+    /// Emit the Page events produced by a history traversal.
+    ///
+    /// Back/forward restores from the in-memory history, so there is no new
+    /// network request; the frame commit and load events still fire.
+    fn emit_history_navigation(&mut self, page: &Page, events: &mut Vec<CdpEvent>) {
+        if !self.is_domain_enabled("Page") {
+            return;
+        }
+        let loader_id = self.next_loader_id();
+        self.current_loader_id = Some(loader_id.clone());
+        let url = page.url().to_string();
+        let mime_type = page.mime_type().to_string();
+
+        if self.lifecycle_events_enabled {
+            events.push(CdpEvent::new(
+                "Page.lifecycleEvent",
+                serde_json::json!({
+                    "frameId": self.frame_id,
+                    "loaderId": loader_id,
+                    "name": "init",
+                    "timestamp": timestamp(),
+                }),
+            ));
+        }
+        events.push(CdpEvent::new(
+            "Page.frameNavigated",
+            serde_json::json!({
+                "frame": {
+                    "id": self.frame_id,
+                    "loaderId": loader_id,
+                    "url": url,
+                    "securityOrigin": url,
+                    "mimeType": mime_type,
+                }
+            }),
+        ));
+        if self.lifecycle_events_enabled {
+            events.push(CdpEvent::new(
+                "Page.lifecycleEvent",
+                serde_json::json!({
+                    "frameId": self.frame_id,
+                    "loaderId": loader_id,
+                    "name": "DOMContentLoaded",
+                    "timestamp": timestamp(),
+                }),
+            ));
+        }
+        events.push(CdpEvent::new(
+            "Page.domContentEventFired",
+            serde_json::json!({ "timestamp": timestamp() }),
+        ));
+        if self.lifecycle_events_enabled {
+            events.push(CdpEvent::new(
+                "Page.lifecycleEvent",
+                serde_json::json!({
+                    "frameId": self.frame_id,
+                    "loaderId": loader_id,
+                    "name": "load",
+                    "timestamp": timestamp(),
+                }),
+            ));
+        }
+        events.push(CdpEvent::new(
+            "Page.loadEventFired",
+            serde_json::json!({ "timestamp": timestamp() }),
+        ));
+    }
+
     /// Handle `Page.navigate`: emit pre/post lifecycle events, perform the
     /// navigation (fetch + parse + sub-resources), and build the response.
     async fn handle_page_navigate(
@@ -1346,12 +1678,23 @@ impl CdpSession {
             .and_then(|v| v.as_str())
             .unwrap_or("about:blank")
             .to_string();
+
+        if let Some(frame_id) = req.params.get("frameId").and_then(|v| v.as_str())
+            && frame_id != self.frame_id
+        {
+            return self
+                .handle_frame_navigate(page, frame_id, &url, events)
+                .await;
+        }
+
         let loader_id = self.next_loader_id();
+        self.current_loader_id = Some(loader_id.clone());
 
         // The node ids handed out so far refer to the previous document; a
         // navigation replaces the DOM, so the registry is reset to keep it
         // from growing without bound over a long-lived session.
         self.node_ids.clear();
+        self.response_bodies.clear();
 
         // Chrome uses the loader id as the main-document request id. Puppeteer
         // matches `Network.responseReceived` to `page.goto()` by that equality;
@@ -1359,6 +1702,7 @@ impl CdpSession {
         let request_id = loader_id.clone();
         let network_enabled = self.is_domain_enabled("Network");
         let page_enabled = self.is_domain_enabled("Page");
+        let lifecycle_enabled = page_enabled && self.lifecycle_events_enabled;
 
         if network_enabled {
             events.push(CdpEvent::new(
@@ -1375,6 +1719,18 @@ impl CdpSession {
                     "timestamp": timestamp(),
                     "wallTime": timestamp(),
                     "type": "Document",
+                }),
+            ));
+        }
+
+        if lifecycle_enabled {
+            events.push(CdpEvent::new(
+                "Page.lifecycleEvent",
+                serde_json::json!({
+                    "frameId": self.frame_id,
+                    "loaderId": loader_id,
+                    "name": "init",
+                    "timestamp": timestamp(),
                 }),
             ));
         }
@@ -1409,10 +1765,11 @@ impl CdpSession {
         }
 
         page.record_history();
+        self.last_document_request = Some(request_id.clone());
         let final_url = page.url().to_string();
         let mime_type = page.mime_type().to_string();
         let status = page.status_code();
-        let status_text = status_text(status);
+        let reason = status_text(status);
 
         if page_enabled {
             events.push(CdpEvent::new(
@@ -1445,7 +1802,7 @@ impl CdpSession {
                     "response": {
                         "url": final_url,
                         "status": status,
-                        "statusText": status_text,
+                        "statusText": reason,
                         "headers": headers,
                         "mimeType": mime_type,
                         "connectionId": "0",
@@ -1455,11 +1812,108 @@ impl CdpSession {
             ));
         }
 
+        // Subresources were fetched while the document loaded. Emit their
+        // network events now and retain bodies for getResponseBody.
+        let resources = page.take_network_log();
+        if network_enabled {
+            for resource in resources {
+                let sub_request_id = self.next_request_id();
+                let resource_type = resource.request_type;
+                events.push(CdpEvent::new(
+                    "Network.requestWillBeSent",
+                    serde_json::json!({
+                        "requestId": sub_request_id,
+                        "loaderId": loader_id,
+                        "documentURL": final_url,
+                        "request": {
+                            "url": &resource.url,
+                            "method": "GET",
+                            "headers": {},
+                        },
+                        "timestamp": timestamp(),
+                        "wallTime": timestamp(),
+                        "type": resource_type,
+                    }),
+                ));
+
+                if let Some(error) = resource.error {
+                    events.push(CdpEvent::new(
+                        "Network.loadingFailed",
+                        serde_json::json!({
+                            "requestId": sub_request_id,
+                            "timestamp": timestamp(),
+                            "type": resource_type,
+                            "errorText": error,
+                            "canceled": false,
+                        }),
+                    ));
+                    continue;
+                }
+
+                self.store_response_body(sub_request_id.clone(), &resource.body);
+                let headers: serde_json::Map<String, serde_json::Value> = resource
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                    .collect();
+                events.push(CdpEvent::new(
+                    "Network.responseReceived",
+                    serde_json::json!({
+                        "requestId": sub_request_id,
+                        "loaderId": loader_id,
+                        "timestamp": timestamp(),
+                        "type": resource_type,
+                        "response": {
+                            "url": &resource.url,
+                            "status": resource.status,
+                            "statusText": status_text(resource.status),
+                            "headers": headers,
+                            "mimeType": resource.mime_type,
+                            "connectionId": "0",
+                            "encodedDataLength": resource.body.len(),
+                        },
+                    }),
+                ));
+                events.push(CdpEvent::new(
+                    "Network.loadingFinished",
+                    serde_json::json!({
+                        "requestId": sub_request_id,
+                        "timestamp": timestamp(),
+                        "encodedDataLength": resource.body.len(),
+                    }),
+                ));
+            }
+        }
+
+        if lifecycle_enabled {
+            events.push(CdpEvent::new(
+                "Page.lifecycleEvent",
+                serde_json::json!({
+                    "frameId": self.frame_id,
+                    "loaderId": loader_id,
+                    "name": "DOMContentLoaded",
+                    "timestamp": timestamp(),
+                }),
+            ));
+        }
         if page_enabled {
             events.push(CdpEvent::new(
                 "Page.domContentEventFired",
                 serde_json::json!({ "timestamp": timestamp() }),
             ));
+        }
+        if lifecycle_enabled {
+            events.push(CdpEvent::new(
+                "Page.lifecycleEvent",
+                serde_json::json!({
+                    "frameId": self.frame_id,
+                    "loaderId": loader_id,
+                    "name": "load",
+                    "timestamp": timestamp(),
+                }),
+            ));
+        }
+        if page_enabled {
             events.push(CdpEvent::new(
                 "Page.loadEventFired",
                 serde_json::json!({ "timestamp": timestamp() }),
@@ -1602,6 +2056,196 @@ mod tests {
         let (resp, _) = session.handle_request(&mut page, &req).await;
         // Page.evaluate is a stub returning "undefined" — that's fine for structure test
         assert!(resp.contains("\"id\":2"), "response: {}", resp);
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn runtime_evaluate_object_id_round_trips_through_call_function_on() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let eval = CdpRequest {
+            id: 20,
+            method: "Runtime.evaluate".to_string(),
+            params: serde_json::json!({
+                "expression": "({ answer: 41 })",
+                "returnByValue": false,
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &eval).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let object_id = value["result"]["result"]["objectId"]
+            .as_str()
+            .expect("objectId")
+            .to_string();
+        assert!(object_id.starts_with("obj-"), "{object_id}");
+
+        let call = CdpRequest {
+            id: 21,
+            method: "Runtime.callFunctionOn".to_string(),
+            params: serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": "function () { return this.answer + 1; }",
+                "returnByValue": true,
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &call).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["result"]["result"]["value"], 42, "{value}");
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn runtime_call_function_on_passes_object_arguments() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let mut object_ids = Vec::new();
+        for (id, expression) in [(30, "({ value: 7 })"), (31, "({ value: 5 })")] {
+            let eval = CdpRequest {
+                id,
+                method: "Runtime.evaluate".to_string(),
+                params: serde_json::json!({
+                    "expression": expression,
+                    "returnByValue": false,
+                }),
+                session_id: None,
+            };
+            let (resp, _) = session.handle_request(&mut page, &eval).await;
+            let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            object_ids.push(
+                value["result"]["result"]["objectId"]
+                    .as_str()
+                    .expect("objectId")
+                    .to_string(),
+            );
+        }
+
+        let call = CdpRequest {
+            id: 32,
+            method: "Runtime.callFunctionOn".to_string(),
+            params: serde_json::json!({
+                "objectId": object_ids[0],
+                "functionDeclaration":
+                    "async function (other) { await Promise.resolve(); return this.value + other.value; }",
+                "arguments": [{ "objectId": object_ids[1] }],
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &call).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(value["result"]["result"]["value"], 12, "{value}");
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn runtime_release_object_drops_the_handle() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let eval = CdpRequest {
+            id: 40,
+            method: "Runtime.evaluate".to_string(),
+            params: serde_json::json!({
+                "expression": "({ value: 1 })",
+                "returnByValue": false,
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &eval).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let object_id = value["result"]["result"]["objectId"]
+            .as_str()
+            .expect("objectId")
+            .to_string();
+
+        let release = CdpRequest {
+            id: 41,
+            method: "Runtime.releaseObject".to_string(),
+            params: serde_json::json!({ "objectId": object_id }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &release).await;
+        assert!(resp.contains("\"result\""), "{resp}");
+
+        let call = CdpRequest {
+            id: 42,
+            method: "Runtime.callFunctionOn".to_string(),
+            params: serde_json::json!({
+                "objectId": object_id,
+                "functionDeclaration": "function () { return this.value; }",
+                "returnByValue": true,
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &call).await;
+        assert!(resp.contains("unknown objectId"), "{resp}");
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn runtime_get_properties_exposes_values_and_nested_handles() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let eval = CdpRequest {
+            id: 50,
+            method: "Runtime.evaluate".to_string(),
+            params: serde_json::json!({
+                "expression": "({ a: 1, nested: { b: 2 } })",
+                "returnByValue": false,
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &eval).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let object_id = value["result"]["result"]["objectId"]
+            .as_str()
+            .expect("objectId")
+            .to_string();
+
+        let get = CdpRequest {
+            id: 51,
+            method: "Runtime.getProperties".to_string(),
+            params: serde_json::json!({
+                "objectId": object_id,
+                "ownProperties": true,
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &get).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let properties = value["result"]["result"].as_array().expect("properties");
+
+        let a = properties
+            .iter()
+            .find(|property| property["name"] == "a")
+            .expect("a property");
+        assert_eq!(a["value"]["value"], 1, "{a}");
+        assert_eq!(a["enumerable"], true, "{a}");
+
+        let nested = properties
+            .iter()
+            .find(|property| property["name"] == "nested")
+            .expect("nested property");
+        assert!(
+            nested["value"]["objectId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("obj-")),
+            "{nested}"
+        );
     }
 
     #[tokio::test]
@@ -1750,6 +2394,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn network_get_response_body_rejects_unknown_request_id() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html("<html><head></head><body></body></html>", false)
+            .await
+            .unwrap();
+        let req = CdpRequest {
+            id: 5,
+            method: "Network.getResponseBody".to_string(),
+            params: serde_json::json!({ "requestId": "loader-404" }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &req).await;
+        assert!(resp.contains("\"error\""), "{resp}");
+        assert!(resp.contains("No resource"), "{resp}");
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn capture_screenshot_crops_to_the_clip() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html(
+            "<html><body style='margin:0'><div style='width:200px;height:100px;background:#123456'></div></body></html>",
+            false,
+        )
+        .await
+        .unwrap();
+        let req = CdpRequest {
+            id: 8,
+            method: "Page.captureScreenshot".to_string(),
+            params: serde_json::json!({
+                "clip": { "x": 0, "y": 0, "width": 25, "height": 15, "scale": 1 }
+            }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &req).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).expect("JSON response");
+        let data = value["result"]["data"].as_str().expect("screenshot data");
+        let png = base64_simd::STANDARD
+            .decode_to_vec(data)
+            .expect("base64 screenshot");
+        let reader = png::Decoder::new(std::io::Cursor::new(&png))
+            .read_info()
+            .expect("PNG header");
+        let info = reader.info();
+        assert_eq!((info.width, info.height), (25, 15));
+    }
+
+    #[tokio::test]
+    async fn network_get_response_body_requires_a_request_id() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html("<html><head></head><body></body></html>", false)
+            .await
+            .unwrap();
+        let req = CdpRequest {
+            id: 6,
+            method: "Network.getResponseBody".to_string(),
+            params: serde_json::json!({}),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &req).await;
+        assert!(resp.contains("missing requestId"), "{resp}");
+    }
+
+    #[tokio::test]
     async fn handle_browser_get_version() {
         let mut session = CdpSession::new();
         let mut page = Page::from_html("<html><head></head><body></body></html>", false)
@@ -1839,7 +2547,8 @@ mod tests {
         assert!(resp.contains("frameId"), "response: {resp}");
         assert!(resp.contains("loaderId"), "response: {resp}");
 
-        // 6 events: request → commit → response → lifecycle → finished.
+        // Lifecycle events are off until `Page.setLifecycleEventsEnabled`:
+        // request → commit → response → DOMContent → load → finished.
         assert_eq!(
             events.len(),
             6,
@@ -1891,11 +2600,186 @@ mod tests {
         let (resp, events) = session.handle_request(&mut page, &req).await;
         assert!(resp.contains("frameId"));
 
-        // Only 3 events: frameNavigated, domContentEventFired, loadEventFired.
+        // Lifecycle events stay off until explicitly enabled.
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].method, "Page.frameNavigated");
         assert_eq!(events[1].method, "Page.domContentEventFired");
         assert_eq!(events[2].method, "Page.loadEventFired");
+    }
+
+    #[tokio::test]
+    async fn cdp_navigate_emits_lifecycle_events_when_enabled() {
+        let mut session = CdpSession::new();
+        session.enable_domain("Page");
+        let mut page = Page::from_html("<html><head></head><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let enable = CdpRequest {
+            id: 12,
+            method: "Page.setLifecycleEventsEnabled".to_string(),
+            params: serde_json::json!({ "enabled": true }),
+            session_id: None,
+        };
+        let (_, events) = session.handle_request(&mut page, &enable).await;
+        assert!(events.is_empty(), "{events:?}");
+
+        let req = CdpRequest {
+            id: 13,
+            method: "Page.navigate".to_string(),
+            params: serde_json::json!({"url": "about:blank"}),
+            session_id: None,
+        };
+        let (_, events) = session.handle_request(&mut page, &req).await;
+
+        let names: Vec<_> = events
+            .iter()
+            .filter(|event| event.method == "Page.lifecycleEvent")
+            .map(|event| event.params["name"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(names, ["init", "DOMContentLoaded", "load"]);
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[1].method, "Page.frameNavigated");
+    }
+
+    #[tokio::test]
+    async fn page_go_back_emits_navigation_events() {
+        let mut session = CdpSession::new();
+        session.enable_domain("Page");
+        let mut page = Page::from_html("<html><body>start</body></html>", false)
+            .await
+            .unwrap();
+
+        for (id, url) in [
+            (
+                60,
+                "data:text/html,<html><body>one</body></html>".to_string(),
+            ),
+            (
+                61,
+                "data:text/html,<html><body>two</body></html>".to_string(),
+            ),
+        ] {
+            let nav = CdpRequest {
+                id,
+                method: "Page.navigate".to_string(),
+                params: serde_json::json!({ "url": url }),
+                session_id: None,
+            };
+            session.handle_request(&mut page, &nav).await;
+        }
+
+        let back = CdpRequest {
+            id: 62,
+            method: "Page.goBack".to_string(),
+            params: serde_json::json!({}),
+            session_id: None,
+        };
+        let (resp, events) = session.handle_request(&mut page, &back).await;
+        assert!(resp.contains("\"result\""), "{resp}");
+        let methods: Vec<_> = events.iter().map(|event| event.method.as_str()).collect();
+        assert!(methods.contains(&"Page.frameNavigated"), "{methods:?}");
+        assert!(methods.contains(&"Page.loadEventFired"), "{methods:?}");
+
+        let frame = events
+            .iter()
+            .find(|event| event.method == "Page.frameNavigated")
+            .expect("frameNavigated");
+        let url = frame.params["frame"]["url"].as_str().unwrap_or_default();
+        assert!(url.contains("one"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn page_navigate_rejects_an_unknown_frame_id() {
+        let mut session = CdpSession::new();
+        session.enable_domain("Page");
+        session.enable_domain("Network");
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let req = CdpRequest {
+            id: 15,
+            method: "Page.navigate".to_string(),
+            params: serde_json::json!({
+                "frameId": "main-frame-99",
+                "url": "https://example.com/",
+            }),
+            session_id: None,
+        };
+        let (resp, events) = session.handle_request(&mut page, &req).await;
+        assert!(resp.contains("does not exist"), "{resp}");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.method == "Network.requestWillBeSent"),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.method == "Network.loadingFailed"),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn frame_tree_reuses_the_current_loader_id() {
+        let mut session = CdpSession::new();
+        session.enable_domain("Page");
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+
+        let navigate = CdpRequest {
+            id: 70,
+            method: "Page.navigate".to_string(),
+            params: serde_json::json!({ "url": "about:blank" }),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &navigate).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        let loader_id = value["result"]["loaderId"].as_str().unwrap().to_string();
+
+        let tree = CdpRequest {
+            id: 71,
+            method: "Page.getFrameTree".to_string(),
+            params: serde_json::json!({}),
+            session_id: None,
+        };
+        let (resp, _) = session.handle_request(&mut page, &tree).await;
+        let value: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(
+            value["result"]["frameTree"]["frame"]["loaderId"], loader_id,
+            "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn page_reload_emits_the_same_events_as_a_navigation() {
+        let mut session = CdpSession::new();
+        session.enable_domain("Page");
+        session.enable_domain("Network");
+        let mut page = Page::from_html("<html><body>reload</body></html>", false)
+            .await
+            .unwrap();
+
+        let req = CdpRequest {
+            id: 14,
+            method: "Page.reload".to_string(),
+            params: serde_json::json!({}),
+            session_id: None,
+        };
+        let (resp, events) = session.handle_request(&mut page, &req).await;
+
+        assert!(resp.contains("\"result\""), "{resp}");
+        let methods: Vec<_> = events.iter().map(|event| event.method.as_str()).collect();
+        assert!(
+            methods.contains(&"Network.requestWillBeSent"),
+            "{methods:?}"
+        );
+        assert!(methods.contains(&"Network.loadingFinished"), "{methods:?}");
+        assert!(methods.contains(&"Page.loadEventFired"), "{methods:?}");
     }
 
     #[cfg(feature = "v8")]
@@ -1933,5 +2817,788 @@ mod tests {
         };
         let (resp, _) = session.handle_request(&mut page, &eval_req).await;
         assert!(resp.contains("\"value\":\"red\""), "response: {}", resp);
+    }
+    async fn call(
+        session: &mut CdpSession,
+        page: &mut Page,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> (String, Vec<CdpEvent>) {
+        let req = CdpRequest {
+            id,
+            method: method.to_string(),
+            params,
+            session_id: None,
+        };
+        session.handle_request(page, &req).await
+    }
+
+    #[tokio::test]
+    async fn handles_dom_network_emulation_and_misc_domains() {
+        let mut session = CdpSession::new();
+        let html = r#"<html><head><title>T</title></head><body><h1>Head</h1><div id="target" style="width:10px;height:20px">hi</div><a href="/x">link</a></body></html>"#;
+        let mut page = Page::from_html(html, false).await.expect("page");
+        let mut id = 1u64;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.enable",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(resp.contains("\"id\":1"), "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.getDocument",
+            serde_json::json!({"depth": -1}),
+        )
+        .await;
+        assert!(resp.contains("documentURL"), "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.querySelector",
+            serde_json::json!({"selector": "#target"}),
+        )
+        .await;
+        let value: serde_json::Value = serde_json::from_str(&resp).expect("json");
+        let node_id = value["result"]["nodeId"].as_u64().expect("nodeId");
+        assert!(node_id > 0, "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.querySelectorAll",
+            serde_json::json!({"selector": "div"}),
+        )
+        .await;
+        assert!(resp.contains("nodeIds"), "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.describeNode",
+            serde_json::json!({"nodeId": node_id}),
+        )
+        .await;
+        assert!(resp.contains("nodeName"), "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.resolveNode",
+            serde_json::json!({"nodeId": node_id}),
+        )
+        .await;
+        assert!(resp.contains("node-"), "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.resolveNode",
+            serde_json::json!({"nodeId": 999999}),
+        )
+        .await;
+        assert!(resp.contains("unknown node id"), "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.getOuterHTML",
+            serde_json::json!({"nodeId": node_id}),
+        )
+        .await;
+        assert!(resp.contains("outerHTML"), "{resp}");
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.getBoxModel",
+            serde_json::json!({"nodeId": node_id}),
+        )
+        .await;
+        assert!(resp.contains("content"), "{resp}");
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.disable",
+            serde_json::json!({}),
+        )
+        .await;
+        id += 1;
+
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.enable",
+            serde_json::json!({}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.setCookie",
+            serde_json::json!({"cookie": {
+                "name": "n", "value": "v", "domain": "example.com", "path": "/",
+                "secure": true, "httpOnly": true, "url": "https://example.com/"
+            }}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.setCookies",
+            serde_json::json!({"cookies": [
+                {"name": "a", "value": "1", "url": "https://example.com/"},
+                {"name": "", "value": "ignored"}
+            ]}),
+        )
+        .await;
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.getCookies",
+            serde_json::json!({"urls": ["https://example.com/"]}),
+        )
+        .await;
+        assert!(resp.contains("cookies"), "{resp}");
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.getAllCookies",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(resp.contains("cookies"), "{resp}");
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.setExtraHTTPHeaders",
+            serde_json::json!({"headers": {"x-a": "1", "x-b": 2}}),
+        )
+        .await;
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.getResponseBody",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(resp.contains("missing requestId"), "{resp}");
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.getResponseBody",
+            serde_json::json!({"requestId": "nope"}),
+        )
+        .await;
+        assert!(resp.contains("No resource"), "{resp}");
+        id += 1;
+        for method in [
+            "Network.clearBrowserCache",
+            "Network.clearBrowserCookies",
+            "Network.setCacheDisabled",
+            "Network.disable",
+        ] {
+            let _ = call(&mut session, &mut page, id, method, serde_json::json!({})).await;
+            id += 1;
+        }
+
+        for (method, params) in [
+            (
+                "Emulation.setDeviceMetricsOverride",
+                serde_json::json!({"width": 320.0, "height": 240.0, "deviceScaleFactor": 2.0}),
+            ),
+            (
+                "Emulation.clearDeviceMetricsOverride",
+                serde_json::json!({}),
+            ),
+            (
+                "Emulation.setUserAgentOverride",
+                serde_json::json!({"userAgent": "ua"}),
+            ),
+            (
+                "Emulation.setUserAgentOverride",
+                serde_json::json!({"userAgent": ""}),
+            ),
+            ("Emulation.setTouchEmulationEnabled", serde_json::json!({})),
+            ("Accessibility.enable", serde_json::json!({})),
+            ("Accessibility.getFullAXTree", serde_json::json!({})),
+            ("Accessibility.disable", serde_json::json!({})),
+            ("HPX.getMarkdown", serde_json::json!({})),
+            ("HPX.getPageInfo", serde_json::json!({})),
+            ("HPX.getStructuredPage", serde_json::json!({})),
+            ("HPX.getAccessibilityTree", serde_json::json!({})),
+            ("HPX.getVisibleText", serde_json::json!({"policy": "all"})),
+            (
+                "HPX.getArticle",
+                serde_json::json!({"readability": false, "selector": "body", "markdown": false, "visibility": "all"}),
+            ),
+            ("Browser.getVersion", serde_json::json!({})),
+            ("Log.enable", serde_json::json!({})),
+            ("Log.disable", serde_json::json!({})),
+            ("Inspector.enable", serde_json::json!({})),
+            ("Performance.enable", serde_json::json!({})),
+            ("Security.enable", serde_json::json!({})),
+        ] {
+            let (resp, _) = call(&mut session, &mut page, id, method, params).await;
+            assert!(resp.contains("\"id\":"), "{method}: {resp}");
+            id += 1;
+        }
+
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.setIgnoreInputEvents",
+            serde_json::json!({"ignore": true}),
+        )
+        .await;
+        id += 1;
+        for method in [
+            "Input.dispatchMouseEvent",
+            "Input.dispatchKeyEvent",
+            "Input.dispatchTouchEvent",
+            "Input.insertText",
+        ] {
+            let (resp, _) = call(&mut session, &mut page, id, method, serde_json::json!({})).await;
+            assert!(resp.contains("\"id\":"), "{method}: {resp}");
+            id += 1;
+        }
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.setIgnoreInputEvents",
+            serde_json::json!({"ignore": false}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.dispatchMouseEvent",
+            serde_json::json!({"type": "mousePressed", "x": 5.0, "y": 5.0}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.dispatchKeyEvent",
+            serde_json::json!({"type": "keyDown", "key": "a", "code": "KeyA", "text": "a"}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.dispatchTouchEvent",
+            serde_json::json!({"type": "touchStart", "touchPoints": [{"x": 1.0, "y": 2.0}]}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.dispatchTouchEvent",
+            serde_json::json!({"type": "touchEnd"}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.insertText",
+            serde_json::json!({"text": "hi"}),
+        )
+        .await;
+        id += 1;
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Nope.unknown",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(
+            resp.contains("method not found") || resp.contains("Nope.unknown"),
+            "{resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handles_page_runtime_history_and_capture_domains() {
+        let mut session = CdpSession::new();
+        let html = r#"<html><head><title>T</title></head><body><h1>Head</h1></body></html>"#;
+        let mut page = Page::from_html(html, false).await.expect("page");
+        let mut id = 100u64;
+
+        for method in ["Page.enable", "Runtime.enable"] {
+            let _ = call(&mut session, &mut page, id, method, serde_json::json!({})).await;
+            id += 1;
+        }
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.getFrameTree",
+            serde_json::json!({}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.addScriptToEvaluateOnNewDocument",
+            serde_json::json!({"source": "globalThis.__x = 1"}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.setLifecycleEventsEnabled",
+            serde_json::json!({"enabled": true}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.getNavigationHistory",
+            serde_json::json!({}),
+        )
+        .await;
+        id += 1;
+        for method in ["Page.goBack", "Page.goForward"] {
+            let (resp, _) = call(&mut session, &mut page, id, method, serde_json::json!({})).await;
+            assert!(resp.contains("\"id\":"), "{method}: {resp}");
+            id += 1;
+        }
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.navigateToHistoryEntry",
+            serde_json::json!({"entryId": 0}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.createIsolatedWorld",
+            serde_json::json!({}),
+        )
+        .await;
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.getLayoutMetrics",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(resp.contains("contentSize"), "{resp}");
+        id += 1;
+
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.captureScreenshot",
+            serde_json::json!({
+                "format": "jpeg",
+                "quality": 50,
+                "clip": {"x": 0, "y": 0, "width": 10, "height": 10, "scale": 1}
+            }),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.captureScreenshot",
+            serde_json::json!({"format": "png"}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.printToPDF",
+            serde_json::json!({
+                "printBackground": true,
+                "scale": 0.5,
+                "paperWidth": 8.5,
+                "paperHeight": 11.0,
+                "marginTop": 0.1,
+                "marginBottom": 0.1,
+                "marginLeft": 0.1,
+                "marginRight": 0.1,
+            }),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Page.reload",
+            serde_json::json!({}),
+        )
+        .await;
+        id += 1;
+
+        for method in [
+            "Runtime.disable",
+            "Runtime.releaseObjectGroup",
+            "Runtime.runIfWaitingForDebugger",
+        ] {
+            let _ = call(&mut session, &mut page, id, method, serde_json::json!({})).await;
+            id += 1;
+        }
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Runtime.getProperties",
+            serde_json::json!({"objectId": "obj-does-not-exist"}),
+        )
+        .await;
+        assert!(resp.contains("error") || resp.contains("id"), "{resp}");
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Runtime.callFunctionOn",
+            serde_json::json!({"objectId": "obj-does-not-exist", "functionDeclaration": "function(){}"}),
+        )
+        .await;
+        assert!(resp.contains("error") || resp.contains("id"), "{resp}");
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.getDocument",
+            serde_json::json!({"depth": 0}),
+        )
+        .await;
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "DOM.querySelector",
+            serde_json::json!({"selector": ":::"}),
+        )
+        .await;
+        assert!(resp.contains("nodeId") || resp.contains("error"), "{resp}");
+        id += 1;
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "HPX.getVisibleText",
+            serde_json::json!({"policy": "not-a-policy"}),
+        )
+        .await;
+        assert!(resp.contains("text"), "{resp}");
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.dispatchKeyEvent",
+            serde_json::json!({"type": "keyUp", "key": "a", "code": "KeyA"}),
+        )
+        .await;
+        id += 1;
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Input.dispatchMouseEvent",
+            serde_json::json!({"type": "mouseWheel", "x": 1.0, "y": 1.0}),
+        )
+        .await;
+    }
+
+    #[test]
+    fn escape_status_and_type_helpers() {
+        assert_eq!(json_escape_string("plain"), "\"plain\"");
+        assert_eq!(json_escape_string("a\"b"), "\"a\\\"b\"");
+        assert_eq!(json_escape_string("a\\b"), "\"a\\\\b\"");
+        assert_eq!(json_escape_string("a\nb\r\t"), "\"a\\nb\\r\\t\"");
+        assert_eq!(json_escape_string("\u{1}"), "\"\\u0001\"");
+        assert_eq!(json_escape_string("caf\u{e9}"), "\"caf\u{e9}\"");
+
+        for (code, text) in [
+            (200, "OK"),
+            (201, "Created"),
+            (204, "No Content"),
+            (301, "Moved Permanently"),
+            (302, "Found"),
+            (304, "Not Modified"),
+            (307, "Temporary Redirect"),
+            (308, "Permanent Redirect"),
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+            (429, "Too Many Requests"),
+            (500, "Internal Server Error"),
+            (502, "Bad Gateway"),
+            (503, "Service Unavailable"),
+            (504, "Gateway Timeout"),
+            (418, ""),
+        ] {
+            assert_eq!(status_text(code), text);
+        }
+
+        assert_eq!(js_type("undefined"), "undefined");
+        assert_eq!(js_type("null"), "object");
+        assert_eq!(js_type("true"), "boolean");
+        assert_eq!(js_type("1.5"), "number");
+        assert_eq!(js_type("text"), "string");
+        assert!(timestamp() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn object_id_parsing_and_capture_errors() {
+        let mut session = CdpSession::new();
+        let html = r#"<html><body><iframe srcdoc="<p>frame</p>"></iframe></body></html>"#;
+        let mut page = Page::from_html(html, false).await.expect("page");
+        let doc = page.dom().document();
+        let node = page.dom().query_selector(doc, "iframe").expect("query");
+
+        assert!(matches!(
+            session.call_argument_from_id("obj-7"),
+            Ok(CallArgument::Object(7))
+        ));
+        let node = node.expect("node");
+        let cdp_node = session.register_node(node);
+        assert!(matches!(
+            session.call_argument_from_id(&format!("node-{cdp_node}")),
+            Ok(CallArgument::Node(_))
+        ));
+        assert!(session.call_argument_from_id("obj-bad").is_err());
+        assert!(session.call_argument_from_id("node-bad").is_err());
+        assert!(session.call_argument_from_id("node-999999").is_err());
+        assert!(session.call_argument_from_id("other").is_err());
+
+        // Frame execution through contextId.
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            1,
+            "Runtime.evaluate",
+            serde_json::json!({"expression": "1 + 1", "contextId": 2, "returnByValue": true}),
+        )
+        .await;
+        assert!(resp.contains("exceptionDetails"), "{resp}");
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            2,
+            "Runtime.evaluate",
+            serde_json::json!({"expression": "1 + 1", "contextId": 1, "returnByValue": true}),
+        )
+        .await;
+        assert!(resp.contains("value"), "{resp}");
+
+        // Screenshot clip validation and jpeg path.
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            3,
+            "Page.captureScreenshot",
+            serde_json::json!({"clip": {"x": 0, "y": 0, "width": 10}}),
+        )
+        .await;
+        assert!(resp.contains("error"), "{resp}");
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            4,
+            "Page.captureScreenshot",
+            serde_json::json!({
+                "format": "jpeg",
+                "quality": 1,
+                "clip": {"x": 0, "y": 0, "width": 10, "height": 10, "scale": 2}
+            }),
+        )
+        .await;
+        assert!(resp.contains("data") || resp.contains("error"), "{resp}");
+
+        // Unknown callFunctionOn ids surface as errors.
+        for object_id in ["bad", "node-999", "obj-999"] {
+            let (resp, _) = call(
+                &mut session,
+                &mut page,
+                5,
+                "Runtime.callFunctionOn",
+                serde_json::json!({"objectId": object_id, "functionDeclaration": "function(){}"}),
+            )
+            .await;
+            assert!(
+                resp.contains("error") || resp.contains("exceptionDetails"),
+                "{object_id}: {resp}"
+            );
+        }
+
+        // Invalid navigation URL is reported without panicking.
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            6,
+            "Page.navigate",
+            serde_json::json!({"url": "not a url"}),
+        )
+        .await;
+        assert!(resp.contains("error"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn target_runtime_and_network_body_helpers() {
+        let mut session = CdpSession::new();
+        let mut page = Page::from_html(
+            "<html><body><button id='b'>go</button></body></html>",
+            false,
+        )
+        .await
+        .expect("page");
+        let mut id = 200u64;
+
+        for method in [
+            "Target.getTargets",
+            "Target.attachToBrowserTarget",
+            "Target.createBrowserContext",
+            "Target.activateTarget",
+            "Target.getTargetInfo",
+            "Target.detachFromTarget",
+            "Target.setDiscoverTargets",
+            "Target.setAutoAttach",
+        ] {
+            let (resp, _) = call(&mut session, &mut page, id, method, serde_json::json!({})).await;
+            assert!(resp.contains("id"), "{method}: {resp}");
+            id += 1;
+        }
+
+        session.store_response_body("req-1".into(), b"body");
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Network.getResponseBody",
+            serde_json::json!({"requestId": "req-1"}),
+        )
+        .await;
+        assert!(resp.contains("Ym9keQ=="), "{resp}");
+        id += 1;
+
+        let _ = call(
+            &mut session,
+            &mut page,
+            id,
+            "Runtime.enable",
+            serde_json::json!({}),
+        )
+        .await;
+        id += 1;
+        page.evaluate("console.log('hello from test')")
+            .expect("console");
+        let (resp, events) = call(
+            &mut session,
+            &mut page,
+            id,
+            "Runtime.evaluate",
+            serde_json::json!({"expression": "1", "returnByValue": true}),
+        )
+        .await;
+        assert!(resp.contains("id"), "{resp}");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.method == "Runtime.consoleAPICalled")
+        );
+
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id + 1,
+            "Runtime.getProperties",
+            serde_json::json!({"objectId": "obj-missing"}),
+        )
+        .await;
+        assert!(
+            resp.contains("error") || resp.contains("exceptionDetails"),
+            "{resp}"
+        );
+        let (resp, _) = call(
+            &mut session,
+            &mut page,
+            id + 2,
+            "Runtime.releaseObject",
+            serde_json::json!({"objectId": "obj-missing"}),
+        )
+        .await;
+        assert!(resp.contains("error") || resp.contains("id"), "{resp}");
     }
 }

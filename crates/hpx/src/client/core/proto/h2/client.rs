@@ -21,7 +21,7 @@ use futures_util::{
     future::{Either, FusedFuture},
     stream::{FusedStream, Stream},
 };
-use http::{Method, Request, Response, StatusCode};
+use http::{Method, Request, Response};
 use http_body::Body;
 use http2::{
     SendStream,
@@ -671,7 +671,9 @@ where
                 ping.record_non_data();
 
                 let content_length = headers::content_length_parse_all(res.headers());
-                if let (Some(mut send_stream), StatusCode::OK) = (send_stream, res.status()) {
+                if let (Some(mut send_stream), status) = (send_stream, res.status())
+                    && status.is_success()
+                {
                     if content_length.is_some_and(|len| len != 0) {
                         warn!("h2 connect response with non-zero body not supported");
 
@@ -832,11 +834,16 @@ where
                         headers::set_content_length_if_missing(req.headers_mut(), len);
                     }
 
-                    // Sort headers if we have the original headers
+                    // Sort headers if we have the original headers, and pass
+                    // the requested wire order to the h2 encoder.
                     if let Some(orig_headers) =
                         RequestConfig::<OrigHeaderMap>::remove(req.extensions_mut())
                     {
+                        let order: Vec<http::HeaderName> =
+                            orig_headers.iter().map(|(name, _)| name.clone()).collect();
                         orig_headers.sort_headers(req.headers_mut());
+                        req.extensions_mut()
+                            .insert(http2::ext::HeaderOrder::new(order));
                     }
 
                     let is_connect = req.method() == Method::CONNECT;
@@ -1005,11 +1012,12 @@ where
 
 #[cfg(test)]
 mod tests {
+    use http::StatusCode;
     use http_body_util::Empty;
     use tokio::io::{DuplexStream, duplex};
 
     use super::*;
-    use crate::client::core::rt::{ArcTimer, TokioTimer};
+    use crate::client::core::rt::{ArcTimer, TokioExecutor, TokioTimer};
 
     /// Takes `conn`'s ping handle and returns the recorder that request
     /// futures watch, plus the ponger that records the connection's close.
@@ -1025,6 +1033,64 @@ mod tests {
             ),
             Time::Timer(ArcTimer::new(TokioTimer::new())),
         )
+    }
+
+    #[tokio::test]
+    async fn handshake_drives_a_request_and_response() {
+        let (client_io, server_io) = duplex(64 * 1024);
+
+        let server = tokio::spawn(async move {
+            let mut conn = http2::server::handshake(server_io)
+                .await
+                .expect("server handshake");
+            let (_req, mut respond) = conn.accept().await.expect("accept").expect("request");
+            respond
+                .send_response(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(())
+                        .expect("response"),
+                    true,
+                )
+                .expect("send response");
+            while let Some(Ok(_)) = conn.accept().await {}
+        });
+
+        let (mut tx, rx) = dispatch::channel::<Request<Empty<Bytes>>, Response<IncomingBody>>();
+        let task = handshake::<_, Empty<Bytes>, _>(
+            client_io,
+            rx,
+            Builder::new(),
+            ping::Config::new(
+                false,
+                0,
+                Some(Duration::from_secs(60)),
+                Duration::from_secs(5),
+                true,
+            ),
+            TokioExecutor::new(),
+            Time::Timer(ArcTimer::new(TokioTimer::new())),
+            1,
+        )
+        .await
+        .expect("client handshake");
+        let client = tokio::spawn(task);
+
+        let req = Request::builder()
+            .uri("https://example.com/")
+            .body(Empty::new())
+            .expect("request");
+        let promise = tx.try_send(req).expect("dispatch send failed");
+        let response = tokio::time::timeout(Duration::from_secs(5), promise)
+            .await
+            .expect("response timeout")
+            .expect("promise")
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), client).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 
     /// A response still outstanding when the connection is recorded closed

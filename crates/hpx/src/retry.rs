@@ -195,7 +195,7 @@ impl Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            budget: None,
+            budget: Some(0.2),
             classifier: Classifier::ProtocolNacks,
             max_retries_per_request: 2,
             scope: Scoped::Unscoped,
@@ -219,7 +219,10 @@ mod tests {
             matches!(policy.scope, Scoped::Unscoped),
             "default scope should be Unscoped"
         );
-        assert!(policy.budget.is_none(), "default budget should be None");
+        assert!(
+            policy.budget.is_some(),
+            "default policy should carry the documented retry budget"
+        );
         assert_eq!(policy.max_retries_per_request, 2);
     }
 

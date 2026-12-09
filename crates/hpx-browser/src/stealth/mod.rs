@@ -218,6 +218,79 @@ impl Default for StealthProfile {
 // ── Validation ───────────────────────────────────────────────────────
 
 impl StealthProfile {
+    /// Resolve the profile's TLS/HTTP2 emulation label to an `hpx-emulation`
+    /// profile. Unknown labels fall back to no transport emulation.
+    #[must_use]
+    pub fn transport_emulation(&self) -> Option<hpx_emulation::Emulation> {
+        use hpx_emulation::Emulation;
+        let label = self.tls_impersonate.as_str();
+        let chrome = |version: &str| match version {
+            "140" => Some(Emulation::Chrome140),
+            "141" => Some(Emulation::Chrome141),
+            "142" => Some(Emulation::Chrome142),
+            "143" => Some(Emulation::Chrome143),
+            "144" => Some(Emulation::Chrome144),
+            "145" => Some(Emulation::Chrome145),
+            "146" => Some(Emulation::Chrome146),
+            "147" => Some(Emulation::Chrome147),
+            "148" => Some(Emulation::Chrome148),
+            "149" => Some(Emulation::Chrome149),
+            "150" => Some(Emulation::Chrome150),
+            "151" => Some(Emulation::Chrome151),
+            "152" => Some(Emulation::Chrome152),
+            _ => None,
+        };
+        if let Some(version) = label
+            .strip_prefix("chrome_")
+            .and_then(|rest| rest.split('_').next())
+        {
+            return chrome(version);
+        }
+        if label.starts_with("firefox_") {
+            return Some(Emulation::Firefox135);
+        }
+        if label.starts_with("safari_18") {
+            return Some(Emulation::Safari18);
+        }
+        None
+    }
+
+    /// Build the HTTP/TLS/HTTP2 emulation that matches this profile.
+    ///
+    /// The `hpx-emulation` profile supplies the wire-level transport
+    /// (cipher suites, extensions, SETTINGS), while the headers are replaced
+    /// with the profile's own ordered, UA-CH-bearing header set.
+    #[must_use]
+    pub fn http_emulation(&self) -> Option<hpx::Emulation> {
+        use hpx::EmulationFactory as _;
+
+        let mut transport = self.transport_emulation()?.emulation();
+        let mut builder = hpx::Emulation::builder();
+        if let Some(options) = transport.tls_options_mut().clone() {
+            builder = builder.tls_options(options);
+        }
+        if let Some(options) = transport.http1_options_mut().clone() {
+            builder = builder.http1_options(options);
+        }
+        if let Some(options) = transport.http2_options_mut().clone() {
+            builder = builder.http2_options(options);
+        }
+
+        let mut headers = hpx::header::HeaderMap::new();
+        let mut orig_headers = hpx::header::OrigHeaderMap::new();
+        for (name, value) in crate::net::headers::nav_headers(self, false) {
+            let Ok(name) = hpx::header::HeaderName::try_from(name.as_str()) else {
+                continue;
+            };
+            let Ok(value) = hpx::header::HeaderValue::try_from(value) else {
+                continue;
+            };
+            orig_headers.insert(name.clone());
+            headers.insert(name, value);
+        }
+        Some(builder.headers(headers).orig_headers(orig_headers).build())
+    }
+
     /// Validate that all fields are internally consistent.
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
@@ -679,6 +752,141 @@ mod tests {
             }
             assert_eq!(p.webgl_renderer, *r);
         }
+    }
+
+    #[test]
+    fn transport_emulation_labels() {
+        for version in 140..=152 {
+            let mut p = chrome_148_windows();
+            p.tls_impersonate = format!("chrome_{version}");
+            assert!(p.transport_emulation().is_some(), "chrome_{version}");
+        }
+        let mut firefox = firefox_135_macos();
+        firefox.tls_impersonate = "firefox_135".into();
+        assert!(firefox.transport_emulation().is_some());
+        let mut safari = crate::stealth::presets::safari_ios_18();
+        safari.tls_impersonate = "safari_18_ios".into();
+        assert!(safari.transport_emulation().is_some());
+        let mut unknown = chrome_148_windows();
+        unknown.tls_impersonate = "unknown".into();
+        assert!(unknown.transport_emulation().is_none());
+        let mut unknown_chrome = chrome_148_windows();
+        unknown_chrome.tls_impersonate = "chrome_999".into();
+        assert!(unknown_chrome.transport_emulation().is_none());
+    }
+
+    #[test]
+    fn http_emulation_builds_headers() {
+        let mut emulation = chrome_148_windows().http_emulation().expect("emulation");
+        assert!(emulation.headers_mut().get("user-agent").is_some());
+        let mut unknown = chrome_148_windows();
+        unknown.tls_impersonate = "unknown".into();
+        assert!(unknown.http_emulation().is_none());
+    }
+
+    #[test]
+    fn validate_reports_each_inconsistent_field() {
+        let base = chrome_148_windows();
+        assert!(base.validate().is_ok());
+
+        type Mutator = Box<dyn Fn(&mut StealthProfile)>;
+        let mut cases: Vec<(&str, Mutator)> = vec![
+            (
+                "UA version",
+                Box::new(|p: &mut StealthProfile| p.user_agent = "Nope/1".into()),
+            ),
+            (
+                "windows platform",
+                Box::new(|p: &mut StealthProfile| p.platform = "MacIntel".into()),
+            ),
+            (
+                "touch",
+                Box::new(|p: &mut StealthProfile| {
+                    p.max_touch_points = 5;
+                    p.pointer_type = "fine".into();
+                }),
+            ),
+            (
+                "nvidia vendor",
+                Box::new(|p: &mut StealthProfile| p.webgl_vendor = "Intel".into()),
+            ),
+            (
+                "apple vendor",
+                Box::new(|p: &mut StealthProfile| {
+                    p.webgl_vendor = "Google".into();
+                    p.webgl_renderer = "Apple M2".into();
+                }),
+            ),
+            (
+                "zero screen",
+                Box::new(|p: &mut StealthProfile| p.screen_width = 0),
+            ),
+            (
+                "inner width",
+                Box::new(|p: &mut StealthProfile| p.inner_width = p.screen_width + 1),
+            ),
+            (
+                "outer width",
+                Box::new(|p: &mut StealthProfile| p.outer_width = 1),
+            ),
+            ("cpu", Box::new(|p: &mut StealthProfile| p.cpu_cores = 0)),
+            (
+                "cpu high",
+                Box::new(|p: &mut StealthProfile| p.cpu_cores = 129),
+            ),
+            (
+                "memory",
+                Box::new(|p: &mut StealthProfile| p.device_memory = 0),
+            ),
+            (
+                "language",
+                Box::new(|p: &mut StealthProfile| p.language = "zz".into()),
+            ),
+            (
+                "cpu arch",
+                Box::new(|p: &mut StealthProfile| p.cpu_architecture = "mips".into()),
+            ),
+            (
+                "cpu bitness",
+                Box::new(|p: &mut StealthProfile| p.cpu_bitness = "16".into()),
+            ),
+            (
+                "wow64",
+                Box::new(|p: &mut StealthProfile| p.ua_wow64 = true),
+            ),
+            (
+                "linux platform version",
+                Box::new(|p: &mut StealthProfile| {
+                    p.os_name = "Linux".into();
+                    p.platform = "Linux x86_64".into();
+                    p.platform_version = "1.2.3".into();
+                }),
+            ),
+            (
+                "arm on windows",
+                Box::new(|p: &mut StealthProfile| p.cpu_architecture = "arm".into()),
+            ),
+            (
+                "model on desktop",
+                Box::new(|p: &mut StealthProfile| p.ua_model = "Pixel".into()),
+            ),
+            (
+                "audio rate",
+                Box::new(|p: &mut StealthProfile| p.audio_sample_rate = 12345),
+            ),
+        ];
+        for (name, mutate) in cases.drain(..) {
+            let mut p = base.clone();
+            mutate(&mut p);
+            assert!(p.validate().is_err(), "{name} should be invalid");
+        }
+
+        let mut mac = chrome_148_macos();
+        mac.platform = "Win32".into();
+        assert!(mac.validate().is_err());
+        let mut linux = chrome_148_linux();
+        linux.platform = "Win32".into();
+        assert!(linux.validate().is_err());
     }
 
     // ── Behavior tests ─────────────────────────────────────────────

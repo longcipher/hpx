@@ -248,6 +248,17 @@ mod tests {
     }
 
     #[test]
+    fn every_predefined_header_is_gettable_and_findable() {
+        for (index, field) in PREDEFINED_HEADERS.iter().enumerate() {
+            assert_eq!(StaticTable::get(index).expect("get"), field);
+            let found = StaticTable::find(field).expect("find");
+            assert_eq!(&PREDEFINED_HEADERS[found], field);
+            let name_index = StaticTable::find_name(&field.name).expect("find_name");
+            assert_eq!(PREDEFINED_HEADERS[name_index].name, field.name);
+        }
+    }
+
+    #[test]
     fn find() {
         assert_eq!(
             StaticTable::find(&HeaderField::new(":method", "GET")),

@@ -259,13 +259,15 @@ async fn handle_dl_command(
             max_connections,
             headers,
             proxy,
-            retry: _,
+            retry,
         } => {
-            let destination = output
-                .unwrap_or_else(|| url.split('/').next_back().unwrap_or("download").to_string());
+            let destination = output.unwrap_or_else(|| default_download_name(&url));
             let priority = parse_priority(&priority)?;
             let mut builder =
                 hpx_dl::DownloadRequest::builder(&url, &destination).priority(priority);
+            if let Some(retry) = retry {
+                builder = builder.retry_max_attempts(retry);
+            }
             if let Some(limit_str) = speed_limit {
                 let limit = cli::parse_speed_limit(&limit_str)?;
                 builder = builder.speed_limit(limit);
@@ -299,21 +301,7 @@ async fn handle_dl_command(
             // Display progress
             let is_terminal = crate::output::is_terminal();
             let mut display = crate::progress::ProgressDisplay::new(is_terminal);
-
-            // Wait until download completes or fails
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        let is_terminal_event = is_final_event(&event, id);
-                        display.handle_event(event);
-                        if is_terminal_event {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                }
-            }
+            wait_for_terminal(&engine, &mut rx, id, &mut display).await?;
         }
         cli::DlCommands::Pause { id } => {
             let download_id = id.parse::<uuid::Uuid>().map(hpx_dl::DownloadId::from)?;
@@ -322,8 +310,15 @@ async fn handle_dl_command(
         }
         cli::DlCommands::Resume { id } => {
             let download_id = id.parse::<uuid::Uuid>().map(hpx_dl::DownloadId::from)?;
+            // Subscribe before resuming so a fast terminal event cannot be
+            // missed, and wait for the terminal state instead of dropping the
+            // engine (which would abort the task and pause the download again).
+            let mut rx = engine.subscribe();
             engine.resume(download_id).await?;
             println!("Resumed {download_id}");
+            let is_terminal = crate::output::is_terminal();
+            let mut display = crate::progress::ProgressDisplay::new(is_terminal);
+            wait_for_terminal(&engine, &mut rx, download_id, &mut display).await?;
         }
         cli::DlCommands::Remove { id } => {
             let download_id = id.parse::<uuid::Uuid>().map(hpx_dl::DownloadId::from)?;
@@ -387,6 +382,65 @@ async fn handle_dl_command(
 /// The engine reports success with `Completed`, not with a `StateChanged`
 /// into `Completed`, so that variant must end the wait. Events of other
 /// downloads on the shared broadcast channel must not.
+async fn wait_for_terminal(
+    engine: &hpx_dl::DownloadEngine,
+    rx: &mut tokio::sync::broadcast::Receiver<hpx_dl::DownloadEvent>,
+    id: hpx_dl::DownloadId,
+    display: &mut crate::progress::ProgressDisplay,
+) -> eyre::Result<()> {
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                let final_event = is_final_event(&event, id);
+                let failed = matches!(
+                    &event,
+                    hpx_dl::DownloadEvent::Failed { id: event_id, .. } if *event_id == id
+                ) || matches!(
+                    &event,
+                    hpx_dl::DownloadEvent::StateChanged {
+                        id: event_id,
+                        state: hpx_dl::DownloadState::Failed,
+                    } if *event_id == id
+                );
+                display.handle_event(event);
+                if final_event {
+                    return if failed {
+                        Err(eyre::eyre!("download {id} failed"))
+                    } else {
+                        Ok(())
+                    };
+                }
+            }
+            // A closed broadcast channel means the engine is gone; reconcile
+            // against the persisted status instead of hanging forever.
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                return match engine.status(id).map(|status| status.state) {
+                    Ok(hpx_dl::DownloadState::Completed) => Ok(()),
+                    Ok(hpx_dl::DownloadState::Failed) => Err(eyre::eyre!("download {id} failed")),
+                    Ok(state) => Err(eyre::eyre!(
+                        "download {id} ended in unexpected state {state:?}"
+                    )),
+                    Err(error) => Err(eyre::eyre!("download {id}: {error}")),
+                };
+            }
+            // Lagged drops old events, which may have included the terminal
+            // event. Reconcile before waiting for another event.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::debug!(id = %id, skipped, "download event receiver lagged");
+                if let Ok(status) = engine.status(id) {
+                    match status.state {
+                        hpx_dl::DownloadState::Completed => return Ok(()),
+                        hpx_dl::DownloadState::Failed => {
+                            return Err(eyre::eyre!("download {id} failed"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn is_final_event(event: &hpx_dl::DownloadEvent, id: hpx_dl::DownloadId) -> bool {
     match event {
         hpx_dl::DownloadEvent::Completed { id: event_id }
@@ -397,6 +451,19 @@ fn is_final_event(event: &hpx_dl::DownloadEvent, id: hpx_dl::DownloadId) -> bool
         } => *event_id == id,
         _ => false,
     }
+}
+
+fn default_download_name(url: &str) -> String {
+    let parsed = url::Url::parse(url).ok();
+    let candidate = parsed
+        .as_ref()
+        .and_then(|url| url.path_segments())
+        .and_then(|mut segments| segments.next_back())
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string);
+    candidate
+        .or_else(|| parsed.and_then(|url| url.host_str().map(str::to_string)))
+        .unwrap_or_else(|| "download".to_string())
 }
 
 fn parse_priority(s: &str) -> eyre::Result<hpx_dl::DownloadPriority> {
@@ -470,5 +537,26 @@ mod tests {
             state: DownloadState::Paused,
         };
         assert!(!is_final_event(&paused, id));
+    }
+
+    #[test]
+    fn default_download_name_uses_the_path_segment() {
+        use super::default_download_name;
+        assert_eq!(
+            default_download_name("https://example.com/file.iso?token=secret"),
+            "file.iso"
+        );
+        assert_eq!(
+            default_download_name("https://example.com/dir/"),
+            "example.com"
+        );
+        assert_eq!(default_download_name("https://example.com"), "example.com");
+    }
+
+    #[test]
+    fn negative_speed_limit_is_rejected() {
+        use crate::cli::parse_speed_limit;
+        assert!(parse_speed_limit("-1MB/s").is_err());
+        assert!(parse_speed_limit("nanMB/s").is_err());
     }
 }

@@ -162,3 +162,80 @@ fn codec_table_full() {
     let mut dec_cur = Cursor::new(&mut dec_buf);
     encoder.on_decoder_recv(&mut dec_cur).unwrap();
 }
+
+#[test]
+fn trailer_field_section_uses_dynamic_table() {
+    let mut encoder = Encoder::default();
+    encoder.set_max_size(4096).unwrap();
+    encoder.set_max_blocked(100).unwrap();
+
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        "x-hpx-response-trailer",
+        http::HeaderValue::from_static("value"),
+    );
+    let header = crate::proto::headers::Header::trailer(trailers);
+
+    let mut block = Vec::new();
+    let mut enc_buf = Vec::new();
+    let (required, _) = encoder.encode(0, &mut block, &mut enc_buf, header).unwrap();
+    assert!(required > 0);
+    assert!(!enc_buf.is_empty());
+
+    let mut decoder = Decoder::default();
+    decoder.set_max_size(4096).unwrap();
+    decoder.set_max_blocked(100).unwrap();
+
+    let mut input = &block[..];
+    assert!(matches!(
+        decoder.decode_header(&mut input),
+        Err(DecoderError::MissingRefs(_))
+    ));
+
+    let mut ack = Vec::new();
+    decoder
+        .on_encoder_recv(&mut &enc_buf[..], &mut ack)
+        .unwrap();
+
+    let mut input = &block[..];
+    let decoded = decoder.decode_header(&mut input).unwrap();
+    assert_eq!(decoded.fields.len(), 1);
+    assert_eq!(&decoded.fields[0].name[..], b"x-hpx-response-trailer");
+    assert_eq!(&decoded.fields[0].value[..], b"value");
+}
+
+#[test]
+fn dynamic_table_round_trip_waits_for_encoder_instructions() {
+    let mut encoder = Encoder::default();
+    encoder.set_max_size(4096).unwrap();
+    encoder.set_max_blocked(100).unwrap();
+
+    let fields = vec![HeaderField::new("x-dynamic", "value")];
+    let mut block = Vec::new();
+    let mut enc_buf = Vec::new();
+    let (required, _) = encoder
+        .encode(0, &mut block, &mut enc_buf, fields.iter())
+        .unwrap();
+    assert!(required > 0);
+    assert!(!enc_buf.is_empty());
+
+    let mut decoder = Decoder::default();
+    decoder.set_max_size(4096).unwrap();
+    decoder.set_max_blocked(100).unwrap();
+
+    // The block references an entry the decoder has not seen yet.
+    let mut input = &block[..];
+    assert!(matches!(
+        decoder.decode_header(&mut input),
+        Err(DecoderError::MissingRefs(_))
+    ));
+
+    let mut ack = Vec::new();
+    decoder
+        .on_encoder_recv(&mut &enc_buf[..], &mut ack)
+        .unwrap();
+
+    let mut input = &block[..];
+    let decoded = decoder.decode_header(&mut input).unwrap();
+    assert_eq!(decoded.fields, fields);
+}

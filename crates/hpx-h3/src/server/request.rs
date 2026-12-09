@@ -1,6 +1,6 @@
 use std::{convert::TryFrom, sync::Arc};
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use http::{Request, StatusCode};
 use tokio::sync::mpsc::UnboundedSender;
 #[cfg(feature = "tracing")]
@@ -83,7 +83,7 @@ where
         mut self,
         frame: Result<Option<Frame<PayloadLen>>, FrameStreamError>,
     ) -> Result<ResolvedRequest<C, B>, StreamError> {
-        let mut encoded = match frame {
+        let encoded = match frame {
             Ok(Some(Frame::Headers(h))) => h,
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
@@ -124,22 +124,6 @@ where
             }
         };
 
-        let decoded = match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-            //# An HTTP/3 implementation MAY impose a limit on the maximum size of
-            //# the message header it will accept on an individual HTTP message.
-            Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => Err(cancel_size),
-            Ok(decoded) => Ok(decoded),
-            Err(_e) => {
-                return Err(
-                    self.handle_connection_error_on_stream(InternalConnectionError {
-                        code: Code::QPACK_DECOMPRESSION_FAILED,
-                        message: "Failed to decode headers".to_string(),
-                    }),
-                );
-            }
-        };
-
         let request_stream = RequestStream {
             request_end: Arc::new(RequestEnd {
                 request_end: self.request_end_send.clone(),
@@ -155,7 +139,7 @@ where
 
         Ok(ResolvedRequest::new(
             request_stream,
-            decoded,
+            encoded,
             self.max_field_section_size,
         ))
     }
@@ -167,8 +151,9 @@ where
     B: Buf,
 {
     request_stream: RequestStream<C::BidiStream, B>,
-    // Ok or `REQUEST_HEADER_FIELDS_TO_LARGE` which needs to be sent
-    decoded: Result<qpack::Decoded, u64>,
+    /// Encoded QPACK header block, decoded in `resolve` once the request
+    /// stream (and its stream id) is available.
+    encoded: Bytes,
     max_field_section_size: u64,
 }
 
@@ -179,12 +164,12 @@ where
 {
     pub const fn new(
         request_stream: RequestStream<C::BidiStream, B>,
-        decoded: Result<qpack::Decoded, u64>,
+        encoded: Bytes,
         max_field_section_size: u64,
     ) -> Self {
         Self {
             request_stream,
-            decoded,
+            encoded,
             max_field_section_size,
         }
     }
@@ -195,23 +180,68 @@ where
     pub async fn resolve(
         mut self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
-        let fields = match self.decoded {
-            Ok(v) => v.fields,
-            Err(cancel_size) => {
-                // Send and await the error response
-                self.request_stream
-                    .send_response(
-                        http::Response::builder()
-                            .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
-                            .body(())
-                            .expect("header too big response"),
-                    )
-                    .await?;
-
-                return Err(StreamError::HeaderTooBig {
-                    actual_size: cancel_size,
-                    max_size: self.max_field_section_size,
-                });
+        let stream_id = crate::proto::varint::VarInt::from(self.request_stream.id()).into_inner();
+        let mut epoch = self.request_stream.shared_state().qpack_epoch_rx.clone();
+        let fields = loop {
+            let result = {
+                let decoder = self
+                    .request_stream
+                    .shared_state()
+                    .qpack_decoder
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut block = &self.encoded[..];
+                decoder.decode_header_with_limit(&mut block, self.max_field_section_size)
+            };
+            match result {
+                Err(qpack::DecoderError::MissingRefs(_)) => {
+                    if self.request_stream.get_conn_error().is_some() {
+                        return Err(self.request_stream.handle_connection_error_on_stream(
+                            InternalConnectionError {
+                                code: Code::QPACK_DECOMPRESSION_FAILED,
+                                message: "connection closed while waiting for QPACK references"
+                                    .to_string(),
+                            },
+                        ));
+                    }
+                    if epoch.changed().await.is_err() {
+                        return Err(self.request_stream.handle_connection_error_on_stream(
+                            InternalConnectionError {
+                                code: Code::QPACK_DECOMPRESSION_FAILED,
+                                message: "QPACK encoder stream closed while waiting for references"
+                                    .to_string(),
+                            },
+                        ));
+                    }
+                }
+                Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
+                    self.request_stream
+                        .send_response(
+                            http::Response::builder()
+                                .status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+                                .body(())
+                                .expect("header too big response"),
+                        )
+                        .await?;
+                    return Err(StreamError::HeaderTooBig {
+                        actual_size: cancel_size,
+                        max_size: self.max_field_section_size,
+                    });
+                }
+                Ok(decoded) => {
+                    let mut ack = Vec::new();
+                    qpack::ack_header(stream_id, &mut ack);
+                    self.request_stream.shared_state().push_qpack_acks(&ack);
+                    break decoded.fields;
+                }
+                Err(_e) => {
+                    return Err(self.request_stream.handle_connection_error_on_stream(
+                        InternalConnectionError {
+                            code: Code::QPACK_DECOMPRESSION_FAILED,
+                            message: "Failed to decode headers".to_string(),
+                        },
+                    ));
+                }
             }
         };
 

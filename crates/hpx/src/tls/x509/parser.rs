@@ -194,3 +194,45 @@ where
 {
     certs.into_iter().filter_map(|res| res.ok())
 }
+
+#[cfg(all(test, feature = "boring-tls"))]
+mod tests {
+    use super::*;
+
+    const CA_PEM: &[u8] = include_bytes!("../../../tests/support/mtls/ca.crt");
+
+    #[test]
+    fn parses_certificates_into_a_store() {
+        parse_certs([CA_PEM], Certificate::from_pem).expect("store");
+        parse_certs(std::iter::empty::<&[u8]>(), Certificate::from_pem).expect("empty store");
+    }
+
+    #[test]
+    fn process_certs_returns_der_roots_and_handles_empty_input() {
+        let mut builder = StoreBuilder::new().expect("builder");
+        let roots = process_certs(std::iter::empty(), &mut builder).expect("empty");
+        assert!(roots.is_empty());
+
+        let mut builder = StoreBuilder::new().expect("builder");
+        let cert = Certificate::from_pem(CA_PEM).expect("cert");
+        let roots = process_certs(std::iter::once(cert), &mut builder).expect("certs");
+        assert_eq!(roots.len(), 1);
+        assert!(!roots[0].is_empty());
+    }
+
+    #[test]
+    fn filter_map_keeps_only_parseable_certs() {
+        let certs = filter_map_certs([
+            Certificate::from_pem(CA_PEM),
+            Certificate::from_pem(b"not a certificate"),
+        ]);
+        assert_eq!(certs.count(), 1);
+    }
+
+    #[test]
+    fn parse_certs_with_stack_parses_a_bundle() {
+        parse_certs_with_stack(CA_PEM, |pem| Ok(vec![Certificate::from_pem(pem)?])).expect("store");
+
+        parse_certs_with_stack(CA_PEM, |_| Ok(Vec::new())).expect("empty store");
+    }
+}

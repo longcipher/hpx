@@ -170,6 +170,7 @@ mod tests {
             speed_limit: None,
             mirrors: Vec::new(),
             proxy: None,
+            retry_max_attempts: None,
         }
     }
 

@@ -364,3 +364,17 @@ impl std::future::Future for UpgradeFut {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sec_websocket_protocol;
+
+    #[test]
+    fn sec_websocket_accept_matches_rfc6455_example() {
+        // RFC 6455 §1.3 worked example.
+        assert_eq!(
+            sec_websocket_protocol(b"dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+}

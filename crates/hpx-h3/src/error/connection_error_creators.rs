@@ -32,6 +32,9 @@ where
 
         let err = self.set_conn_error(error.into());
         let err = self.close_if_needed(err);
+        // Wake streams parked on missing QPACK references so they observe the
+        // error instead of waiting for an encoder update that can never arrive.
+        self.shared.notify_qpack_updated();
         // err might be a different error so match again
         self.convert_to_connection_error(err)
     }

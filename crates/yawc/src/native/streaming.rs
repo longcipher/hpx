@@ -270,7 +270,13 @@ where
                         | WebSocketError::CompressionNotSupported => CloseCode::Protocol,
                         _ => CloseCode::Error,
                     };
-                    self.emit_close(Frame::close(code, err.to_string()));
+                    // Keep the Close reason within the 125-byte control
+                    // frame payload (2 bytes code + at most 123 bytes text).
+                    let mut reason = err.to_string();
+                    while reason.len() > 123 {
+                        reason.pop();
+                    }
+                    self.emit_close(Frame::close(code, reason));
                     return Poll::Ready(Err(err));
                 }
                 Poll::Pending => {

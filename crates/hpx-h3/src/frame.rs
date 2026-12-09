@@ -38,6 +38,23 @@ impl<S, B> FrameStream<S, B> {
     pub fn into_inner(self) -> BufRecvStream<S, B> {
         self.stream
     }
+
+    /// QUIC stream id as a plain integer (for QPACK acknowledgements).
+    pub(crate) fn recv_id_u64(&self) -> u64
+    where
+        S: crate::quic::RecvStream,
+    {
+        self.stream.recv_id_u64()
+    }
+
+    /// QUIC send stream id as a plain integer (for QPACK encoding).
+    pub(crate) fn send_id_u64(&self) -> u64
+    where
+        S: crate::quic::SendStream<B>,
+        B: Buf,
+    {
+        crate::proto::varint::VarInt::from(self.stream.send_id()).into_inner()
+    }
 }
 
 impl<S, B> FrameStream<S, B>
@@ -286,6 +303,9 @@ impl FrameDecoder {
                     ));
                 }
                 Err(frame::FrameError::Malformed) => {
+                    return Err(FrameStreamError::Proto(FrameProtocolError::Malformed));
+                }
+                Err(frame::FrameError::FrameTooLarge { .. }) => {
                     return Err(FrameStreamError::Proto(FrameProtocolError::Malformed));
                 }
             }

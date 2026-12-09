@@ -12,6 +12,12 @@ use stream::WriteBuf;
 #[cfg(feature = "tracing")]
 use tracing::{instrument, warn};
 
+/// Upper bound for partially received QPACK encoder/decoder instructions.
+///
+/// The peer controls instruction lengths, so an unfinished instruction must
+/// not be allowed to grow these buffers without bound.
+const MAX_QPACK_INSTRUCTION_BUFFER: usize = 16 * 1024 * 1024;
+
 use crate::{
     config::Config,
     error::{
@@ -80,6 +86,10 @@ where
     control_send: C::SendStream,
     control_recv: Option<FrameStream<C::RecvStream, B>>,
     qpack_streams: QpackStreams<C, B>,
+    /// Partial QPACK encoder instructions read from the peer.
+    qpack_encoder_buf: BytesMut,
+    /// Partial QPACK decoder instructions read from the peer.
+    qpack_decoder_buf: BytesMut,
     /// Buffers incoming uni/recv streams which have yet to be claimed.
     ///
     /// This is opposed to discarding them by returning in `poll_accept_recv`, which may cause them to be missed by something else polling.
@@ -306,6 +316,8 @@ where
             control_send,
             control_recv: None,
             qpack_streams,
+            qpack_encoder_buf: BytesMut::new(),
+            qpack_decoder_buf: BytesMut::new(),
             handled_connection_error: None,
             pending_recv_streams: Vec::with_capacity(3),
             got_peer_settings: false,
@@ -501,12 +513,205 @@ where
 
                     stream.stop_sending(Code::H3_STREAM_CREATION_ERROR.value());
                 }
+                AcceptedRecvStream::Push(mut stream) => {
+                    // A conforming server must not push without a MAX_PUSH_ID.
+                    // Reject instead of retaining an unread stream forever.
+                    stream.stop_sending(Code::H3_ID_ERROR);
+                    return Err(self.handle_connection_error(InternalConnectionError::new(
+                        Code::H3_ID_ERROR,
+                        "received a push stream without advertising MAX_PUSH_ID".to_string(),
+                    )));
+                }
                 _ => (),
             };
         }
 
         // Remove all None values
         self.pending_recv_streams.retain(|s| s.is_some());
+
+        Ok(())
+    }
+
+    /// Poll the QPACK encoder/decoder streams and flush pending acks.
+    ///
+    /// The decoder stream writes are best-effort: QUIC buffers them and
+    /// `poll_ready` provides backpressure. Encoder instructions are applied to
+    /// the shared dynamic decoder immediately so blocked response streams can
+    /// make progress.
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    fn poll_qpack(&mut self, cx: &mut Context<'_>) -> Result<(), ConnectionError> {
+        // Flush decoder instructions (HeaderAck / InsertCountIncrement).
+        let acks = {
+            let mut pending = self
+                .shared
+                .qpack_acks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.is_empty() {
+                None
+            } else {
+                Some(Bytes::from(std::mem::take(&mut *pending)))
+            }
+        };
+        if let Some(acks) = acks {
+            if let Some(stream) = self.qpack_streams.decoder_send.as_mut() {
+                let mut send_error = None;
+                match stream.send_data(WriteBuf::from_raw(acks)) {
+                    Ok(()) => {
+                        let _ = stream.poll_ready(cx);
+                    }
+                    Err(error) => send_error = Some(error),
+                }
+                if let Some(error) = send_error {
+                    return Err(self.handle_connection_error(InternalConnectionError::new(
+                        Code::H3_INTERNAL_ERROR,
+                        format!("failed to write QPACK decoder instructions: {error}"),
+                    )));
+                }
+            } else {
+                self.shared.push_qpack_acks(&acks);
+            }
+        }
+
+        // Flush request encoder instructions to the encoder stream.
+        let encoder_out = {
+            let mut pending = self
+                .shared
+                .qpack_encoder_out
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.is_empty() {
+                None
+            } else {
+                Some(Bytes::from(std::mem::take(&mut *pending)))
+            }
+        };
+        if let Some(bytes) = encoder_out {
+            if let Some(stream) = self.qpack_streams.encoder_send.as_mut() {
+                let mut send_error = None;
+                match stream.send_data(WriteBuf::from_raw(bytes)) {
+                    Ok(()) => {
+                        let _ = stream.poll_ready(cx);
+                    }
+                    Err(error) => send_error = Some(error),
+                }
+                if let Some(error) = send_error {
+                    return Err(self.handle_connection_error(InternalConnectionError::new(
+                        Code::H3_INTERNAL_ERROR,
+                        format!("failed to write QPACK encoder instructions: {error}"),
+                    )));
+                }
+            } else {
+                self.shared.push_qpack_encoder_out(&bytes);
+            }
+        }
+
+        // Apply encoder instructions to the shared dynamic decoder.
+        if let Some(AcceptedRecvStream::Encoder(stream)) = self.qpack_streams.encoder_recv.as_mut()
+        {
+            match stream.poll_read(cx) {
+                Poll::Ready(Ok(eos)) => {
+                    while let Some(chunk) = stream.take_chunk(usize::MAX) {
+                        self.qpack_encoder_buf.extend_from_slice(&chunk);
+                    }
+                    if self.qpack_encoder_buf.len() > MAX_QPACK_INSTRUCTION_BUFFER {
+                        return Err(self.handle_connection_error(InternalConnectionError::new(
+                            Code::QPACK_DECOMPRESSION_FAILED,
+                            "QPACK encoder instructions exceeded the size limit".to_string(),
+                        )));
+                    }
+                    if !self.qpack_encoder_buf.is_empty() {
+                        let mut ack_buf = Vec::new();
+                        let result = {
+                            let mut decoder = self
+                                .shared
+                                .qpack_decoder
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            decoder.on_encoder_recv(&mut self.qpack_encoder_buf, &mut ack_buf)
+                        };
+                        match result {
+                            Ok(_) => {
+                                self.shared.push_qpack_acks(&ack_buf);
+                                self.shared.notify_qpack_updated();
+                            }
+                            Err(error) => {
+                                return Err(self.handle_connection_error(
+                                    InternalConnectionError::new(
+                                        Code::QPACK_DECOMPRESSION_FAILED,
+                                        format!(
+                                            "failed to read QPACK encoder instructions: {error}"
+                                        ),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    if eos {
+                        return Err(self.handle_connection_error(InternalConnectionError::new(
+                            Code::H3_CLOSED_CRITICAL_STREAM,
+                            "QPACK encoder stream closed".to_string(),
+                        )));
+                    }
+                }
+                Poll::Ready(Err(error)) => {
+                    return Err(self.handle_connection_error(InternalConnectionError::new(
+                        Code::H3_CLOSED_CRITICAL_STREAM,
+                        format!("QPACK encoder stream error: {error}"),
+                    )));
+                }
+                Poll::Pending => {}
+            }
+        }
+
+        // Apply the peer's decoder instructions to our request encoder.
+        if let Some(AcceptedRecvStream::Decoder(stream)) = self.qpack_streams.decoder_recv.as_mut()
+        {
+            match stream.poll_read(cx) {
+                Poll::Ready(Ok(eos)) => {
+                    while let Some(chunk) = stream.take_chunk(usize::MAX) {
+                        self.qpack_decoder_buf.extend_from_slice(&chunk);
+                    }
+                    if self.qpack_decoder_buf.len() > MAX_QPACK_INSTRUCTION_BUFFER {
+                        return Err(self.handle_connection_error(InternalConnectionError::new(
+                            Code::QPACK_DECOMPRESSION_FAILED,
+                            "QPACK decoder instructions exceeded the size limit".to_string(),
+                        )));
+                    }
+                    if !self.qpack_decoder_buf.is_empty() {
+                        let result = {
+                            let mut encoder = self
+                                .shared
+                                .qpack_encoder
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            encoder.on_decoder_recv(&mut self.qpack_decoder_buf)
+                        };
+                        if let Err(error) = result {
+                            return Err(self.handle_connection_error(
+                                InternalConnectionError::new(
+                                    Code::QPACK_DECOMPRESSION_FAILED,
+                                    format!("failed to read QPACK decoder instructions: {error}"),
+                                ),
+                            ));
+                        }
+                    }
+                    if eos {
+                        return Err(self.handle_connection_error(InternalConnectionError::new(
+                            Code::H3_CLOSED_CRITICAL_STREAM,
+                            "QPACK decoder stream closed".to_string(),
+                        )));
+                    }
+                }
+                Poll::Ready(Err(error)) => {
+                    return Err(self.handle_connection_error(InternalConnectionError::new(
+                        Code::H3_CLOSED_CRITICAL_STREAM,
+                        format!("QPACK decoder stream error: {error}"),
+                    )));
+                }
+                Poll::Pending => {}
+            }
+        }
 
         Ok(())
     }
@@ -519,6 +724,12 @@ where
     ) -> Poll<Result<Frame<PayloadLen>, ConnectionError>> {
         // check if a connection error occurred on a stream
         let _ = self.poll_connection_error(cx)?;
+
+        // QPACK streams are independent of the control stream; poll them on
+        // every driver wakeup.
+        if let Err(error) = self.poll_qpack(cx) {
+            return Poll::Ready(Err(error));
+        }
 
         let recv = {
             // TODO
@@ -827,6 +1038,14 @@ pub struct RequestStream<S, B> {
 }
 
 impl<S, B> RequestStream<S, B> {
+    /// QUIC stream id as a plain integer (for QPACK acknowledgements).
+    pub(crate) fn recv_id(&self) -> u64
+    where
+        S: quic::RecvStream,
+    {
+        self.stream.recv_id_u64()
+    }
+
     #[allow(missing_docs)]
     pub const fn new(
         stream: FrameStream<S, B>,
@@ -921,7 +1140,7 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<HeaderMap>, StreamError>> {
-        let mut trailers = if let Some(encoded) = self.trailers.take() {
+        let trailers = if let Some(encoded) = self.trailers.take() {
             encoded
         } else {
             match ready!(self.stream.poll_next(cx)) {
@@ -997,27 +1216,71 @@ where
             }
         }
 
-        let qpack::Decoded { fields, .. } =
-            match qpack::decode_stateless(&mut trailers, self.max_field_section_size) {
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-                //# An HTTP/3 implementation MAY impose a limit on the maximum size of
-                //# the message header it will accept on an individual HTTP message.
-                Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
-                    return Poll::Ready(Err(StreamError::HeaderTooBig {
-                        actual_size: cancel_size,
-                        max_size: self.max_field_section_size,
-                    }));
-                }
-                Ok(decoded) => decoded,
-                Err(_e) => {
-                    return Poll::Ready(Err(self.handle_connection_error_on_stream(
-                        InternalConnectionError {
-                            code: Code::QPACK_DECOMPRESSION_FAILED,
-                            message: "Failed to decode trailers".to_string(),
-                        },
-                    )));
-                }
-            };
+        // The stream is at EOF here, so a blocked block can only make
+        // progress through a QPACK encoder-instruction update.
+        if self.get_conn_error().is_some() {
+            return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                InternalConnectionError {
+                    code: Code::QPACK_DECOMPRESSION_FAILED,
+                    message: "connection closed while waiting for QPACK references".to_string(),
+                },
+            )));
+        }
+        self.conn_state.register_qpack_waker(cx.waker());
+        // Close the race with a connection error raised between the check
+        // above and the waker registration: the error path notifies waiters
+        // only after the waker is registered.
+        if self.get_conn_error().is_some() {
+            return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                InternalConnectionError {
+                    code: Code::QPACK_DECOMPRESSION_FAILED,
+                    message: "connection closed while waiting for QPACK references".to_string(),
+                },
+            )));
+        }
+        let stream_id = self.recv_id();
+        let decoded = {
+            let decoder = self
+                .conn_state
+                .qpack_decoder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut block = &trailers[..];
+            decoder.decode_header_with_limit(&mut block, self.max_field_section_size)
+        };
+        let fields = match decoded {
+            //= https://www.rfc-editor.org/rfc/rfc9204#section-2.1.2
+            //# If the decoder encounters a reference to a dynamic table entry
+            //# that has not yet been received, it MUST treat the field block
+            //# as blocked and wait.
+            Err(qpack::DecoderError::MissingRefs(_)) => {
+                self.trailers = Some(trailers);
+                return Poll::Pending;
+            }
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+            //# An HTTP/3 implementation MAY impose a limit on the maximum size of
+            //# the message header it will accept on an individual HTTP message.
+            Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
+                return Poll::Ready(Err(StreamError::HeaderTooBig {
+                    actual_size: cancel_size,
+                    max_size: self.max_field_section_size,
+                }));
+            }
+            Ok(decoded) => {
+                let mut ack = Vec::new();
+                qpack::ack_header(stream_id, &mut ack);
+                self.conn_state.push_qpack_acks(&ack);
+                decoded.fields
+            }
+            Err(_e) => {
+                return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                    InternalConnectionError {
+                        code: Code::QPACK_DECOMPRESSION_FAILED,
+                        message: "Failed to decode trailers".to_string(),
+                    },
+                )));
+            }
+        };
 
         Poll::Ready(Ok(Some(
             Header::try_from(fields)
@@ -1028,7 +1291,14 @@ where
                         reason: "malformed request".to_string(),
                     }
                 })?
-                .into_fields(),
+                .into_fields()
+                .map_err(|_e| {
+                    self.stop_sending(Code::H3_MESSAGE_ERROR);
+                    StreamError::StreamError {
+                        code: Code::H3_MESSAGE_ERROR,
+                        reason: "malformed trailers".to_string(),
+                    }
+                })?,
         )))
     }
 
@@ -1063,14 +1333,33 @@ where
         //# Characters in field names MUST be
         //# converted to lowercase prior to their encoding.
         let mut block = BytesMut::with_capacity(256);
-
-        let mem_size =
-            qpack::encode_stateless(&mut block, Header::trailer(trailers)).map_err(|_e| {
-                self.handle_connection_error_on_stream(InternalConnectionError {
-                    code: Code::H3_INTERNAL_ERROR,
-                    message: "Failed to encode trailers".to_string(),
-                })
-            })?;
+        let mut encoder_out = BytesMut::new();
+        let stream_id = self.stream.send_id_u64();
+        let encoded = {
+            let mut encoder = self
+                .conn_state
+                .qpack_encoder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            encoder.encode(
+                stream_id,
+                &mut block,
+                &mut encoder_out,
+                Header::trailer(trailers),
+            )
+        };
+        let mem_size = match encoded {
+            Ok((_, mem_size)) => mem_size,
+            Err(_e) => {
+                return Err(
+                    self.handle_connection_error_on_stream(InternalConnectionError {
+                        code: Code::H3_INTERNAL_ERROR,
+                        message: "Failed to encode trailers".to_string(),
+                    }),
+                );
+            }
+        };
+        self.conn_state.push_qpack_encoder_out(&encoder_out);
 
         let max_mem_size = self.settings().max_field_section_size;
 
@@ -1156,5 +1445,1006 @@ where
                 send_grease_frame: self.send_grease_frame,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod mock_tests {
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+        task::{Context, Poll, Waker},
+    };
+
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        config::Config,
+        proto::coding::Encode,
+        quic::{
+            BidiStream, ConnectionErrorIncoming, Is0rtt, OpenStreams, StreamErrorIncoming, StreamId,
+        },
+        shared_state::SharedState,
+        stream::WriteBuf,
+    };
+
+    type SentFrames = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+
+    #[derive(Clone, Default)]
+    struct Sent(SentFrames);
+
+    struct MockSend {
+        id: u64,
+        sent: Sent,
+        fail: bool,
+    }
+
+    impl SendStream<Bytes> for MockSend {
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn send_data<T: Into<WriteBuf<Bytes>>>(
+            &mut self,
+            data: T,
+        ) -> Result<(), StreamErrorIncoming> {
+            if self.fail {
+                return Err(StreamErrorIncoming::StreamTerminated { error_code: 9 });
+            }
+            let mut data = data.into();
+            let mut bytes = Vec::new();
+            while data.has_remaining() {
+                let chunk = data.chunk().to_vec();
+                bytes.extend_from_slice(&chunk);
+                data.advance(chunk.len());
+            }
+            self.sent.0.lock().expect("sent").push((self.id, bytes));
+            Ok(())
+        }
+
+        fn poll_finish(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn reset(&mut self, _reset_code: u64) {}
+
+        fn send_id(&self) -> StreamId {
+            StreamId::from(VarInt::from(self.id as u32))
+        }
+    }
+
+    struct MockRecv {
+        id: u64,
+        chunks: VecDeque<Result<Option<Bytes>, StreamErrorIncoming>>,
+    }
+
+    impl RecvStream for MockRecv {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            Poll::Ready(self.chunks.pop_front().unwrap_or(Ok(None)))
+        }
+
+        fn stop_sending(&mut self, _error_code: u64) {}
+
+        fn recv_id(&self) -> StreamId {
+            StreamId::from(VarInt::from(self.id as u32))
+        }
+    }
+
+    impl Is0rtt for MockRecv {
+        fn is_0rtt(&self) -> bool {
+            false
+        }
+    }
+
+    struct MockBidi {
+        send: MockSend,
+        recv: MockRecv,
+    }
+
+    impl SendStream<Bytes> for MockBidi {
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.send.poll_ready(cx)
+        }
+        fn send_data<T: Into<WriteBuf<Bytes>>>(
+            &mut self,
+            data: T,
+        ) -> Result<(), StreamErrorIncoming> {
+            self.send.send_data(data)
+        }
+        fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.send.poll_finish(cx)
+        }
+        fn reset(&mut self, reset_code: u64) {
+            self.send.reset(reset_code)
+        }
+        fn send_id(&self) -> StreamId {
+            self.send.send_id()
+        }
+    }
+
+    impl RecvStream for MockBidi {
+        type Buf = Bytes;
+        fn poll_data(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            self.recv.poll_data(cx)
+        }
+        fn stop_sending(&mut self, error_code: u64) {
+            self.recv.stop_sending(error_code)
+        }
+        fn recv_id(&self) -> StreamId {
+            self.recv.recv_id()
+        }
+    }
+
+    impl BidiStream<Bytes> for MockBidi {
+        type SendStream = MockSend;
+        type RecvStream = MockRecv;
+        fn split(self) -> (Self::SendStream, Self::RecvStream) {
+            (self.send, self.recv)
+        }
+    }
+
+    type OpenQueue = Arc<Mutex<VecDeque<Result<u64, StreamErrorIncoming>>>>;
+
+    #[derive(Clone)]
+    struct MockOpener {
+        open_send: OpenQueue,
+        open_bidi: OpenQueue,
+        sent: Sent,
+        closed: SentFrames,
+    }
+
+    impl MockOpener {
+        fn new() -> Self {
+            Self {
+                open_send: Arc::new(Mutex::new(VecDeque::new())),
+                open_bidi: Arc::new(Mutex::new(VecDeque::new())),
+                sent: Sent::default(),
+                closed: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl OpenStreams<Bytes> for MockOpener {
+        type SendStream = MockSend;
+        type BidiStream = MockBidi;
+
+        fn poll_open_bidi(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+            let next = self.open_bidi.lock().expect("open bidi").pop_front();
+            match next {
+                Some(Ok(id)) => Poll::Ready(Ok(MockBidi {
+                    send: MockSend {
+                        id,
+                        sent: self.sent.clone(),
+                        fail: false,
+                    },
+                    recv: MockRecv {
+                        id,
+                        chunks: VecDeque::new(),
+                    },
+                })),
+                Some(Err(error)) => Poll::Ready(Err(error)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_open_send(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+            let next = self.open_send.lock().expect("open send").pop_front();
+            match next {
+                Some(Ok(id)) => Poll::Ready(Ok(MockSend {
+                    id,
+                    sent: self.sent.clone(),
+                    fail: false,
+                })),
+                Some(Err(error)) => Poll::Ready(Err(error)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn close(&mut self, code: crate::error::Code, reason: &[u8]) {
+            self.closed
+                .lock()
+                .expect("closed")
+                .push((code.value(), reason.to_vec()));
+        }
+    }
+
+    struct MockConn {
+        opener: MockOpener,
+        accept_recv: Arc<Mutex<VecDeque<Result<Bytes, ConnectionErrorIncoming>>>>,
+        accept_bidi: Arc<Mutex<VecDeque<Result<u64, ConnectionErrorIncoming>>>>,
+    }
+
+    impl MockConn {
+        fn new(send_ids: &[u64]) -> Self {
+            let opener = MockOpener::new();
+            for id in send_ids {
+                opener.open_send.lock().expect("open").push_back(Ok(*id));
+            }
+            Self {
+                opener,
+                accept_recv: Arc::new(Mutex::new(VecDeque::new())),
+                accept_bidi: Arc::new(Mutex::new(VecDeque::new())),
+            }
+        }
+
+        fn queue_uni(&self, bytes: &'static [u8]) {
+            self.accept_recv
+                .lock()
+                .expect("accept")
+                .push_back(Ok(Bytes::from_static(bytes)));
+        }
+    }
+
+    impl OpenStreams<Bytes> for MockConn {
+        type SendStream = MockSend;
+        type BidiStream = MockBidi;
+
+        fn poll_open_bidi(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+            self.opener.poll_open_bidi(cx)
+        }
+
+        fn poll_open_send(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+            self.opener.poll_open_send(cx)
+        }
+
+        fn close(&mut self, code: crate::error::Code, reason: &[u8]) {
+            self.opener.close(code, reason)
+        }
+    }
+
+    impl super::quic::Connection<Bytes> for MockConn {
+        type RecvStream = MockRecv;
+        type OpenStreams = MockOpener;
+
+        fn poll_accept_recv(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
+            match self.accept_recv.lock().expect("accept").pop_front() {
+                Some(Ok(bytes)) if bytes.is_empty() => Poll::Ready(Ok(MockRecv {
+                    id: 9,
+                    chunks: VecDeque::from([Ok(None)]),
+                })),
+                Some(Ok(bytes)) => Poll::Ready(Ok(MockRecv {
+                    id: 9,
+                    chunks: VecDeque::from([Ok(Some(bytes)), Ok(None)]),
+                })),
+                Some(Err(error)) => Poll::Ready(Err(error)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_accept_bidi(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
+            match self.accept_bidi.lock().expect("accept bidi").pop_front() {
+                Some(Ok(id)) => Poll::Ready(Ok(MockBidi {
+                    send: MockSend {
+                        id,
+                        sent: self.opener.sent.clone(),
+                        fail: false,
+                    },
+                    recv: MockRecv {
+                        id,
+                        chunks: VecDeque::new(),
+                    },
+                })),
+                Some(Err(error)) => Poll::Ready(Err(error)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn opener(&self) -> Self::OpenStreams {
+            self.opener.clone()
+        }
+    }
+
+    async fn make_conn(conn: MockConn) -> ConnectionInner<MockConn, Bytes> {
+        ConnectionInner::new(conn, Arc::new(SharedState::default()), Config::default())
+            .await
+            .expect("connection")
+    }
+
+    fn ctx() -> Context<'static> {
+        Context::from_waker(Waker::noop())
+    }
+
+    #[tokio::test]
+    async fn accept_recv_classifies_streams_and_duplicates() {
+        let conn = MockConn::new(&[1, 2, 3]);
+        conn.queue_uni(&[0x00]);
+        conn.queue_uni(&[0x02]);
+        conn.queue_uni(&[0x03]);
+        conn.queue_uni(&[0x21]);
+        let mut inner = make_conn(conn).await;
+        let mut cx = ctx();
+        inner.poll_accept_recv(&mut cx).expect("accept");
+        assert!(inner.control_recv.is_some());
+        assert!(matches!(
+            inner.qpack_streams.encoder_recv,
+            Some(AcceptedRecvStream::Encoder(_))
+        ));
+        assert!(matches!(
+            inner.qpack_streams.decoder_recv,
+            Some(AcceptedRecvStream::Decoder(_))
+        ));
+
+        // A duplicate control stream is a connection error.
+        inner.conn.queue_uni(&[0x00]);
+        assert!(inner.poll_accept_recv(&mut cx).is_err());
+
+        // PUSH without MAX_PUSH_ID is H3_ID_ERROR.
+        let conn = MockConn::new(&[1, 2, 3]);
+        conn.queue_uni(&[0x01, 0x05]);
+        let mut inner = make_conn(conn).await;
+        assert!(inner.poll_accept_recv(&mut cx).is_err());
+
+        // A stream that ends before its type is ignored.
+        let conn = MockConn::new(&[1, 2, 3]);
+        conn.accept_recv
+            .lock()
+            .expect("accept")
+            .push_back(Ok(Bytes::new()));
+        let mut inner = make_conn(conn).await;
+        inner.poll_accept_recv(&mut cx).expect("ignored");
+
+        // A transport error is propagated.
+        let conn = MockConn::new(&[1, 2, 3]);
+        conn.accept_recv
+            .lock()
+            .expect("accept")
+            .push_back(Err(ConnectionErrorIncoming::Timeout));
+        let mut inner = make_conn(conn).await;
+        assert!(inner.poll_accept_recv(&mut cx).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_control_frames() {
+        let conn = MockConn::new(&[1, 2, 3]);
+        let mut inner = make_conn(conn).await;
+        let sent = inner.conn.opener.sent.clone();
+        inner.send_control_stream_headers().await.expect("settings");
+        assert!(!sent.0.lock().expect("sent").is_empty());
+
+        // Queue a SETTINGS frame on the control stream.
+        let mut payload = Vec::new();
+        Frame::<Bytes>::Settings(crate::proto::frame::Settings::default()).encode(&mut payload);
+        // Build a control stream from scratch: type 0x00 then the frame.
+        let mut bytes = vec![0x00];
+        bytes.extend_from_slice(&payload);
+        let conn = MockConn::new(&[1, 2, 3]);
+        conn.queue_uni(Box::leak(bytes.into_boxed_slice()));
+        let mut inner2 = make_conn(conn).await;
+        let mut cx = ctx();
+        inner2.poll_accept_recv(&mut cx).expect("control");
+        let _ = inner2.poll_control(&mut cx);
+
+        let _ = inner.shutdown(&mut None, VarInt::from(1u32)).await;
+    }
+    fn mock_bidi(id: u64, chunks: Vec<Result<Option<Bytes>, StreamErrorIncoming>>) -> MockBidi {
+        MockBidi {
+            send: MockSend {
+                id,
+                sent: Sent::default(),
+                fail: false,
+            },
+            recv: MockRecv {
+                id,
+                chunks: chunks.into_iter().collect(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn request_stream_sends_data_and_trailers() {
+        let shared = Arc::new(SharedState::default());
+        {
+            let mut encoder = shared.qpack_encoder.lock().expect("encoder");
+            encoder.set_max_size(4096).expect("size");
+            encoder.set_max_blocked(100).expect("blocked");
+        }
+        let bidi = mock_bidi(1, Vec::new());
+        let sent = bidi.send.sent.clone();
+        let fs = FrameStream::<_, Bytes>::new(BufRecvStream::new(bidi));
+        let mut stream = RequestStream::new(fs, 1024, shared.clone(), false);
+
+        stream
+            .send_data(Bytes::from_static(b"hi"))
+            .await
+            .expect("data");
+        {
+            let frames = sent.0.lock().expect("sent");
+            let captured = frames.first().expect("frame");
+            assert_eq!(captured.1, b"\x00\x02hi");
+        }
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-trailer", http::HeaderValue::from_static("1"));
+        stream.send_trailers(trailers).await.expect("trailers");
+        assert!(!shared.qpack_encoder_out.lock().expect("qpack").is_empty());
+
+        stream.finish().await.expect("finish");
+    }
+
+    #[tokio::test]
+    async fn request_stream_reads_body_frames() {
+        let shared = Arc::new(SharedState::default());
+        let bidi = mock_bidi(
+            1,
+            vec![Ok(Some(Bytes::from_static(b"\x00\x02hi"))), Ok(None)],
+        );
+        let fs = FrameStream::<_, Bytes>::new(BufRecvStream::new(bidi));
+        let mut stream = RequestStream::new(fs, 1024, shared, false);
+        let mut cx = ctx();
+        let frame = stream.poll_recv_data(&mut cx);
+        let Poll::Ready(Ok(Some(mut data))) = frame else {
+            panic!("expected data frame");
+        };
+        assert_eq!(data.copy_to_bytes(2), Bytes::from_static(b"hi"));
+        assert!(matches!(
+            stream.poll_recv_data(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+    }
+
+    #[tokio::test]
+    async fn poll_qpack_flushes_acks_and_instructions() {
+        let conn = MockConn::new(&[1, 2, 3]);
+        let mut inner = make_conn(conn).await;
+        let sent = inner.conn.opener.sent.clone();
+
+        inner.shared.push_qpack_acks(b"ack");
+        inner.shared.push_qpack_encoder_out(b"inst");
+        inner.qpack_streams.decoder_send = Some(MockSend {
+            id: 10,
+            sent: sent.clone(),
+            fail: false,
+        });
+        inner.qpack_streams.encoder_send = Some(MockSend {
+            id: 11,
+            sent: sent.clone(),
+            fail: false,
+        });
+        let mut cx = ctx();
+        inner.poll_qpack(&mut cx).expect("qpack");
+        let frames = sent.0.lock().expect("sent");
+        assert!(
+            frames
+                .iter()
+                .any(|(id, bytes)| *id == 10 && bytes == b"ack")
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|(id, bytes)| *id == 11 && bytes == b"inst")
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_qpack_applies_encoder_and_decoder_instructions() {
+        let conn = MockConn::new(&[1, 2, 3]);
+        let mut inner = make_conn(conn).await;
+        let mut encoder = qpack::Encoder::default();
+        encoder.set_max_size(4096).expect("size");
+        encoder.set_max_blocked(100).expect("blocked");
+        let mut block = BytesMut::new();
+        let mut enc_buf = BytesMut::new();
+        encoder
+            .encode(
+                2,
+                &mut block,
+                &mut enc_buf,
+                [qpack::HeaderField::new("x-dyn", "value")],
+            )
+            .expect("encode");
+        assert!(
+            !enc_buf.is_empty(),
+            "encoder instructions must not be empty"
+        );
+        assert!(!block.is_empty(), "header block must not be empty");
+        inner.qpack_streams.encoder_recv =
+            Some(AcceptedRecvStream::Encoder(BufRecvStream::new(MockRecv {
+                id: 12,
+                chunks: VecDeque::from([Ok(Some(enc_buf.freeze())), Ok(None)]),
+            })));
+        // A Stream Cancellation instruction for an untracked stream is
+        // accepted (the encoder ignores the untrack failure).
+        inner.qpack_streams.decoder_recv =
+            Some(AcceptedRecvStream::Decoder(BufRecvStream::new(MockRecv {
+                id: 13,
+                chunks: VecDeque::from([Ok(Some(Bytes::from_static(b"\x41"))), Ok(None)]),
+            })));
+        let mut cx = ctx();
+        inner.poll_qpack(&mut cx).expect("qpack");
+    }
+
+    fn control_stream_bytes(frames: &[Frame<Bytes>]) -> &'static [u8] {
+        let mut bytes = vec![0x00];
+        for frame in frames {
+            frame.encode(&mut bytes);
+        }
+        Box::leak(bytes.into_boxed_slice())
+    }
+
+    #[tokio::test]
+    async fn control_stream_requires_settings_first() {
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(control_stream_bytes(&[Frame::Data(Bytes::from_static(
+            b"x",
+        ))]));
+        let mut inner = make_conn(conn).await;
+        let mut cx = ctx();
+        inner.poll_accept_recv(&mut cx).expect("control");
+        let poll = inner.poll_control(&mut cx);
+        match poll {
+            Poll::Ready(Err(error)) => {
+                assert!(
+                    format!("{error:?}").contains("H3_MISSING_SETTINGS"),
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected missing settings, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn control_stream_rejects_second_settings() {
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(control_stream_bytes(&[
+            Frame::Settings(frame::Settings::default()),
+            Frame::Settings(frame::Settings::default()),
+        ]));
+        let mut inner = make_conn(conn).await;
+        let mut cx = ctx();
+        inner.poll_accept_recv(&mut cx).expect("control");
+        assert!(matches!(
+            inner.poll_control(&mut cx),
+            Poll::Ready(Ok(Frame::Settings(_)))
+        ));
+        match inner.poll_control(&mut cx) {
+            Poll::Ready(Err(error)) => {
+                assert!(
+                    format!("{error:?}").contains("H3_FRAME_UNEXPECTED"),
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected frame unexpected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn control_stream_accepts_goaway_and_rejects_data_after_settings() {
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(control_stream_bytes(&[
+            Frame::Settings(frame::Settings::default()),
+            Frame::Goaway(VarInt::from(1u32)),
+        ]));
+        let mut inner = make_conn(conn).await;
+        let mut cx = ctx();
+        inner.poll_accept_recv(&mut cx).expect("control");
+        match inner.poll_control(&mut cx) {
+            Poll::Ready(Ok(Frame::Settings(_))) => {}
+            other => panic!("expected settings, got {other:?}"),
+        }
+        match inner.poll_control(&mut cx) {
+            Poll::Ready(Ok(Frame::Goaway(id))) => assert_eq!(id, VarInt::from(1u32)),
+            other => panic!("expected goaway, got {other:?}"),
+        }
+
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(control_stream_bytes(&[
+            Frame::Settings(frame::Settings::default()),
+            Frame::Data(Bytes::from_static(b"x")),
+        ]));
+        let mut inner = make_conn(conn).await;
+        inner.poll_accept_recv(&mut cx).expect("control");
+        assert!(matches!(
+            inner.poll_control(&mut cx),
+            Poll::Ready(Ok(Frame::Settings(_)))
+        ));
+        match inner.poll_control(&mut cx) {
+            Poll::Ready(Err(error)) => {
+                assert!(
+                    format!("{error:?}").contains("H3_FRAME_UNEXPECTED"),
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected frame unexpected, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn control_stream_eof_and_reset_are_critical_stream_errors() {
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(&[0x00]);
+        let mut inner = make_conn(conn).await;
+        let mut cx = ctx();
+        inner.poll_accept_recv(&mut cx).expect("control");
+        match inner.poll_control(&mut cx) {
+            Poll::Ready(Err(error)) => {
+                assert!(
+                    format!("{error:?}").contains("H3_CLOSED_CRITICAL_STREAM"),
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected closed critical stream, got {other:?}"),
+        }
+
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(&[0x00]);
+        let mut inner = make_conn(conn).await;
+        inner.poll_accept_recv(&mut cx).expect("control");
+        inner.control_recv = Some(FrameStream::<_, Bytes>::new(BufRecvStream::new(MockRecv {
+            id: 9,
+            chunks: VecDeque::from([
+                Err(StreamErrorIncoming::StreamTerminated { error_code: 7u64 }),
+                Ok(None),
+            ]),
+        })));
+        match inner.poll_control(&mut cx) {
+            Poll::Ready(Err(error)) => {
+                assert!(
+                    format!("{error:?}").contains("H3_CLOSED_CRITICAL_STREAM"),
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected closed critical stream, got {other:?}"),
+        }
+
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(&[0x00]);
+        let mut inner = make_conn(conn).await;
+        inner.poll_accept_recv(&mut cx).expect("control");
+        inner.control_recv = Some(FrameStream::<_, Bytes>::new(BufRecvStream::new(MockRecv {
+            id: 9,
+            chunks: VecDeque::from([
+                Err(StreamErrorIncoming::Unknown(Box::new(
+                    std::io::Error::other("boom"),
+                ))),
+                Ok(None),
+            ]),
+        })));
+        match inner.poll_control(&mut cx) {
+            Poll::Ready(Err(error)) => {
+                assert!(
+                    format!("{error:?}").contains("H3_CLOSED_CRITICAL_STREAM"),
+                    "{error:?}"
+                );
+            }
+            other => panic!("expected closed critical stream, got {other:?}"),
+        }
+
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.queue_uni(&[0x00]);
+        let mut inner = make_conn(conn).await;
+        inner.poll_accept_recv(&mut cx).expect("control");
+        inner.control_recv = Some(FrameStream::<_, Bytes>::new(BufRecvStream::new(MockRecv {
+            id: 9,
+            chunks: VecDeque::from([
+                Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                    connection_error: ConnectionErrorIncoming::Timeout,
+                }),
+                Ok(None),
+            ]),
+        })));
+        assert!(matches!(inner.poll_control(&mut cx), Poll::Ready(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn process_goaway_requires_monotonic_ids() {
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3, 4, 5, 6])).await;
+        let mut closing: Option<VarInt> = None;
+        inner
+            .process_goaway(&mut closing, VarInt::from(10u32))
+            .expect("first");
+        assert_eq!(closing, Some(VarInt::from(10u32)));
+        inner
+            .process_goaway(&mut closing, VarInt::from(5u32))
+            .expect("lower");
+        assert_eq!(closing, Some(VarInt::from(5u32)));
+        match inner.process_goaway(&mut closing, VarInt::from(9u32)) {
+            Err(error) => assert!(format!("{error:?}").contains("H3_ID_ERROR"), "{error:?}"),
+            Ok(()) => panic!("larger id must fail"),
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_accept_bi_returns_streams_and_errors() {
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.accept_bidi.lock().expect("accept").push_back(Ok(5));
+        let mut inner = make_conn(conn).await;
+        let mut cx = ctx();
+        match inner.poll_accept_bi(&mut cx) {
+            Poll::Ready(Ok(stream)) => assert_eq!(stream.send_id().into_inner(), 5),
+            _ => panic!("expected bidi stream"),
+        }
+        assert!(matches!(inner.poll_accept_bi(&mut cx), Poll::Pending));
+
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        conn.accept_bidi
+            .lock()
+            .expect("accept")
+            .push_back(Err(ConnectionErrorIncoming::Timeout));
+        let mut inner = make_conn(conn).await;
+        assert!(matches!(inner.poll_accept_bi(&mut cx), Poll::Ready(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn shutdown_only_sends_decreasing_goaway_ids() {
+        let conn = MockConn::new(&[1, 2, 3, 4, 5, 6]);
+        let mut inner = make_conn(conn).await;
+        let sent = inner.conn.opener.sent.clone();
+        let mut closing: Option<VarInt> = None;
+
+        inner
+            .shutdown(&mut closing, VarInt::from(10u32))
+            .await
+            .expect("first");
+        assert_eq!(closing, Some(VarInt::from(10u32)));
+        let after_first = sent.0.lock().expect("sent").len();
+        assert!(after_first > 0);
+
+        inner
+            .shutdown(&mut closing, VarInt::from(20u32))
+            .await
+            .expect("larger is a no-op");
+        assert_eq!(sent.0.lock().expect("sent").len(), after_first);
+
+        inner
+            .shutdown(&mut closing, VarInt::from(5u32))
+            .await
+            .expect("lower");
+        assert_eq!(closing, Some(VarInt::from(5u32)));
+        assert!(sent.0.lock().expect("sent").len() > after_first);
+    }
+
+    fn failing_send(id: u64) -> MockSend {
+        MockSend {
+            id,
+            sent: Sent::default(),
+            fail: true,
+        }
+    }
+
+    fn recv_stream(id: u64, chunks: Vec<Result<Option<Bytes>, StreamErrorIncoming>>) -> MockRecv {
+        MockRecv {
+            id,
+            chunks: chunks.into_iter().collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_qpack_reports_write_errors() {
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3])).await;
+        let mut cx = ctx();
+
+        inner.shared.push_qpack_acks(b"ack");
+        inner.qpack_streams.decoder_send = Some(failing_send(30));
+        let error = inner.poll_qpack(&mut cx).expect_err("decoder write error");
+        assert!(
+            format!("{error:?}").contains("H3_INTERNAL_ERROR"),
+            "{error:?}"
+        );
+
+        inner.shared.push_qpack_encoder_out(b"out");
+        inner.qpack_streams.encoder_send = Some(failing_send(31));
+        let error = inner.poll_qpack(&mut cx).expect_err("encoder write error");
+        assert!(
+            format!("{error:?}").contains("H3_INTERNAL_ERROR"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_qpack_rejects_oversized_instruction_buffers() {
+        let mut cx = ctx();
+
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3])).await;
+        inner.qpack_encoder_buf = BytesMut::zeroed(MAX_QPACK_INSTRUCTION_BUFFER + 1);
+        inner.qpack_streams.encoder_recv = Some(AcceptedRecvStream::Encoder(BufRecvStream::new(
+            recv_stream(40, vec![Ok(Some(Bytes::from_static(b"x"))), Ok(None)]),
+        )));
+        let error = inner
+            .poll_qpack(&mut cx)
+            .expect_err("oversized encoder instructions");
+        assert!(
+            format!("{error:?}").contains("QPACK_DECOMPRESSION_FAILED"),
+            "{error:?}"
+        );
+
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3])).await;
+        inner.qpack_decoder_buf = BytesMut::zeroed(MAX_QPACK_INSTRUCTION_BUFFER + 1);
+        inner.qpack_streams.decoder_recv = Some(AcceptedRecvStream::Decoder(BufRecvStream::new(
+            recv_stream(41, vec![Ok(Some(Bytes::from_static(b"x"))), Ok(None)]),
+        )));
+        let error = inner
+            .poll_qpack(&mut cx)
+            .expect_err("oversized decoder instructions");
+        assert!(
+            format!("{error:?}").contains("QPACK_DECOMPRESSION_FAILED"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_qpack_closes_on_encoder_and_decoder_stream_end() {
+        let mut cx = ctx();
+
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3])).await;
+        inner.qpack_streams.encoder_recv = Some(AcceptedRecvStream::Encoder(BufRecvStream::new(
+            recv_stream(20, vec![Ok(None)]),
+        )));
+        let error = inner.poll_qpack(&mut cx).expect_err("encoder eof");
+        assert!(
+            format!("{error:?}").contains("H3_CLOSED_CRITICAL_STREAM"),
+            "{error:?}"
+        );
+
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3])).await;
+        inner.qpack_streams.encoder_recv = Some(AcceptedRecvStream::Encoder(BufRecvStream::new(
+            recv_stream(
+                21,
+                vec![Err(StreamErrorIncoming::StreamTerminated { error_code: 3 })],
+            ),
+        )));
+        assert!(inner.poll_qpack(&mut cx).is_err());
+
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3])).await;
+        inner.qpack_streams.decoder_recv = Some(AcceptedRecvStream::Decoder(BufRecvStream::new(
+            recv_stream(22, vec![Ok(None)]),
+        )));
+        let error = inner.poll_qpack(&mut cx).expect_err("decoder eof");
+        assert!(
+            format!("{error:?}").contains("H3_CLOSED_CRITICAL_STREAM"),
+            "{error:?}"
+        );
+
+        let mut inner = make_conn(MockConn::new(&[1, 2, 3])).await;
+        inner.qpack_streams.decoder_recv = Some(AcceptedRecvStream::Decoder(BufRecvStream::new(
+            recv_stream(
+                23,
+                vec![Err(StreamErrorIncoming::StreamTerminated { error_code: 4 })],
+            ),
+        )));
+        assert!(inner.poll_qpack(&mut cx).is_err());
+    }
+
+    #[tokio::test]
+    async fn request_stream_rejects_unexpected_frames() {
+        let mut bytes = Vec::new();
+        Frame::<Bytes>::Settings(frame::Settings::default()).encode(&mut bytes);
+        let shared = Arc::new(SharedState::default());
+        let bidi = mock_bidi(1, vec![Ok(Some(Bytes::from(bytes.clone()))), Ok(None)]);
+        let fs = FrameStream::<_, Bytes>::new(BufRecvStream::new(bidi));
+        let mut stream = RequestStream::new(fs, 1024, shared.clone(), false);
+        let mut cx = ctx();
+        assert!(matches!(
+            stream.poll_recv_data(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+
+        let bidi = mock_bidi(2, vec![Ok(Some(Bytes::from(bytes))), Ok(None)]);
+        let fs = FrameStream::<_, Bytes>::new(BufRecvStream::new(bidi));
+        let mut stream = RequestStream::new(fs, 1024, shared, false);
+        assert!(matches!(
+            stream.poll_recv_trailers(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+
+        let shared = Arc::new(SharedState::default());
+        let bidi = mock_bidi(3, vec![Ok(None)]);
+        let fs = FrameStream::<_, Bytes>::new(BufRecvStream::new(bidi));
+        let mut stream = RequestStream::new(fs, 1024, shared, false);
+        assert!(matches!(
+            stream.poll_recv_trailers(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+    }
+
+    #[tokio::test]
+    async fn trailers_blocked_on_qpack_fail_when_connection_errors() {
+        let mut encoder = qpack::Encoder::default();
+        encoder.set_max_size(4096).expect("size");
+        encoder.set_max_blocked(100).expect("blocked");
+        let mut block = BytesMut::new();
+        let mut instructions = BytesMut::new();
+        encoder
+            .encode(
+                1,
+                &mut block,
+                &mut instructions,
+                [qpack::HeaderField::new("x-trailer", "1")],
+            )
+            .expect("encode");
+        assert!(
+            !instructions.is_empty(),
+            "this block must depend on an encoder instruction the peer never sends"
+        );
+
+        let mut bytes = Vec::new();
+        Frame::<Bytes>::headers(block.freeze()).encode_with_payload(&mut bytes);
+
+        let shared = Arc::new(SharedState::default());
+        {
+            let mut decoder = shared.qpack_decoder.lock().expect("decoder");
+            decoder.set_max_size(4096).expect("size");
+            decoder.set_max_blocked(100).expect("blocked");
+        }
+        let bidi = mock_bidi(1, vec![Ok(Some(Bytes::from(bytes))), Ok(None)]);
+        let fs = FrameStream::<_, Bytes>::new(BufRecvStream::new(bidi));
+        let mut stream = RequestStream::new(fs, 1024, shared.clone(), false);
+        let mut cx = ctx();
+        let first = stream.poll_recv_trailers(&mut cx);
+        assert!(matches!(first, Poll::Pending), "first poll: {first:?}");
+
+        shared.set_conn_error_and_wake(InternalConnectionError::new(
+            Code::H3_INTERNAL_ERROR,
+            "boom".to_string(),
+        ));
+        assert!(matches!(
+            stream.poll_recv_trailers(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn request_stream_decodes_trailers() {
+        let mut encoder = qpack::Encoder::default();
+        encoder.set_max_size(0).expect("size");
+        encoder.set_max_blocked(0).expect("blocked");
+        let mut block = BytesMut::new();
+        let mut instructions = BytesMut::new();
+        encoder
+            .encode(
+                1,
+                &mut block,
+                &mut instructions,
+                [qpack::HeaderField::new("x-trailer", "1")],
+            )
+            .expect("encode");
+        assert!(
+            instructions.is_empty(),
+            "literal field needs no instructions"
+        );
+
+        let mut bytes = Vec::new();
+        Frame::<Bytes>::headers(block.freeze()).encode_with_payload(&mut bytes);
+
+        let shared = Arc::new(SharedState::default());
+        let bidi = mock_bidi(1, vec![Ok(Some(Bytes::from(bytes))), Ok(None)]);
+        let fs = FrameStream::<_, Bytes>::new(BufRecvStream::new(bidi));
+        let mut stream = RequestStream::new(fs, 1024, shared, false);
+        let mut cx = ctx();
+        match stream.poll_recv_trailers(&mut cx) {
+            Poll::Ready(Ok(Some(trailers))) => {
+                assert_eq!(
+                    trailers.get("x-trailer"),
+                    Some(&http::HeaderValue::from_static("1"))
+                );
+            }
+            other => panic!("expected trailers, got {other:?}"),
+        }
     }
 }

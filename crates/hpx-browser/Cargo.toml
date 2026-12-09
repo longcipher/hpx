@@ -67,6 +67,7 @@ fontdb = { workspace = true, optional = true }
 futures-util = { workspace = true }
 hotpath = { workspace = true, optional = true }
 hpx = { workspace = true }
+hpx-emulation = { workspace = true }
 hpx-yawc = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["server", "http1"], optional = true }
 hyper-util = { workspace = true, features = [
@@ -80,6 +81,7 @@ parley = { workspace = true }
 peniko = { version = "0.6.1", optional = true }
 png = { workspace = true, optional = true }
 printpdf = { version = "0.12", optional = true, default-features = false, features = ["images", "png"] }
+publicsuffix.workspace = true
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 rand_distr = { workspace = true }

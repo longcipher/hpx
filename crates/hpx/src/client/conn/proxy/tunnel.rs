@@ -193,11 +193,11 @@ where
         let head = read_response_head(&mut conn, &mut buf).await?;
 
         match head.status {
-            200 => {
-                // The tunnel is established. Any bytes that arrived with the
-                // response head belong to the tunnelled stream; the client
-                // cannot have sent anything yet, so a well-behaved proxy
-                // never sends any.
+            status if (200..300).contains(&status) => {
+                // RFC 9110 §9.3.6: any 2xx establishes the tunnel. Any bytes
+                // that arrived with the response head belong to the tunnelled
+                // stream; without a rewind wrapper they are dropped, matching
+                // the previous 200-only behaviour.
                 return Ok(conn);
             }
             407 => {

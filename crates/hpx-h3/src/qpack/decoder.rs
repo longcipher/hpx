@@ -16,7 +16,7 @@ use super::{
     static_::{Error as StaticError, StaticTable},
     stream::{
         Duplicate, DynamicTableSizeUpdate, EncoderInstruction, HeaderAck, InsertCountIncrement,
-        InsertWithNameRef, InsertWithoutNameRef, StreamCancel,
+        InsertWithNameRef, InsertWithoutNameRef,
     },
     vas,
 };
@@ -60,10 +60,6 @@ pub fn ack_header<W: BufMut>(stream_id: u64, decoder: &mut W) {
     HeaderAck(stream_id).encode(decoder);
 }
 
-pub fn stream_canceled<W: BufMut>(stream_id: u64, decoder: &mut W) {
-    StreamCancel(stream_id).encode(decoder);
-}
-
 #[derive(PartialEq, Debug)]
 pub struct Decoded {
     /// The decoded fields
@@ -78,7 +74,29 @@ pub struct Decoder {
     table: DynamicTable,
 }
 
+impl Default for Decoder {
+    fn default() -> Self {
+        Self {
+            table: DynamicTable::new(),
+        }
+    }
+}
+
 impl Decoder {
+    /// Set the dynamic table capacity this decoder advertises.
+    pub fn set_max_size(&mut self, size: usize) -> Result<(), DecoderError> {
+        self.table
+            .set_max_size(size)
+            .map_err(DecoderError::DynamicTable)
+    }
+
+    /// Set the maximum number of blocked streams this decoder accepts.
+    pub fn set_max_blocked(&mut self, max: usize) -> Result<(), DecoderError> {
+        self.table
+            .set_max_blocked(max)
+            .map_err(DecoderError::DynamicTable)
+    }
+
     // Decode field lines received on Request of Push stream.
     // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -105,6 +123,20 @@ impl Decoder {
             mem_size,
             dyn_ref: required_ref > 0,
         })
+    }
+
+    /// Decode a field section and enforce the peer's advertised
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+    pub fn decode_header_with_limit<T: Buf>(
+        &self,
+        buf: &mut T,
+        max_size: u64,
+    ) -> Result<Decoded, DecoderError> {
+        let decoded = self.decode_header(buf)?;
+        if decoded.mem_size > max_size {
+            return Err(DecoderError::HeaderTooLong(decoded.mem_size));
+        }
+        Ok(decoded)
     }
 
     // The receiving side of encoder stream
@@ -214,53 +246,6 @@ impl Decoder {
 
 // Decode field lines received on Request or Push stream.
 // https://www.rfc-editor.org/rfc/rfc9204.html#name-field-line-representations
-#[cfg_attr(feature = "hotpath", hotpath::measure)]
-pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, DecoderError> {
-    let (required_ref, _base) = HeaderPrefix::decode(buf)?.get(0, 0)?;
-
-    if required_ref > 0 {
-        return Err(DecoderError::MissingRefs(required_ref));
-    }
-
-    let mut mem_size = 0;
-    let mut fields = Vec::with_capacity(8);
-    while buf.has_remaining() {
-        let field = match HeaderBlockField::decode(buf.chunk()[0]) {
-            HeaderBlockField::IndexedWithPostBase => return Err(DecoderError::MissingRefs(0)),
-            HeaderBlockField::LiteralWithPostBaseNameRef => {
-                return Err(DecoderError::MissingRefs(0));
-            }
-            HeaderBlockField::Indexed => match Indexed::decode(buf)? {
-                Indexed::Static(index) => StaticTable::get(index)?.clone(),
-                Indexed::Dynamic(_) => return Err(DecoderError::MissingRefs(0)),
-            },
-            HeaderBlockField::LiteralWithNameRef => match LiteralWithNameRef::decode(buf)? {
-                LiteralWithNameRef::Dynamic { .. } => return Err(DecoderError::MissingRefs(0)),
-                LiteralWithNameRef::Static { index, value } => {
-                    StaticTable::get(index)?.with_value(value)
-                }
-            },
-            HeaderBlockField::Literal => {
-                let literal = Literal::decode(buf)?;
-                HeaderField::new(literal.name, literal.value)
-            }
-            _ => return Err(DecoderError::UnknownPrefix(buf.chunk()[0])),
-        };
-        mem_size += field.mem_size() as u64;
-        // Cancel decoding if the header is considered too big
-        if mem_size > max_size {
-            return Err(DecoderError::HeaderTooLong(mem_size));
-        }
-        fields.push(field);
-    }
-
-    Ok(Decoded {
-        fields,
-        mem_size,
-        dyn_ref: false,
-    })
-}
-
 #[cfg(test)]
 impl From<DynamicTable> for Decoder {
     fn from(table: DynamicTable) -> Self {
@@ -343,7 +328,10 @@ impl From<TryFromIntError> for DecoderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qpack::tests::helpers::{TABLE_SIZE, build_table_with_size};
+    use crate::qpack::{
+        encoder::Encoder,
+        tests::helpers::{TABLE_SIZE, build_table_with_size},
+    };
 
     #[test]
     fn test_header_too_long() {
@@ -351,12 +339,20 @@ mod tests {
         trailers.insert("trailer", "value".parse().unwrap());
         trailers.insert("trailer2", "value2".parse().unwrap());
         let mut buf = bytes::BytesMut::new();
-        let _ = crate::qpack::encode_stateless(
-            &mut buf,
-            crate::proto::headers::Header::trailer(trailers),
-        );
-        let result = decode_stateless(&mut buf, 2);
-        assert_eq!(result, Err(DecoderError::HeaderTooLong(44)));
+        let mut encoder_out = bytes::BytesMut::new();
+        let mut encoder = Encoder::default();
+        encoder.set_max_size(0).unwrap();
+        encoder
+            .encode(
+                0,
+                &mut buf,
+                &mut encoder_out,
+                crate::proto::headers::Header::trailer(trailers),
+            )
+            .unwrap();
+        let decoder = Decoder::default();
+        let result = decoder.decode_header_with_limit(&mut &buf[..], 2);
+        assert_eq!(result, Err(DecoderError::HeaderTooLong(90)));
     }
 
     /// <https://www.rfc-editor.org/rfc/rfc9204.html#name-insert-with-name-reference>

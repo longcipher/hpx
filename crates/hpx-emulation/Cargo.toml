@@ -68,6 +68,10 @@ name = "client"
 path = "tests/client.rs"
 
 [[test]]
+name = "clienthello_wire"
+path = "tests/clienthello_wire.rs"
+
+[[test]]
 name = "emulation_chrome"
 path = "tests/emulation_chrome.rs"
 

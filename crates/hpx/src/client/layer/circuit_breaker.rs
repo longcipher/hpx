@@ -335,4 +335,104 @@ mod tests {
         assert_eq!(state.state, CircuitState::Open);
         assert!(!state.should_allow_request(&config));
     }
+    #[test]
+    fn config_builder_and_half_open_transitions() {
+        let config = CircuitBreakerConfig::default()
+            .recovery_timeout(Duration::from_millis(1))
+            .half_open_max_probes(2);
+        assert_eq!(config.failure_threshold, 5);
+        assert_eq!(config.recovery_timeout, Duration::from_millis(1));
+        assert_eq!(config.half_open_max_probes, 2);
+
+        let mut state = CircuitBreakerState::new();
+        state.record_failure(&config);
+        state.record_failure(&config);
+        state.record_failure(&config);
+        state.record_failure(&config);
+        state.record_failure(&config);
+        assert_eq!(state.state, CircuitState::Open);
+        assert!(!state.should_allow_request(&config));
+
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(state.should_allow_request(&config));
+        assert_eq!(state.state, CircuitState::HalfOpen);
+        assert!(state.should_allow_request(&config));
+        state.record_success(&config);
+        assert_eq!(state.state, CircuitState::HalfOpen);
+        state.record_success(&config);
+        assert_eq!(state.state, CircuitState::Closed);
+        assert_eq!(state.failure_count, 0);
+
+        // A failure in half-open immediately reopens the circuit.
+        state.state = CircuitState::HalfOpen;
+        state.record_failure(&config);
+        assert_eq!(state.state, CircuitState::Open);
+    }
+
+    #[derive(Clone, Debug)]
+    struct StatusService {
+        status: http::StatusCode,
+    }
+
+    impl Service<Request<Body>> for StatusService {
+        type Response = Response<Body>;
+        type Error = crate::error::BoxError;
+        type Future = BoxFut<Result<Response<Body>, crate::error::BoxError>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: Request<Body>) -> Self::Future {
+            let status = self.status;
+            Box::pin(async move { Ok(Response::builder().status(status).body(Body::empty())?) })
+        }
+    }
+
+    #[tokio::test]
+    async fn service_opens_after_server_errors_and_fails_fast() {
+        let config = CircuitBreakerConfig::new(2).recovery_timeout(Duration::from_secs(30));
+        let layer = CircuitBreakerLayer::new(config);
+        let mut service = layer.layer(StatusService {
+            status: http::StatusCode::INTERNAL_SERVER_ERROR,
+        });
+        assert!(format!("{service:?}").contains("CircuitBreakerService"));
+        for _ in 0..2 {
+            let response = service
+                .call(Request::new(Body::empty()))
+                .await
+                .expect("response");
+            assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let error = service
+            .call(Request::new(Body::empty()))
+            .await
+            .expect_err("circuit open");
+        let open = error
+            .downcast::<CircuitOpenError>()
+            .expect("CircuitOpenError");
+        assert_eq!(open.retry_after, Duration::from_secs(30));
+        assert!(open.to_string().contains("circuit breaker is open"));
+        assert!(std::error::Error::source(&open).is_none());
+    }
+
+    #[tokio::test]
+    async fn service_success_resets_failures() {
+        let config = CircuitBreakerConfig::new(2);
+        let layer = CircuitBreakerLayer::new(config);
+        let mut failing = layer.layer(StatusService {
+            status: http::StatusCode::BAD_GATEWAY,
+        });
+        let _ = failing.call(Request::new(Body::empty())).await;
+        let mut success = failing.clone();
+        success.inner = StatusService {
+            status: http::StatusCode::OK,
+        };
+        let _ = success.call(Request::new(Body::empty())).await;
+        let response = success
+            .call(Request::new(Body::empty()))
+            .await
+            .expect("still closed");
+        assert_eq!(response.status(), http::StatusCode::OK);
+    }
 }

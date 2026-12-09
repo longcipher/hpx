@@ -709,7 +709,10 @@ impl BrowserConnection {
 
     fn session_index(&self, session_id: Option<&str>) -> Option<usize> {
         match session_id {
-            None | Some("browser-session") => Some(0),
+            // The default session belongs to the first target. Once the last
+            // target is closed there is no default session left; returning
+            // `Some(0)` here would index an empty vector.
+            None | Some("browser-session") => (!self.targets.is_empty()).then_some(0),
             Some(session_id) => self
                 .targets
                 .iter()
@@ -816,11 +819,16 @@ impl BrowserConnection {
                 ))
             }
             "Target.getTargetInfo" => {
-                let index = params
+                let Some(index) = params
                     .get("targetId")
                     .and_then(|value| value.as_str())
                     .and_then(|target_id| self.target_index(target_id))
-                    .unwrap_or(0);
+                else {
+                    return Some((
+                        to_json(&CdpError::internal(req.id, "No target with given id found")),
+                        events,
+                    ));
+                };
                 Some((
                     ok(serde_json::json!({ "targetInfo": self.target_info(index) })),
                     events,
@@ -1069,6 +1077,24 @@ async fn handle_ws_connection(
                         ws.send(Frame::text(response)).await?;
                         continue;
                     }
+                }
+
+                // Browser-level commands do not belong to any target. Keep
+                // `Browser.getVersion` working after the last target has been
+                // closed instead of failing with "unknown session id".
+                if req.method == "Browser.getVersion" {
+                    let response = serde_json::json!({
+                        "id": req.id,
+                        "result": {
+                            "protocolVersion": "1.3",
+                            "product": concat!("hpx-browser/", env!("CARGO_PKG_VERSION")),
+                            "revision": "0",
+                            "userAgent": "Mozilla/5.0 hpx-browser",
+                            "jsVersion": "V8",
+                        }
+                    });
+                    ws.send(Frame::text(response.to_string())).await?;
+                    continue;
                 }
 
                 let Some(handle) = connection.handle_for_session(req.session_id.as_deref()) else {
@@ -1467,5 +1493,290 @@ mod tests {
 
             drop(server);
         }));
+    }
+    async fn ws_call(
+        stream: &mut tokio::net::TcpStream,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+        session_id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(session_id) = session_id {
+            message["sessionId"] = serde_json::Value::String(session_id.to_string());
+        }
+        stream
+            .write_all(&ws_encode_text(&message.to_string()))
+            .await
+            .expect("write");
+        loop {
+            let response = ws_read_text(stream).await.expect("read");
+            let value: serde_json::Value = serde_json::from_str(&response).expect("json");
+            if value.get("id").and_then(|id| id.as_u64()) == Some(id) {
+                return value;
+            }
+        }
+    }
+
+    #[test]
+    fn target_domain_lifecycle_over_websocket() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+
+        rt.block_on(local.run_until(async {
+            let server = CdpServer::start_ephemeral("<html><body>init</body></html>").unwrap();
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+                .await
+                .unwrap();
+            ws_handshake(&mut stream).await.unwrap();
+
+            let version = ws_call(
+                &mut stream,
+                1,
+                "Browser.getVersion",
+                serde_json::json!({}),
+                None,
+            )
+            .await;
+            assert!(version.get("result").is_some(), "{version}");
+
+            let targets = ws_call(
+                &mut stream,
+                2,
+                "Target.getTargets",
+                serde_json::json!({}),
+                None,
+            )
+            .await;
+            let infos = targets["result"]["targetInfos"]
+                .as_array()
+                .expect("targets");
+            assert!(!infos.is_empty());
+            let target_id = infos[0]["targetId"]
+                .as_str()
+                .expect("target id")
+                .to_string();
+
+            let unknown = ws_call(
+                &mut stream,
+                3,
+                "Target.getTargetInfo",
+                serde_json::json!({"targetId": "missing"}),
+                None,
+            )
+            .await;
+            assert!(unknown.get("error").is_some(), "{unknown}");
+
+            let known = ws_call(
+                &mut stream,
+                4,
+                "Target.getTargetInfo",
+                serde_json::json!({"targetId": target_id}),
+                None,
+            )
+            .await;
+            assert!(known["result"].get("targetInfo").is_some(), "{known}");
+
+            let discover = ws_call(
+                &mut stream,
+                5,
+                "Target.setDiscoverTargets",
+                serde_json::json!({"discover": true}),
+                None,
+            )
+            .await;
+            assert!(discover.get("result").is_some(), "{discover}");
+
+            let auto = ws_call(
+                &mut stream,
+                6,
+                "Target.setAutoAttach",
+                serde_json::json!({"autoAttach": true}),
+                None,
+            )
+            .await;
+            assert!(auto.get("result").is_some(), "{auto}");
+
+            let attach = ws_call(
+                &mut stream,
+                7,
+                "Target.attachToTarget",
+                serde_json::json!({"targetId": target_id}),
+                None,
+            )
+            .await;
+            let session_id = attach["result"]["sessionId"]
+                .as_str()
+                .expect("session")
+                .to_string();
+
+            let eval = ws_call(
+                &mut stream,
+                8,
+                "Runtime.evaluate",
+                serde_json::json!({"expression": "1 + 1", "returnByValue": true}),
+                Some(&session_id),
+            )
+            .await;
+            assert!(eval.get("result").is_some(), "{eval}");
+
+            let browser_session = ws_call(
+                &mut stream,
+                9,
+                "Target.attachToBrowserTarget",
+                serde_json::json!({}),
+                None,
+            )
+            .await;
+            assert!(browser_session["result"].get("sessionId").is_some());
+
+            let context = ws_call(
+                &mut stream,
+                10,
+                "Target.createBrowserContext",
+                serde_json::json!({}),
+                None,
+            )
+            .await;
+            let context_id = context["result"]["browserContextId"]
+                .as_str()
+                .expect("context id")
+                .to_string();
+
+            let created = ws_call(
+                &mut stream,
+                11,
+                "Target.createTarget",
+                serde_json::json!({
+                    "url": "data:text/html,<html><body>new</body></html>",
+                    "browserContextId": context_id,
+                }),
+                None,
+            )
+            .await;
+            let new_target = created["result"]["targetId"]
+                .as_str()
+                .expect("new target")
+                .to_string();
+
+            let new_info = ws_call(
+                &mut stream,
+                12,
+                "Target.getTargetInfo",
+                serde_json::json!({"targetId": new_target}),
+                None,
+            )
+            .await;
+            assert!(new_info["result"].get("targetInfo").is_some());
+
+            let closed = ws_call(
+                &mut stream,
+                13,
+                "Target.closeTarget",
+                serde_json::json!({"targetId": new_target}),
+                None,
+            )
+            .await;
+            assert_eq!(closed["result"]["success"], true, "{closed}");
+
+            let disposed = ws_call(
+                &mut stream,
+                14,
+                "Target.disposeBrowserContext",
+                serde_json::json!({"browserContextId": context_id}),
+                None,
+            )
+            .await;
+            assert!(disposed.get("result").is_some());
+
+            let detached = ws_call(
+                &mut stream,
+                15,
+                "Target.detachFromTarget",
+                serde_json::json!({"sessionId": session_id}),
+                None,
+            )
+            .await;
+            assert!(detached.get("result").is_some());
+            let activated = ws_call(
+                &mut stream,
+                16,
+                "Target.activateTarget",
+                serde_json::json!({"targetId": target_id}),
+                None,
+            )
+            .await;
+            assert!(activated.get("result").is_some());
+
+            drop(server);
+        }));
+    }
+
+    #[test]
+    fn server_options_default_and_custom() {
+        let options = ServerOptions::default();
+        assert_eq!(options.max_connections, 64);
+        assert!(!options.allow_private_network);
+        assert!(options.block_types.is_empty());
+        let mut options = options;
+        options.max_connections = 1;
+        options.allow_private_network = true;
+        options.advertise_port = Some(1234);
+        options.initial_url = Some("data:text/html,<html></html>".to_string());
+        options.command_timeout = Duration::from_millis(1);
+        let server = CdpServer::start_with_options("<html></html>", 0, false, None, options)
+            .expect("server");
+        assert!(server.port() > 0);
+    }
+
+    #[tokio::test]
+    async fn http_json_endpoints_return_expected_payloads() {
+        let server = CdpServer::start_ephemeral("<html></html>").unwrap();
+        let port = server.port();
+        let request = |path: &str| {
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+        };
+        for (path, needle) in [
+            ("/hello", "Hello"),
+            ("/json/version", "webSocketDebuggerUrl"),
+            ("/devtools/browser", "webSocketDebuggerUrl"),
+            ("/json", "target-1"),
+            ("/json/list", "target-1"),
+            ("/json/new", "target-1"),
+            ("/json/close/target-1", "closing"),
+            ("/devtools/page/target-1", "target-1"),
+        ] {
+            let response = raw_response(port, &request(path)).await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+            assert!(response.contains(needle), "{path}: {response}");
+        }
+        let response = raw_response(port, &request("/missing")).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_requires_version_and_key() {
+        let server = CdpServer::start_ephemeral("<html></html>").unwrap();
+        let port = server.port();
+        let base = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        );
+        for suffix in [
+            "Sec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            "Sec-WebSocket-Version: 13\r\n\r\n",
+        ] {
+            let response = raw_response(port, &format!("{base}{suffix}")).await;
+            assert!(
+                response.starts_with("HTTP/1.1 400") || response.starts_with("HTTP/1.1 426"),
+                "{response}"
+            );
+        }
     }
 }

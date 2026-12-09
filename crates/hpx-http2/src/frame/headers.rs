@@ -1,0 +1,1723 @@
+use std::{fmt, io::Cursor, num::NonZeroU32, ops::ControlFlow};
+
+use bytes::{Buf, BufMut, BytesMut};
+use http::{
+    HeaderMap, Method, Request, StatusCode, Uri,
+    header::{self, HeaderName, HeaderValue},
+    uri,
+};
+use smallvec::SmallVec;
+
+use super::{StreamDependency, StreamId, WindowUpdate, util};
+use crate::{
+    ext::Protocol,
+    frame::{Error, Frame, Head, Kind},
+    hpack::{self, BytesStr},
+    tracing,
+};
+
+type EncodeBuf<'a> = bytes::buf::Limit<&'a mut BytesMut>;
+
+const MAX_HEADER_LIST_ABUSE_MULTIPLIER: usize = 4;
+
+/// Header frame
+///
+/// This could be either a request or a response.
+#[derive(Eq, PartialEq)]
+pub struct Headers {
+    /// The ID of the stream with which this frame is associated.
+    stream_id: StreamId,
+
+    /// The stream dependency information, if any.
+    stream_dep: Option<StreamDependency>,
+
+    /// The header block fragment
+    header_block: HeaderBlock,
+
+    /// The associated flags
+    flags: HeadersFlag,
+
+    /// Client-only one-shot companion encoded as a separate frame after the
+    /// complete initial request header block.
+    initial_stream_window_update: Option<NonZeroU32>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct HeadersFlag(u8);
+
+#[derive(Eq, PartialEq)]
+pub struct PushPromise {
+    /// The ID of the stream with which this frame is associated.
+    stream_id: StreamId,
+
+    /// The ID of the stream being reserved by this PushPromise.
+    promised_id: StreamId,
+
+    /// The header block fragment
+    header_block: HeaderBlock,
+
+    /// The associated flags
+    flags: PushPromiseFlag,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct PushPromiseFlag(u8);
+
+#[derive(Debug)]
+pub struct Continuation {
+    /// Stream ID of continuation frame
+    stream_id: StreamId,
+
+    /// The encoding header block fragment
+    header_block: EncodingHeaderBlock,
+
+    /// Carries the client-only companion to the final END_HEADERS fragment.
+    initial_stream_window_update: Option<NonZeroU32>,
+}
+
+// TODO: These fields shouldn't be `pub`
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Pseudo {
+    // Request
+    pub method: Option<Method>,
+    pub scheme: Option<BytesStr>,
+    pub authority: Option<BytesStr>,
+    pub path: Option<BytesStr>,
+    pub protocol: Option<Protocol>,
+
+    // Response
+    pub status: Option<StatusCode>,
+
+    // Pseudo order
+    pub order: PseudoOrder,
+}
+
+define_enum_with_values! {
+    /// Identifies an HTTP/2 pseudo-header field ([RFC 9113 §8.3]).
+    ///
+    /// The declaration order is the default order of [`PseudoOrder`].
+    ///
+    /// [RFC 9113 §8.3]: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3
+    @U8
+    #[non_exhaustive]
+    pub enum PseudoId {
+        /// The `:method` pseudo-header.
+        Method => 0x0001,
+        /// The `:scheme` pseudo-header.
+        Scheme => 0x0002,
+        /// The `:authority` pseudo-header.
+        Authority => 0x0003,
+        /// The `:path` pseudo-header.
+        Path => 0x0004,
+        /// The `:protocol` pseudo-header.
+        Protocol => 0x0005,
+        /// The `:status` pseudo-header.
+        Status => 0x0006,
+    }
+}
+
+/// The order of pseudo-header fields in outgoing request `HEADERS`.
+///
+/// Set with [`Builder::headers_pseudo_order`](crate::client::Builder::headers_pseudo_order).
+/// Any order is valid, since pseudo-header fields only have to precede regular
+/// fields ([RFC 9113 §8.3]). [`PseudoOrderBuilder`] drops repeats and appends
+/// missing fields in [`PseudoId`] declaration order.
+///
+/// [RFC 9113 §8.3]: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct PseudoOrder {
+    ids: SmallVec<[PseudoId; PseudoId::DEFAULT_STACK_SIZE]>,
+}
+
+/// A builder for constructing a [`PseudoOrder`].
+#[derive(Debug)]
+pub struct PseudoOrderBuilder {
+    ids: SmallVec<[PseudoId; PseudoId::DEFAULT_STACK_SIZE]>,
+    mask: u8,
+}
+
+// ===== impl PseudoOrder =====
+
+impl PseudoOrder {
+    /// Creates a new [`PseudoOrderBuilder`].
+    #[inline]
+    pub fn builder() -> PseudoOrderBuilder {
+        PseudoOrderBuilder {
+            ids: SmallVec::new(),
+            mask: 0,
+        }
+    }
+}
+
+impl Default for PseudoOrder {
+    #[inline]
+    fn default() -> Self {
+        PseudoOrder {
+            ids: SmallVec::from(PseudoId::DEFAULT_IDS),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a PseudoOrder {
+    type Item = &'a PseudoId;
+    type IntoIter = std::slice::Iter<'a, PseudoId>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.ids.iter()
+    }
+}
+
+// ===== impl PseudoOrderBuilder =====
+
+impl PseudoOrderBuilder {
+    /// Appends a pseudo-header, ignoring repeats.
+    pub fn push(mut self, id: PseudoId) -> Self {
+        let mask_id = id.mask_id();
+        if mask_id != 0 {
+            if self.mask & mask_id == 0 {
+                self.mask |= mask_id;
+                self.ids.push(id);
+            } else {
+                tracing::trace!("duplicate pseudo header: {:?}", id);
+            }
+        }
+        self
+    }
+
+    /// Appends every pseudo-header, ignoring repeats.
+    pub fn extend(mut self, iter: impl IntoIterator<Item = PseudoId>) -> Self {
+        for id in iter {
+            self = self.push(id);
+        }
+        self
+    }
+
+    /// Finishes the order, appending any pseudo-header not yet listed.
+    pub fn build(mut self) -> PseudoOrder {
+        if self.ids.len() != PseudoId::DEFAULT_IDS.len() {
+            self = self.extend(PseudoId::DEFAULT_IDS);
+        }
+        PseudoOrder { ids: self.ids }
+    }
+}
+
+#[derive(Debug)]
+pub struct Iter {
+    /// Pseudo headers
+    pseudo: Option<Pseudo>,
+
+    /// Header fields
+    fields: header::IntoIter<HeaderValue>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HeaderBlock {
+    /// The decoded header fields
+    fields: HeaderMap,
+
+    /// Preferred wire order for regular fields.
+    field_order: Option<Vec<http::HeaderName>>,
+
+    /// Set to true if decoding went over the max header list size.
+    is_over_size: bool,
+
+    /// Pseudo headers, these are broken out as they must be sent as part of the
+    /// headers frame.
+    pseudo: Pseudo,
+
+    /// Uncompressed size of every decoded field, including malformed fields.
+    /// RFC 9113 section 6.5.2 counts the name, value, and 32 bytes of overhead.
+    /// https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2
+    decoded_size: usize,
+
+    /// Set when a decoded field makes the HTTP message malformed. HPACK
+    /// decoding still continues so the connection-level table stays in sync.
+    is_malformed: bool,
+}
+
+#[derive(Debug)]
+struct EncodingHeaderBlock {
+    hpack: BytesMut,
+}
+
+const END_STREAM: u8 = 0x1;
+const END_HEADERS: u8 = 0x4;
+const PADDED: u8 = 0x8;
+const PRIORITY: u8 = 0x20;
+const ALL: u8 = END_STREAM | END_HEADERS | PADDED | PRIORITY;
+
+// ===== impl Headers =====
+
+impl Headers {
+    /// Create a new HEADERS frame
+    pub fn new(stream_id: StreamId, pseudo: Pseudo, fields: HeaderMap) -> Self {
+        Headers {
+            stream_id,
+            stream_dep: None,
+            header_block: HeaderBlock {
+                field_order: None,
+                decoded_size: calculate_header_list_size(&pseudo, &fields),
+                fields,
+                is_over_size: false,
+                pseudo,
+                is_malformed: false,
+            },
+            flags: HeadersFlag::default(),
+            initial_stream_window_update: None,
+        }
+    }
+
+    pub fn trailers(stream_id: StreamId, fields: HeaderMap) -> Self {
+        let decoded_size = calculate_headermap_size(&fields);
+        let mut flags = HeadersFlag::default();
+        flags.set_end_stream();
+
+        Headers {
+            stream_id,
+            stream_dep: None,
+            header_block: HeaderBlock {
+                field_order: None,
+                fields,
+                is_over_size: false,
+                pseudo: Pseudo::default(),
+                decoded_size,
+                is_malformed: false,
+            },
+            flags,
+            initial_stream_window_update: None,
+        }
+    }
+
+    /// Loads the header frame but doesn't actually do HPACK decoding.
+    ///
+    /// HPACK decoding is done in the `load_hpack` step.
+    pub fn load(head: Head, mut src: BytesMut, capacity: usize) -> Result<(Self, BytesMut), Error> {
+        let flags = HeadersFlag(head.flag());
+        let mut pad = 0;
+        let mut is_malformed = false;
+
+        tracing::trace!("loading headers; flags={:?}", flags);
+
+        if head.stream_id().is_zero() {
+            return Err(Error::InvalidStreamId);
+        }
+
+        // Read the padding length
+        if flags.is_padded() {
+            if src.is_empty() {
+                return Err(Error::MalformedMessage);
+            }
+            pad = src[0] as usize;
+
+            // Drop the padding
+            src.advance(1);
+        }
+
+        // Read the stream dependency
+        let stream_dep = if flags.is_priority() {
+            if src.len() < StreamDependency::LEN {
+                return Err(Error::MalformedMessage);
+            }
+            let stream_dep = StreamDependency::load(&src[..StreamDependency::LEN])?;
+
+            if stream_dep.dependency_id == head.stream_id() {
+                // RFC 9113 section 4.3 requires decoding the complete field
+                // block before rejecting only this stream, to keep HPACK in sync.
+                // https://www.rfc-editor.org/rfc/rfc9113.html#section-4.3
+                tracing::trace!("invalid HEADERS dependency ID; draining field block");
+                is_malformed = true;
+            }
+
+            // Drop the stream dependency
+            src.advance(StreamDependency::LEN);
+
+            Some(stream_dep)
+        } else {
+            None
+        };
+
+        if pad > 0 {
+            if pad > src.len() {
+                return Err(Error::TooMuchPadding);
+            }
+
+            let len = src.len() - pad;
+            src.truncate(len);
+        }
+
+        let headers = Headers {
+            stream_id: head.stream_id(),
+            stream_dep,
+            header_block: HeaderBlock {
+                field_order: None,
+                fields: HeaderMap::with_capacity(capacity),
+                is_over_size: false,
+                pseudo: Pseudo::default(),
+                decoded_size: 0,
+                is_malformed,
+            },
+            flags,
+            initial_stream_window_update: None,
+        };
+
+        Ok((headers, src))
+    }
+
+    pub fn load_hpack(
+        &mut self,
+        src: &mut BytesMut,
+        max_header_list_size: usize,
+        decoder: &mut hpack::Decoder,
+    ) -> Result<(), Error> {
+        self.header_block.load(src, max_header_list_size, decoder)
+    }
+
+    pub fn stream_id(&self) -> StreamId {
+        self.stream_id
+    }
+
+    pub fn is_end_headers(&self) -> bool {
+        self.flags.is_end_headers()
+    }
+
+    pub fn set_end_headers(&mut self) {
+        self.flags.set_end_headers();
+    }
+
+    pub fn is_end_stream(&self) -> bool {
+        self.flags.is_end_stream()
+    }
+
+    pub fn set_end_stream(&mut self) {
+        self.flags.set_end_stream()
+    }
+
+    pub fn is_over_size(&self) -> bool {
+        self.header_block.is_over_size
+    }
+
+    pub fn into_parts(self) -> (Pseudo, HeaderMap) {
+        (self.header_block.pseudo, self.header_block.fields)
+    }
+
+    #[cfg(feature = "unstable")]
+    pub fn pseudo_mut(&mut self) -> &mut Pseudo {
+        &mut self.header_block.pseudo
+    }
+
+    pub(crate) fn pseudo(&self) -> &Pseudo {
+        &self.header_block.pseudo
+    }
+
+    /// Sets the deprecated priority fields carried by this `HEADERS`
+    /// frame.
+    ///
+    /// This sets the `PRIORITY` flag without changing the frame's existing
+    /// flags. If `stream_dep` refers to this frame's own stream, the frame is
+    /// left unchanged.
+    ///
+    /// [RFC 9113 §5.3.2] retains these fields for interoperability. A
+    /// self-dependency is invalid under [RFC 7540 §5.3.1].
+    ///
+    /// [RFC 7540 §5.3.1]: https://www.rfc-editor.org/rfc/rfc7540.html#section-5.3.1
+    /// [RFC 9113 §5.3.2]: https://www.rfc-editor.org/rfc/rfc9113.html#section-5.3.2
+    /// Set the preferred wire order for regular (non-pseudo) headers.
+    pub fn set_field_order(&mut self, order: Vec<http::HeaderName>) {
+        self.header_block.field_order = Some(order);
+    }
+
+    pub fn set_stream_dependency(&mut self, stream_dep: StreamDependency) {
+        if stream_dep.dependency_id == self.stream_id {
+            tracing::warn!(
+                "ignoring self-dependent HEADERS priority for stream_id={:?}",
+                self.stream_id
+            );
+            return;
+        }
+
+        self.flags.set_priority();
+        self.stream_dep = Some(stream_dep);
+    }
+
+    /// Whether it has status 1xx
+    pub(crate) fn is_informational(&self) -> bool {
+        self.header_block.pseudo.is_informational()
+    }
+
+    pub fn fields(&self) -> &HeaderMap {
+        &self.header_block.fields
+    }
+
+    pub fn into_fields(self) -> HeaderMap {
+        self.header_block.fields
+    }
+
+    pub fn encode(
+        mut self,
+        encoder: &mut hpack::Encoder,
+        dst: &mut EncodeBuf<'_>,
+    ) -> Option<Continuation> {
+        // At this point, the `is_end_headers` flag should always be set
+        debug_assert!(self.flags.is_end_headers());
+
+        // Get the HEADERS frame head
+        let head = self.head();
+
+        let initial_stream_window_update = self.initial_stream_window_update.take();
+
+        let continuation =
+            self.header_block
+                .into_encoding(encoder)
+                .encode(&head, dst, Some(encoder), |dst| {
+                    if let Some(ref stream_dep) = self.stream_dep {
+                        // write 5 bytes for the stream dependency
+                        stream_dep.encode(dst);
+                    }
+                });
+
+        match continuation {
+            Some(mut continuation) => {
+                continuation.initial_stream_window_update = initial_stream_window_update;
+                Some(continuation)
+            }
+            None => {
+                encode_initial_stream_window_update(
+                    self.stream_id,
+                    initial_stream_window_update,
+                    dst,
+                );
+                None
+            }
+        }
+    }
+
+    fn head(&self) -> Head {
+        Head::new(Kind::Headers, self.flags.into(), self.stream_id)
+    }
+
+    pub(crate) fn set_initial_stream_window_update(&mut self, increment: NonZeroU32) {
+        self.initial_stream_window_update = Some(increment);
+    }
+
+    pub(crate) fn is_malformed(&self) -> bool {
+        self.header_block.is_malformed
+    }
+}
+
+impl<T> From<Headers> for Frame<T> {
+    fn from(src: Headers) -> Self {
+        Frame::Headers(src)
+    }
+}
+
+impl fmt::Debug for Headers {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut builder = f.debug_struct("Headers");
+        builder
+            .field("stream_id", &self.stream_id)
+            .field("flags", &self.flags);
+
+        if let Some(ref protocol) = self.header_block.pseudo.protocol {
+            builder.field("protocol", protocol);
+        }
+
+        if let Some(ref dep) = self.stream_dep {
+            builder.field("stream_dep", dep);
+        }
+
+        // `fields` and `pseudo` purposefully not included
+        builder.finish()
+    }
+}
+
+// ===== util =====
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ParseU64Error;
+
+pub fn parse_u64(src: &[u8]) -> Result<u64, ParseU64Error> {
+    if src.len() > 19 {
+        // At danger for overflow...
+        return Err(ParseU64Error);
+    }
+
+    let mut ret = 0;
+
+    for &d in src {
+        if d < b'0' || d > b'9' {
+            return Err(ParseU64Error);
+        }
+
+        ret *= 10;
+        ret += (d - b'0') as u64;
+    }
+
+    Ok(ret)
+}
+
+// ===== impl PushPromise =====
+
+#[derive(Debug)]
+pub enum PushPromiseHeaderError {
+    InvalidContentLength(Result<u64, ParseU64Error>),
+    NotSafeAndCacheable,
+}
+
+impl PushPromise {
+    pub fn new(
+        stream_id: StreamId,
+        promised_id: StreamId,
+        pseudo: Pseudo,
+        fields: HeaderMap,
+    ) -> Self {
+        PushPromise {
+            flags: PushPromiseFlag::default(),
+            header_block: HeaderBlock {
+                field_order: None,
+                decoded_size: calculate_header_list_size(&pseudo, &fields),
+                fields,
+                is_over_size: false,
+                pseudo,
+                is_malformed: false,
+            },
+            promised_id,
+            stream_id,
+        }
+    }
+
+    pub fn validate_request(req: &Request<()>) -> Result<(), PushPromiseHeaderError> {
+        use PushPromiseHeaderError::*;
+        // The spec has some requirements for promised request headers
+        // [https://httpwg.org/specs/rfc7540.html#PushRequests]
+
+        // A promised request "that indicates the presence of a request body
+        // MUST reset the promised stream with a stream error"
+        for content_length in req.headers().get_all(header::CONTENT_LENGTH) {
+            let parsed_length = parse_u64(content_length.as_bytes());
+            if parsed_length != Ok(0) {
+                return Err(InvalidContentLength(parsed_length));
+            }
+        }
+        // "The server MUST include a method in the :method pseudo-header field
+        // that is safe and cacheable"
+        if !Self::safe_and_cacheable(req.method()) {
+            return Err(NotSafeAndCacheable);
+        }
+
+        Ok(())
+    }
+
+    fn safe_and_cacheable(method: &Method) -> bool {
+        // Cacheable: https://httpwg.org/specs/rfc7231.html#cacheable.methods
+        // Safe: https://httpwg.org/specs/rfc7231.html#safe.methods
+        method == Method::GET || method == Method::HEAD
+    }
+
+    pub fn fields(&self) -> &HeaderMap {
+        &self.header_block.fields
+    }
+
+    #[cfg(feature = "unstable")]
+    pub fn into_fields(self) -> HeaderMap {
+        self.header_block.fields
+    }
+
+    /// Loads the push promise frame but doesn't actually do HPACK decoding.
+    ///
+    /// HPACK decoding is done in the `load_hpack` step.
+    pub fn load(head: Head, mut src: BytesMut, capacity: usize) -> Result<(Self, BytesMut), Error> {
+        let flags = PushPromiseFlag(head.flag());
+        let mut pad = 0;
+
+        if head.stream_id().is_zero() {
+            return Err(Error::InvalidStreamId);
+        }
+
+        // Read the padding length
+        if flags.is_padded() {
+            if src.is_empty() {
+                return Err(Error::MalformedMessage);
+            }
+
+            // TODO: Ensure payload is sized correctly
+            pad = src[0] as usize;
+
+            // Drop the padding
+            src.advance(1);
+        }
+
+        if src.len() < 5 {
+            return Err(Error::MalformedMessage);
+        }
+
+        let (promised_id, _) = StreamId::parse(&src[..4]);
+        // Drop promised_id bytes
+        src.advance(4);
+
+        if pad > 0 {
+            if pad > src.len() {
+                return Err(Error::TooMuchPadding);
+            }
+
+            let len = src.len() - pad;
+            src.truncate(len);
+        }
+
+        let frame = PushPromise {
+            flags,
+            header_block: HeaderBlock {
+                field_order: None,
+                fields: HeaderMap::with_capacity(capacity),
+                is_over_size: false,
+                pseudo: Pseudo::default(),
+                decoded_size: 0,
+                is_malformed: false,
+            },
+            promised_id,
+            stream_id: head.stream_id(),
+        };
+        Ok((frame, src))
+    }
+
+    pub fn load_hpack(
+        &mut self,
+        src: &mut BytesMut,
+        max_header_list_size: usize,
+        decoder: &mut hpack::Decoder,
+    ) -> Result<(), Error> {
+        self.header_block.load(src, max_header_list_size, decoder)
+    }
+
+    pub fn stream_id(&self) -> StreamId {
+        self.stream_id
+    }
+
+    pub fn promised_id(&self) -> StreamId {
+        self.promised_id
+    }
+
+    pub fn is_end_headers(&self) -> bool {
+        self.flags.is_end_headers()
+    }
+
+    pub fn set_end_headers(&mut self) {
+        self.flags.set_end_headers();
+    }
+
+    pub fn is_over_size(&self) -> bool {
+        self.header_block.is_over_size
+    }
+
+    pub fn encode(
+        self,
+        encoder: &mut hpack::Encoder,
+        dst: &mut EncodeBuf<'_>,
+    ) -> Option<Continuation> {
+        // At this point, the `is_end_headers` flag should always be set
+        debug_assert!(self.flags.is_end_headers());
+
+        let head = self.head();
+        let promised_id = self.promised_id;
+
+        self.header_block
+            .into_encoding(encoder)
+            .encode(&head, dst, Some(encoder), |dst| {
+                dst.put_u32(promised_id.into());
+            })
+    }
+
+    fn head(&self) -> Head {
+        Head::new(Kind::PushPromise, self.flags.into(), self.stream_id)
+    }
+
+    /// Consume `self`, returning the parts of the frame
+    pub fn into_parts(self) -> (Pseudo, HeaderMap) {
+        (self.header_block.pseudo, self.header_block.fields)
+    }
+
+    pub(crate) fn is_malformed(&self) -> bool {
+        self.header_block.is_malformed
+    }
+}
+
+impl<T> From<PushPromise> for Frame<T> {
+    fn from(src: PushPromise) -> Self {
+        Frame::PushPromise(src)
+    }
+}
+
+impl fmt::Debug for PushPromise {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("PushPromise")
+            .field("stream_id", &self.stream_id)
+            .field("promised_id", &self.promised_id)
+            .field("flags", &self.flags)
+            // `fields` and `pseudo` purposefully not included
+            .finish()
+    }
+}
+
+// ===== impl Continuation =====
+
+impl Continuation {
+    fn head(&self) -> Head {
+        Head::new(Kind::Continuation, END_HEADERS, self.stream_id)
+    }
+
+    pub fn encode(self, dst: &mut EncodeBuf<'_>) -> Option<Continuation> {
+        // Get the CONTINUATION frame head
+        let head = self.head();
+        let initial_stream_window_update = self.initial_stream_window_update;
+        let continuation = self.header_block.encode(&head, dst, None, |_| {});
+
+        match continuation {
+            Some(mut continuation) => {
+                continuation.initial_stream_window_update = initial_stream_window_update;
+                Some(continuation)
+            }
+            None => {
+                encode_initial_stream_window_update(
+                    self.stream_id,
+                    initial_stream_window_update,
+                    dst,
+                );
+                None
+            }
+        }
+    }
+}
+
+fn encode_initial_stream_window_update(
+    stream_id: StreamId,
+    increment: Option<NonZeroU32>,
+    dst: &mut EncodeBuf<'_>,
+) {
+    let Some(increment) = increment else {
+        return;
+    };
+
+    // RFC 9113 §6.10 forbids interleaving another frame inside a header
+    // block. This runs only after END_HEADERS has been encoded. The Limit is
+    // scoped to the header fragment, so append the separate WINDOW_UPDATE to
+    // its underlying buffer rather than counting it as header payload.
+    // https://www.rfc-editor.org/rfc/rfc9113.html#section-6.10
+    let update = WindowUpdate::new(stream_id, increment.get());
+    tracing::debug!(frame = ?update, "send");
+    update.encode(&mut **dst.get_mut());
+}
+
+// ===== impl Pseudo =====
+
+impl Pseudo {
+    pub fn request(method: Method, uri: Uri, protocol: Option<Protocol>) -> Self {
+        let parts = uri::Parts::from(uri);
+
+        let (scheme, path) = if method == Method::CONNECT && protocol.is_none() {
+            (None, None)
+        } else {
+            let path = parts
+                .path_and_query
+                .map(|v| BytesStr::from(v.as_str()))
+                .unwrap_or(BytesStr::from_static(""));
+
+            let path = if !path.is_empty() {
+                path
+            } else if method == Method::OPTIONS {
+                BytesStr::from_static("*")
+            } else {
+                BytesStr::from_static("/")
+            };
+
+            (parts.scheme, Some(path))
+        };
+
+        let mut pseudo = Pseudo {
+            method: Some(method),
+            scheme: None,
+            authority: None,
+            path,
+            protocol,
+            status: None,
+            order: Default::default(),
+        };
+
+        // If the URI includes a scheme component, add it to the pseudo headers
+        if let Some(scheme) = scheme {
+            pseudo.set_scheme(scheme);
+        }
+
+        // If the URI includes an authority component, add it to the pseudo
+        // headers
+        if let Some(authority) = parts.authority {
+            pseudo.set_authority(BytesStr::from(authority.as_str()));
+        }
+
+        pseudo
+    }
+
+    pub fn response(status: StatusCode) -> Self {
+        Pseudo {
+            method: None,
+            scheme: None,
+            authority: None,
+            path: None,
+            protocol: None,
+            status: Some(status),
+            order: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "unstable")]
+    pub fn set_status(&mut self, value: StatusCode) {
+        self.status = Some(value);
+    }
+
+    pub fn set_scheme(&mut self, scheme: uri::Scheme) {
+        let bytes_str = match scheme.as_str() {
+            "http" => BytesStr::from_static("http"),
+            "https" => BytesStr::from_static("https"),
+            s => BytesStr::from(s),
+        };
+        self.scheme = Some(bytes_str);
+    }
+
+    #[cfg(feature = "unstable")]
+    pub fn set_protocol(&mut self, protocol: Protocol) {
+        self.protocol = Some(protocol);
+    }
+
+    pub fn set_authority(&mut self, authority: BytesStr) {
+        self.authority = Some(authority);
+    }
+
+    pub fn set_pseudo_order(&mut self, order: PseudoOrder) {
+        self.order = order;
+    }
+
+    /// Whether it has status 1xx
+    pub(crate) fn is_informational(&self) -> bool {
+        self.status.is_some_and(|status| status.is_informational())
+    }
+}
+
+// ===== impl EncodingHeaderBlock =====
+
+impl EncodingHeaderBlock {
+    fn encode<F>(
+        mut self,
+        head: &Head,
+        dst: &mut EncodeBuf<'_>,
+        encoder: Option<&mut hpack::Encoder>,
+        f: F,
+    ) -> Option<Continuation>
+    where
+        F: FnOnce(&mut EncodeBuf<'_>),
+    {
+        let head_pos = dst.get_ref().len();
+
+        // At this point, we don't know how big the http2 frame will be.
+        // So, we write the head with length 0, then write the body, and
+        // finally write the length once we know the size.
+        head.encode(0, dst);
+
+        let payload_pos = dst.get_ref().len();
+
+        f(dst);
+
+        // Now, encode the header payload
+        let continuation = if self.hpack.len() > dst.remaining_mut() {
+            let head_part = self.hpack.split_to(dst.remaining_mut());
+            dst.put_slice(&head_part);
+
+            Some(Continuation {
+                stream_id: head.stream_id(),
+                header_block: self,
+                initial_stream_window_update: None,
+            })
+        } else {
+            dst.put_slice(&self.hpack);
+            // The block is fully written, so the buffer can be reused by the
+            // next frame on this connection.
+            if let Some(encoder) = encoder {
+                encoder.return_scratch(self.hpack);
+            }
+
+            None
+        };
+
+        // Compute the header block length
+        let payload_len = (dst.get_ref().len() - payload_pos) as u64;
+
+        // Write the frame length
+        let payload_len_be = payload_len.to_be_bytes();
+        assert!(payload_len_be[0..5].iter().all(|b| *b == 0));
+        (dst.get_mut()[head_pos..head_pos + 3]).copy_from_slice(&payload_len_be[5..]);
+
+        if continuation.is_some() {
+            // There will be continuation frames, so the `is_end_headers` flag
+            // must be unset
+            debug_assert!(dst.get_ref()[head_pos + 4] & END_HEADERS == END_HEADERS);
+
+            dst.get_mut()[head_pos + 4] -= END_HEADERS;
+        }
+
+        continuation
+    }
+}
+
+// ===== impl Iter =====
+
+impl Iterator for Iter {
+    type Item = hpack::Header<Option<HeaderName>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        use crate::hpack::Header::*;
+
+        if let Some(ref mut pseudo) = self.pseudo {
+            for pseudo_type in &pseudo.order {
+                match pseudo_type {
+                    PseudoId::Method => {
+                        if let Some(method) = pseudo.method.take() {
+                            return Some(Method(method));
+                        }
+                    }
+                    PseudoId::Scheme => {
+                        if let Some(scheme) = pseudo.scheme.take() {
+                            return Some(Scheme(scheme));
+                        }
+                    }
+                    PseudoId::Authority => {
+                        if let Some(authority) = pseudo.authority.take() {
+                            return Some(Authority(authority));
+                        }
+                    }
+                    PseudoId::Path => {
+                        if let Some(path) = pseudo.path.take() {
+                            return Some(Path(path));
+                        }
+                    }
+                    PseudoId::Protocol => {
+                        if let Some(protocol) = pseudo.protocol.take() {
+                            return Some(Protocol(protocol));
+                        }
+                    }
+                    PseudoId::Status => {
+                        if let Some(status) = pseudo.status.take() {
+                            return Some(Status(status));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.pseudo = None;
+
+        self.fields
+            .next()
+            .map(|(name, value)| Field { name, value })
+    }
+}
+
+/// Build the HPACK header sequence, honouring a requested field order.
+fn ordered_headers(
+    pseudo: Pseudo,
+    fields: HeaderMap,
+    order: Option<Vec<http::HeaderName>>,
+) -> Vec<hpack::Header<Option<HeaderName>>> {
+    let mut out: Vec<_> = Iter {
+        pseudo: Some(pseudo),
+        fields: HeaderMap::new().into_iter(),
+    }
+    .collect();
+
+    let Some(order) = order else {
+        out.extend(Iter {
+            pseudo: None,
+            fields: fields.into_iter(),
+        });
+        return out;
+    };
+
+    let mut fields = fields;
+    for name in order {
+        for (index, value) in fields.get_all(&name).iter().enumerate() {
+            out.push(hpack::Header::Field {
+                name: (index == 0).then(|| name.clone()),
+                value: value.clone(),
+            });
+        }
+        fields.remove(&name);
+    }
+    out.extend(Iter {
+        pseudo: None,
+        fields: fields.into_iter(),
+    });
+    out
+}
+
+// ===== impl HeadersFlag =====
+
+impl HeadersFlag {
+    pub fn empty() -> HeadersFlag {
+        HeadersFlag(0)
+    }
+
+    pub fn load(bits: u8) -> HeadersFlag {
+        HeadersFlag(bits & ALL)
+    }
+
+    pub fn is_end_stream(&self) -> bool {
+        self.0 & END_STREAM == END_STREAM
+    }
+
+    pub fn set_end_stream(&mut self) {
+        self.0 |= END_STREAM;
+    }
+
+    pub fn is_end_headers(&self) -> bool {
+        self.0 & END_HEADERS == END_HEADERS
+    }
+
+    pub fn set_end_headers(&mut self) {
+        self.0 |= END_HEADERS;
+    }
+
+    fn set_priority(&mut self) {
+        self.0 |= PRIORITY;
+    }
+
+    pub fn is_padded(&self) -> bool {
+        self.0 & PADDED == PADDED
+    }
+
+    pub fn is_priority(&self) -> bool {
+        self.0 & PRIORITY == PRIORITY
+    }
+}
+
+impl Default for HeadersFlag {
+    /// Returns a `HeadersFlag` value with `END_HEADERS` set.
+    fn default() -> Self {
+        HeadersFlag(END_HEADERS)
+    }
+}
+
+impl From<HeadersFlag> for u8 {
+    fn from(src: HeadersFlag) -> u8 {
+        src.0
+    }
+}
+
+impl fmt::Debug for HeadersFlag {
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        util::debug_flags(fmt, self.0)
+            .flag_if(self.is_end_headers(), "END_HEADERS")
+            .flag_if(self.is_end_stream(), "END_STREAM")
+            .flag_if(self.is_padded(), "PADDED")
+            .flag_if(self.is_priority(), "PRIORITY")
+            .finish()
+    }
+}
+
+// ===== impl PushPromiseFlag =====
+
+impl PushPromiseFlag {
+    pub fn empty() -> PushPromiseFlag {
+        PushPromiseFlag(0)
+    }
+
+    pub fn load(bits: u8) -> PushPromiseFlag {
+        PushPromiseFlag(bits & ALL)
+    }
+
+    pub fn is_end_headers(&self) -> bool {
+        self.0 & END_HEADERS == END_HEADERS
+    }
+
+    pub fn set_end_headers(&mut self) {
+        self.0 |= END_HEADERS;
+    }
+
+    pub fn is_padded(&self) -> bool {
+        self.0 & PADDED == PADDED
+    }
+}
+
+impl Default for PushPromiseFlag {
+    /// Returns a `PushPromiseFlag` value with `END_HEADERS` set.
+    fn default() -> Self {
+        PushPromiseFlag(END_HEADERS)
+    }
+}
+
+impl From<PushPromiseFlag> for u8 {
+    fn from(src: PushPromiseFlag) -> u8 {
+        src.0
+    }
+}
+
+impl fmt::Debug for PushPromiseFlag {
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        util::debug_flags(fmt, self.0)
+            .flag_if(self.is_end_headers(), "END_HEADERS")
+            .flag_if(self.is_padded(), "PADDED")
+            .finish()
+    }
+}
+
+// ===== HeaderBlock =====
+
+impl HeaderBlock {
+    fn load(
+        &mut self,
+        src: &mut BytesMut,
+        max_header_list_size: usize,
+        decoder: &mut hpack::Decoder,
+    ) -> Result<(), Error> {
+        let mut reg = !self.fields.is_empty();
+        let mut malformed = self.is_malformed;
+        let mut header_list_way_too_large = false;
+        let max_header_list_abuse_size =
+            max_header_list_size.saturating_mul(MAX_HEADER_LIST_ABUSE_MULTIPLIER);
+
+        macro_rules! check_size {
+            () => {{
+                if self.decoded_size > max_header_list_abuse_size {
+                    tracing::trace!("load_hpack; header list size over abuse max");
+                    header_list_way_too_large = true;
+                    ControlFlow::Break(())
+                } else {
+                    if self.decoded_size >= max_header_list_size && !self.is_over_size {
+                        tracing::trace!("load_hpack; header list size over max");
+                        self.is_over_size = true;
+                    }
+                    ControlFlow::Continue(())
+                }
+            }};
+        }
+
+        macro_rules! set_pseudo {
+            ($field:ident, $val:expr) => {{
+                if reg {
+                    tracing::trace!("load_hpack; header malformed -- pseudo not at head of block");
+                    malformed = true;
+                } else if self.pseudo.$field.is_some() {
+                    tracing::trace!("load_hpack; header malformed -- repeated pseudo");
+                    malformed = true;
+                } else {
+                    let __val = $val;
+                    if !self.is_over_size {
+                        self.pseudo.$field = Some(__val);
+                    }
+                }
+            }};
+        }
+
+        let mut cursor = Cursor::new(src);
+
+        // If the header frame is malformed, we still have to continue decoding
+        // the headers. A malformed header frame is a stream level error, but
+        // the hpack state is connection level. In order to maintain correct
+        // state for other streams, the hpack decoding process must complete.
+        let res = decoder.decode_with_meta(&mut cursor, |decoded| {
+            let (header, size) = match decoded {
+                hpack::DecodedHeader::Header(header) => {
+                    let size = header.len();
+                    (Some(header), size)
+                }
+                hpack::DecodedHeader::Malformed { len } => (None, len),
+            };
+
+            self.decoded_size = self.decoded_size.saturating_add(size);
+            if check_size!().is_break() {
+                return ControlFlow::Break(());
+            }
+
+            let Some(header) = header else {
+                malformed = true;
+                return ControlFlow::Continue(());
+            };
+
+            use crate::hpack::Header::*;
+
+            match header {
+                Field { name, value } => {
+                    // Connection level header fields are not supported and must
+                    // result in a protocol error.
+
+                    if name == header::CONNECTION
+                        || name == header::TRANSFER_ENCODING
+                        || name == header::UPGRADE
+                        || name == "keep-alive"
+                        || name == "proxy-connection"
+                    {
+                        tracing::trace!("load_hpack; connection level header");
+                        malformed = true;
+                    } else if name == header::TE && value != "trailers" {
+                        tracing::trace!(
+                            "load_hpack; TE header not set to trailers; val={:?}",
+                            value
+                        );
+                        malformed = true;
+                    } else {
+                        reg = true;
+
+                        if !self.is_over_size && self.fields.try_append(name, value).is_err() {
+                            // HeaderMap capacity exceeded — treat as over-size
+                            // so the stream is rejected downstream (RST_STREAM / 431)
+                            // instead of panicking on the 24,577th unique header.
+                            self.is_over_size = true;
+                        }
+                    }
+                }
+                Authority(v) => set_pseudo!(authority, v),
+                Method(v) => set_pseudo!(method, v),
+                Scheme(v) => set_pseudo!(scheme, v),
+                Path(v) => set_pseudo!(path, v),
+                Protocol(v) => set_pseudo!(protocol, v),
+                Status(v) => set_pseudo!(status, v),
+            }
+
+            ControlFlow::Continue(())
+        });
+
+        match res {
+            Ok(()) => {}
+            Err(e) => {
+                self.is_malformed = malformed;
+                tracing::trace!("hpack decoding error; err={:?}", e);
+                return Err(e.into());
+            }
+        }
+
+        if header_list_way_too_large {
+            tracing::trace!("header list way too large; aborting connection");
+            return Err(Error::HeaderListWayTooLarge);
+        }
+
+        self.is_malformed = malformed;
+
+        Ok(())
+    }
+
+    fn into_encoding(self, encoder: &mut hpack::Encoder) -> EncodingHeaderBlock {
+        let mut hpack = encoder.take_scratch();
+        hpack.clear();
+        let headers = ordered_headers(self.pseudo, self.fields, self.field_order);
+
+        encoder.encode(headers, &mut hpack);
+
+        EncodingHeaderBlock { hpack }
+    }
+}
+
+fn calculate_headermap_size(map: &HeaderMap) -> usize {
+    map.iter()
+        .map(|(name, value)| decoded_header_size(name.as_str().len(), value.len()))
+        .fold(0, usize::saturating_add)
+}
+
+fn calculate_header_list_size(pseudo: &Pseudo, fields: &HeaderMap) -> usize {
+    let mut size = calculate_headermap_size(fields);
+
+    macro_rules! add_pseudo_size {
+        ($name:ident) => {
+            if let Some(value) = pseudo.$name.as_ref() {
+                size = size.saturating_add(decoded_header_size(
+                    stringify!($name).len() + 1,
+                    value.as_str().len(),
+                ));
+            }
+        };
+    }
+
+    add_pseudo_size!(method);
+    add_pseudo_size!(scheme);
+    add_pseudo_size!(status);
+    add_pseudo_size!(authority);
+    add_pseudo_size!(path);
+    add_pseudo_size!(protocol);
+    size
+}
+
+fn decoded_header_size(name: usize, value: usize) -> usize {
+    32usize.saturating_add(name).saturating_add(value)
+}
+
+#[cfg(test)]
+mod test {
+    use std::iter::FromIterator;
+
+    use super::*;
+    use crate::{
+        frame,
+        hpack::{Encoder, huffman},
+    };
+
+    #[test]
+    fn ordered_headers_follows_the_requested_field_order() {
+        let mut fields = HeaderMap::new();
+        fields.insert("x-a", HeaderValue::from_static("1"));
+        fields.insert("x-b", HeaderValue::from_static("2"));
+        fields.insert("x-c", HeaderValue::from_static("3"));
+
+        let headers = ordered_headers(
+            Pseudo::default(),
+            fields,
+            Some(vec![
+                HeaderName::from_static("x-c"),
+                HeaderName::from_static("x-a"),
+            ]),
+        );
+        let names: Vec<_> = headers
+            .into_iter()
+            .filter_map(|header| match header {
+                hpack::Header::Field {
+                    name: Some(name), ..
+                } => Some(name.as_str().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["x-c", "x-a", "x-b"]);
+    }
+
+    #[test]
+    fn test_nameless_header_at_resume() {
+        let mut encoder = Encoder::default();
+        let mut dst = BytesMut::new();
+
+        let headers = Headers::new(
+            StreamId::ZERO,
+            Default::default(),
+            HeaderMap::from_iter(vec![
+                (
+                    HeaderName::from_static("hello"),
+                    HeaderValue::from_static("world"),
+                ),
+                (
+                    HeaderName::from_static("hello"),
+                    HeaderValue::from_static("zomg"),
+                ),
+                (
+                    HeaderName::from_static("hello"),
+                    HeaderValue::from_static("sup"),
+                ),
+            ]),
+        );
+
+        let continuation = headers
+            .encode(&mut encoder, &mut (&mut dst).limit(frame::HEADER_LEN + 8))
+            .unwrap();
+
+        assert_eq!(17, dst.len());
+        assert_eq!([0, 0, 8, 1, 0, 0, 0, 0, 0], &dst[0..9]);
+        assert_eq!(&[0x40, 0x80 | 4], &dst[9..11]);
+        assert_eq!("hello", huff_decode(&dst[11..15]));
+        assert_eq!(0x80 | 4, dst[15]);
+
+        let mut world = dst[16..17].to_owned();
+
+        dst.clear();
+
+        assert!(
+            continuation
+                .encode(&mut (&mut dst).limit(frame::HEADER_LEN + 16))
+                .is_none()
+        );
+
+        world.extend_from_slice(&dst[9..12]);
+        assert_eq!("world", huff_decode(&world));
+
+        assert_eq!(24, dst.len());
+        assert_eq!([0, 0, 15, 9, 4, 0, 0, 0, 0], &dst[0..9]);
+
+        // // Next is not indexed
+        assert_eq!(&[15, 47, 0x80 | 3], &dst[12..15]);
+        assert_eq!("zomg", huff_decode(&dst[15..18]));
+        assert_eq!(&[15, 47, 0x80 | 3], &dst[18..21]);
+        assert_eq!("sup", huff_decode(&dst[21..]));
+    }
+
+    #[test]
+    fn stream_dependency_preserves_flags_and_ignores_self_dependency() {
+        let stream_id = StreamId::from(3);
+        let mut headers = Headers::trailers(stream_id, HeaderMap::new());
+
+        headers.set_stream_dependency(StreamDependency::new(StreamId::zero(), 15, false));
+        assert!(headers.flags.is_end_headers());
+        assert!(headers.flags.is_end_stream());
+        assert!(headers.flags.is_priority());
+
+        let mut self_dependent = Headers::new(stream_id, Pseudo::default(), HeaderMap::new());
+        self_dependent.set_stream_dependency(StreamDependency::new(stream_id, 15, false));
+        assert!(!self_dependent.flags.is_priority());
+        assert!(self_dependent.stream_dep.is_none());
+    }
+
+    fn huff_decode(src: &[u8]) -> BytesMut {
+        let mut buf = BytesMut::new();
+        huffman::decode(src, &mut buf).unwrap()
+    }
+
+    #[test]
+    fn test_connect_request_pseudo_headers_omits_path_and_scheme() {
+        // CONNECT requests MUST NOT include :scheme & :path pseudo-header fields
+        // See: https://datatracker.ietf.org/doc/html/rfc9113#section-8.5
+
+        assert_eq!(
+            Pseudo::request(
+                Method::CONNECT,
+                Uri::from_static("https://example.com:8443"),
+                None,
+            ),
+            Pseudo {
+                method: Method::CONNECT.into(),
+                authority: BytesStr::from_static("example.com:8443").into(),
+                ..Default::default()
+            }
+        );
+
+        assert_eq!(
+            Pseudo::request(
+                Method::CONNECT,
+                Uri::from_static("https://example.com/test"),
+                None,
+            ),
+            Pseudo {
+                method: Method::CONNECT.into(),
+                authority: BytesStr::from_static("example.com").into(),
+                ..Default::default()
+            }
+        );
+
+        assert_eq!(
+            Pseudo::request(Method::CONNECT, Uri::from_static("example.com:8443"), None,),
+            Pseudo {
+                method: Method::CONNECT.into(),
+                authority: BytesStr::from_static("example.com:8443").into(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_extended_connect_request_pseudo_headers_includes_path_and_scheme() {
+        // On requests that contain the :protocol pseudo-header field, the
+        // :scheme and :path pseudo-header fields of the target URI (see
+        // Section 5) MUST also be included.
+        // See: https://datatracker.ietf.org/doc/html/rfc8441#section-4
+
+        assert_eq!(
+            Pseudo::request(
+                Method::CONNECT,
+                Uri::from_static("https://example.com:8443"),
+                Protocol::from_static("the-bread-protocol").into(),
+            ),
+            Pseudo {
+                method: Method::CONNECT.into(),
+                authority: BytesStr::from_static("example.com:8443").into(),
+                scheme: BytesStr::from_static("https").into(),
+                path: BytesStr::from_static("/").into(),
+                protocol: Protocol::from_static("the-bread-protocol").into(),
+                ..Default::default()
+            }
+        );
+
+        assert_eq!(
+            Pseudo::request(
+                Method::CONNECT,
+                Uri::from_static("https://example.com:8443/test"),
+                Protocol::from_static("the-bread-protocol").into(),
+            ),
+            Pseudo {
+                method: Method::CONNECT.into(),
+                authority: BytesStr::from_static("example.com:8443").into(),
+                scheme: BytesStr::from_static("https").into(),
+                path: BytesStr::from_static("/test").into(),
+                protocol: Protocol::from_static("the-bread-protocol").into(),
+                ..Default::default()
+            }
+        );
+
+        assert_eq!(
+            Pseudo::request(
+                Method::CONNECT,
+                Uri::from_static("http://example.com/a/b/c"),
+                Protocol::from_static("the-bread-protocol").into(),
+            ),
+            Pseudo {
+                method: Method::CONNECT.into(),
+                authority: BytesStr::from_static("example.com").into(),
+                scheme: BytesStr::from_static("http").into(),
+                path: BytesStr::from_static("/a/b/c").into(),
+                protocol: Protocol::from_static("the-bread-protocol").into(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_options_request_with_empty_path_has_asterisk_as_pseudo_path() {
+        // an OPTIONS request for an "http" or "https" URI that does not include a path component;
+        // these MUST include a ":path" pseudo-header field with a value of '*' (see Section 7.1 of [HTTP]).
+        // See: https://datatracker.ietf.org/doc/html/rfc9113#section-8.3.1
+        assert_eq!(
+            Pseudo::request(Method::OPTIONS, Uri::from_static("example.com:8080"), None,),
+            Pseudo {
+                method: Method::OPTIONS.into(),
+                authority: BytesStr::from_static("example.com:8080").into(),
+                path: BytesStr::from_static("*").into(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn test_try_append_prevents_panic_on_max_size_reached() {
+        // Verify that decoding >24,577 unique headers sets `is_over_size`
+        // instead of panicking via HeaderMap::append().
+        //
+        // HeaderMap::MAX_SIZE = 32,768. With 75% load factor, max entries = 24,576.
+        // try_append returns Err(MaxSizeReached) at entry 24,577.
+        // Before the fix (using append), this panicked.
+        //
+        // We manually construct HPACK bytes for 25,000 unique headers because
+        // creating a HeaderMap with that many entries also panics on construction.
+
+        // Build HPACK-encoded block:
+        // Pseudo-headers (indexed refs to static table):
+        //   :method GET         → 0x82 (static index 2)
+        //   :scheme http        → 0x86 (static index 6)
+        //   :path /             → 0x84 (static index 4)
+        //   :authority "localhost" → literal with indexing (name index 0)
+        //
+        // Then 25,000 unique headers: "literal without indexing, new name"
+        //   0x00 → literal without indexing, name index 0
+        //   <name_len> <name_bytes>
+        //   <value_len> <value_bytes>
+
+        let num_headers = 25_000;
+
+        // Build the HPACK block
+        let mut hpack = Vec::new();
+
+        // Pseudo-headers
+        hpack.push(0x82u8); // :method GET (static index 2)
+        hpack.push(0x86); // :scheme http (static index 6)
+        hpack.push(0x84); // :path / (static index 4)
+
+        // :authority "localhost" — literal with incremental indexing
+        hpack.push(0x41); // literal with indexing, name index 1 (= ":authority")
+        hpack.push(0x09); // value length 9
+        hpack.extend_from_slice(b"localhost");
+
+        // 25,000 unique headers: "literal without indexing, new name"
+        // Format: 0x00 + name_len + name + value_len + value
+        for i in 0..num_headers {
+            let name = format!("x-h-{i}");
+            hpack.push(0x00u8); // literal without indexing, name index 0
+            hpack.push(name.len() as u8);
+            hpack.extend_from_slice(name.as_bytes());
+            hpack.push(1u8); // value length 1
+            hpack.push(b'v');
+        }
+
+        // Build the HTTP/2 HEADERS frame: 9-byte header + HPACK payload
+        let payload_len = hpack.len();
+        let mut frame = BytesMut::with_capacity(9 + payload_len);
+
+        // Frame header: 3 bytes length, 1 byte type (0x01=HEADERS), 1 byte flags, 4 bytes stream_id
+        frame.put_u8(((payload_len >> 16) & 0xFF) as u8);
+        frame.put_u8(((payload_len >> 8) & 0xFF) as u8);
+        frame.put_u8((payload_len & 0xFF) as u8);
+        frame.put_u8(0x01); // type: HEADERS
+        frame.put_u8(0x04); // flags: END_HEADERS
+        frame.put_u32(1); // stream_id: 1
+
+        frame.extend_from_slice(&hpack);
+
+        // Parse the HEADERS frame
+        let head = Head::parse(&frame[..9]);
+        let payload = BytesMut::from(&frame[9..]);
+        let (mut headers, mut hpack_data) = Headers::load(head, payload, 0).unwrap();
+        // hpack_data contains the HPACK payload (no padding/priority in our frame)
+
+        // Decode the HPACK block — this should NOT panic
+        let mut decoder = hpack::Decoder::new(4096);
+        const DEFAULT_MAX_HEADER_LIST_SIZE: usize = 16 << 20; // 16 MB
+        headers
+            .load_hpack(&mut hpack_data, DEFAULT_MAX_HEADER_LIST_SIZE, &mut decoder)
+            .expect("load_hpack should return Ok");
+
+        // Verify that is_over_size was set (try_append returned Err)
+        assert!(
+            headers.is_over_size(),
+            "is_over_size should be true when HeaderMap capacity is exceeded"
+        );
+    }
+
+    #[test]
+    fn test_non_option_and_non_connect_requests_include_path_and_scheme() {
+        let methods = [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::HEAD,
+            Method::PATCH,
+            Method::TRACE,
+        ];
+
+        for method in methods {
+            assert_eq!(
+                Pseudo::request(
+                    method.clone(),
+                    Uri::from_static("http://example.com:8080"),
+                    None,
+                ),
+                Pseudo {
+                    method: method.clone().into(),
+                    authority: BytesStr::from_static("example.com:8080").into(),
+                    scheme: BytesStr::from_static("http").into(),
+                    path: BytesStr::from_static("/").into(),
+                    ..Default::default()
+                }
+            );
+            assert_eq!(
+                Pseudo::request(
+                    method.clone(),
+                    Uri::from_static("https://example.com/a/b/c"),
+                    None,
+                ),
+                Pseudo {
+                    method: method.into(),
+                    authority: BytesStr::from_static("example.com").into(),
+                    scheme: BytesStr::from_static("https").into(),
+                    path: BytesStr::from_static("/a/b/c").into(),
+                    ..Default::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn test_pseudo_order() {
+        let order = PseudoOrder::builder().build();
+        assert!(!order.ids.is_empty());
+        assert_eq!(order.ids.len(), PseudoId::DEFAULT_STACK_SIZE);
+        assert_eq!(order.ids.as_slice(), PseudoId::DEFAULT_IDS);
+    }
+
+    #[test]
+    fn test_pseudo_order_duplicate() {
+        let order = PseudoOrder::builder()
+            .push(PseudoId::Scheme)
+            .push(PseudoId::Scheme)
+            .build();
+
+        assert_eq!(order.ids.len(), PseudoId::DEFAULT_IDS.len());
+        assert_eq!(order.ids[0], PseudoId::Scheme);
+        assert_ne!(order.ids[1], PseudoId::Scheme);
+    }
+}

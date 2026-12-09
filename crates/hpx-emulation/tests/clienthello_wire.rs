@@ -5,7 +5,7 @@
 //! socket, without trusting the configuration structs or needing a TLS
 //! server certificate.
 
-#![cfg(feature = "boring-tls")]
+#![cfg(feature = "emulation")]
 #![allow(missing_docs)]
 #![allow(
     clippy::allow_attributes,

@@ -285,6 +285,66 @@ mod tests {
     #[test]
     fn empty_path_returns_none() {
         let p = Path2D::new();
+        assert!(p.is_empty());
         assert!(p.to_skia_path().is_none());
+    }
+
+    #[test]
+    fn all_command_variants_build_path() {
+        let mut p = Path2D::new();
+        p.move_to(1.0, 2.0);
+        p.line_to(3.0, 4.0);
+        p.bezier_curve_to(5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+        p.quadratic_curve_to(11.0, 12.0, 13.0, 14.0);
+        p.arc(20.0, 20.0, 5.0, 0.0, std::f32::consts::FRAC_PI_2, false);
+        p.arc_to(20.0, 20.0, 30.0, 30.0, 2.0);
+        p.ellipse(
+            40.0,
+            40.0,
+            10.0,
+            5.0,
+            std::f32::consts::FRAC_PI_4,
+            0.0,
+            std::f32::consts::TAU,
+            false,
+        );
+        p.rect(0.0, 0.0, 10.0, 10.0);
+        p.close_path();
+        let path = p.to_skia_path().expect("path");
+        assert!(!path.is_empty());
+        assert!(!p.is_empty());
+    }
+
+    #[test]
+    fn clear_removes_commands() {
+        let mut p = Path2D::new();
+        p.rect(0.0, 0.0, 10.0, 10.0);
+        assert!(!p.is_empty());
+        p.clear();
+        assert!(p.is_empty());
+        assert!(p.to_skia_path().is_none());
+    }
+
+    #[test]
+    fn arc_sweep_wraps_and_clamps() {
+        let mut p = Path2D::new();
+        p.arc(0.0, 0.0, 1.0, 1.0, 0.0, false);
+        p.arc(0.0, 0.0, 1.0, 0.0, 10.0, false);
+        p.arc(0.0, 0.0, 1.0, 0.0, 1.0, true);
+        p.arc(0.0, 0.0, 1.0, 1.0, 0.0, true);
+        assert!(p.to_skia_path().is_some());
+    }
+
+    #[test]
+    fn ellipse_handles_zero_and_wrapped_sweep() {
+        let mut p = Path2D::new();
+        // Zero sweep returns after the initial line.
+        p.ellipse(0.0, 0.0, 5.0, 3.0, 0.0, 1.0, 1.0, false);
+        // Negative sweep wraps up to a full turn.
+        p.ellipse(0.0, 0.0, 5.0, 3.0, 0.5, 1.0, 0.0, false);
+        // Clockwise sweep wrapping and clamping.
+        p.ellipse(0.0, 0.0, 5.0, 3.0, 0.0, 0.0, 10.0, true);
+        p.ellipse(0.0, 0.0, 5.0, 3.0, 0.0, 1.0, 0.0, true);
+        assert!(p.to_skia_path().is_some());
     }
 }

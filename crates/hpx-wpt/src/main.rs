@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let tests = read_list(&cli.list)?;
-    let report = run(&cli.root, &tests, Duration::from_secs(cli.timeout)).await?;
+    let report = Box::pin(run(&cli.root, &tests, Duration::from_secs(cli.timeout))).await?;
     if let Some(parent) = cli.report.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -60,5 +60,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.pass_rate * 100.0,
         report.tests.len()
     );
+    if !report.all_passed() {
+        return Err(format!(
+            "WPT run failed: {} of {} files did not pass",
+            report.failed_files(),
+            report.tests.len()
+        )
+        .into());
+    }
     Ok(())
 }

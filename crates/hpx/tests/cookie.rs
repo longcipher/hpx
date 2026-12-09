@@ -399,3 +399,106 @@ async fn cookie_request_level_compression() {
         .await
         .unwrap();
 }
+
+fn cookie_header(jar: &Jar, uri: &str) -> String {
+    use hpx::cookie::{CookieStore, Cookies};
+    let uri = uri.parse::<http::Uri>().unwrap();
+    match jar.cookies(&uri) {
+        Cookies::Compressed(value) => value.to_str().unwrap_or_default().to_string(),
+        Cookies::Uncompressed(values) => values
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect::<Vec<_>>()
+            .join("; "),
+        Cookies::Empty => String::new(),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn domain_attribute_is_canonicalized() {
+    let jar = Jar::default();
+    jar.add_cookie_str("a=1; Domain=.EXAMPLE.com", "http://example.com/");
+    assert_eq!(cookie_header(&jar, "http://www.example.com/"), "a=1");
+}
+
+#[test]
+fn invalid_path_attribute_falls_back_to_default_path() {
+    let jar = Jar::default();
+    jar.add_cookie_str("a=1; Path=relative", "http://example.com/dir/page");
+    assert_eq!(cookie_header(&jar, "http://example.com/dir/other"), "a=1");
+    assert_eq!(cookie_header(&jar, "http://example.com/"), "");
+}
+
+#[test]
+fn cookie_prefixes_require_a_secure_origin() {
+    let jar = Jar::default();
+    jar.add_cookie_str("__Host-a=1; Secure; Path=/", "http://example.com/");
+    jar.add_cookie_str("__Secure-b=1; Secure", "http://example.com/");
+    // `__Host-` also requires Path=/ and no Domain.
+    jar.add_cookie_str("__Host-c=1; Secure", "https://example.com/");
+    jar.add_cookie_str(
+        "__Host-d=1; Secure; Path=/; Domain=example.com",
+        "https://example.com/",
+    );
+    assert_eq!(cookie_header(&jar, "https://example.com/"), "");
+}
+
+#[test]
+fn cookie_count_is_bounded() {
+    let jar = Jar::default();
+    for index in 0..1000 {
+        jar.add_cookie_str(
+            &format!("k{index}=v; Path=/p{index}"),
+            "http://example.com/",
+        );
+    }
+    assert!(
+        jar.get_all().len() <= 180,
+        "per-domain cookie cap not enforced: {}",
+        jar.get_all().len()
+    );
+}
+
+#[test]
+fn cookies_are_ordered_by_descending_path_length() {
+    let jar = Jar::default();
+    jar.add_cookie_str("root=1; Path=/", "http://example.com/");
+    jar.add_cookie_str("deep=1; Path=/deep/path", "http://example.com/deep/path");
+    jar.add_cookie_str("shallow=1; Path=/deep", "http://example.com/deep/path");
+    assert_eq!(
+        cookie_header(&jar, "http://example.com/deep/path/x"),
+        "deep=1; shallow=1; root=1"
+    );
+}
+
+#[test]
+fn remove_uses_the_matching_path() {
+    let jar = Jar::default();
+    jar.add_cookie_str("a=1; Path=/foo", "http://example.com/foo/bar");
+    jar.remove("a", "http://example.com/foo/bar");
+    assert_eq!(cookie_header(&jar, "http://example.com/foo/bar"), "");
+}
+
+#[test]
+fn remove_without_explicit_path_removes_the_stored_longer_path() {
+    let jar = Jar::default();
+    // The URI's default path is `/`, but the cookie lives under `/foo`.
+    jar.add_cookie_str("a=1; Path=/foo", "http://example.com/foo");
+    jar.remove("a", "http://example.com/foo");
+    assert_eq!(cookie_header(&jar, "http://example.com/foo"), "");
+}
+
+#[test]
+fn remove_with_explicit_path_keeps_other_paths() {
+    let jar = Jar::default();
+    jar.add_cookie_str("a=1; Path=/foo", "http://example.com/foo");
+    jar.add_cookie_str("a=2; Path=/foo/bar", "http://example.com/foo/bar");
+
+    let mut target = cookie::Cookie::new("a", "2");
+    target.set_path("/foo/bar");
+    jar.remove(target, "http://example.com/foo/bar");
+
+    assert_eq!(cookie_header(&jar, "http://example.com/foo/bar"), "a=1");
+    assert_eq!(cookie_header(&jar, "http://example.com/foo"), "a=1");
+}

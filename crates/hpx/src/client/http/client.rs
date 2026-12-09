@@ -145,6 +145,10 @@ impl Drop for PoisonOnCancel {
 pub struct ConnectRequest {
     uri: Uri,
     identifier: ConnectIdentity,
+    /// Whether the request that triggered this connection is idempotent and
+    /// may therefore use 0-RTT early data.
+    #[cfg(feature = "http3")]
+    allow_0rtt: bool,
 }
 
 impl fmt::Debug for ConnectRequest {
@@ -174,6 +178,8 @@ impl ConnectRequest {
                 ConnectExtra::new(uri, identifier),
                 HASHER,
             )),
+            #[cfg(feature = "http3")]
+            allow_0rtt: false,
         }
     }
 
@@ -211,6 +217,29 @@ impl ConnectRequest {
         let extra = identity.as_ref().as_ref();
         Some(Self::new(extra.uri().clone(), extra.options().cloned()))
     }
+
+    /// Allow 0-RTT only for idempotent requests.
+    #[cfg(feature = "http3")]
+    pub(crate) fn set_allow_0rtt(&mut self, allow: bool) {
+        self.allow_0rtt = allow;
+    }
+
+    /// Whether this connection may use 0-RTT early data.
+    #[cfg(feature = "http3")]
+    pub(crate) const fn allow_0rtt(&self) -> bool {
+        self.allow_0rtt
+    }
+}
+
+/// Methods that may be replayed safely under 0-RTT.
+#[cfg(feature = "http3")]
+fn method_is_idempotent(method: &http::Method) -> bool {
+    method == http::Method::GET
+        || method == http::Method::HEAD
+        || method == http::Method::OPTIONS
+        || method == http::Method::TRACE
+        || method == http::Method::PUT
+        || method == http::Method::DELETE
 }
 
 /// A HttpClient to make outgoing HTTP requests.
@@ -377,7 +406,12 @@ where
             }
         }
 
+        #[cfg(feature = "http3")]
+        let mut connect_req = ConnectRequest::new(uri, options);
+        #[cfg(not(feature = "http3"))]
         let connect_req = ConnectRequest::new(uri, options);
+        #[cfg(feature = "http3")]
+        connect_req.set_allow_0rtt(method_is_idempotent(req.method()));
         ResponseFuture::new(this.send_request(req, connect_req))
     }
 
@@ -2236,10 +2270,48 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
+    use std::{num::NonZeroU32, time::Duration};
+
     use http::Uri;
 
-    use super::{ConnectRequest, PoisonOnCancel};
+    #[cfg(feature = "http3")]
+    use super::method_is_idempotent;
+    use super::{ConnectRequest, PoisonOnCancel, Ver};
     use crate::client::{conn::Connected, layer::config::RequestOptions};
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn connect_request_0rtt_is_opt_in() {
+        let mut request = ConnectRequest::new(
+            Uri::from_static("https://example.com/"),
+            None::<RequestOptions>,
+        );
+        assert!(!request.allow_0rtt());
+        request.set_allow_0rtt(true);
+        assert!(request.allow_0rtt());
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn only_idempotent_methods_allow_0rtt() {
+        for method in [
+            http::Method::GET,
+            http::Method::HEAD,
+            http::Method::OPTIONS,
+            http::Method::TRACE,
+            http::Method::PUT,
+            http::Method::DELETE,
+        ] {
+            assert!(method_is_idempotent(&method), "{method}");
+        }
+        for method in [
+            http::Method::POST,
+            http::Method::PATCH,
+            http::Method::CONNECT,
+        ] {
+            assert!(!method_is_idempotent(&method), "{method}");
+        }
+    }
 
     #[test]
     fn poison_on_cancel_poisons_only_unfinished_requests() {
@@ -2278,5 +2350,58 @@ mod tests {
                 .map(|authority| authority.as_str()),
             Some("example.com")
         );
+    }
+    #[test]
+    fn builder_setters_update_pool_and_protocol_config() {
+        use super::Builder;
+        use crate::client::core::rt::{TokioExecutor, TokioTimer};
+
+        let mut builder = Builder::new(TokioExecutor::new())
+            .pool_idle_timeout(Some(Duration::from_secs(10)))
+            .pool_stale_after(Some(Duration::from_secs(20)))
+            .pool_max_idle_per_host(3)
+            .pool_max_size(NonZeroU32::new(4))
+            .pool_timer(TokioTimer::new())
+            .http2_only(true);
+        assert_eq!(
+            builder.pool_config.idle_timeout,
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            builder.pool_config.stale_after,
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(builder.pool_config.max_idle_per_host, 3);
+        assert_eq!(builder.pool_config.max_pool_size, NonZeroU32::new(4));
+        assert!(builder.pool_timer.is_some());
+        assert!(matches!(builder.config.ver, Ver::Http2));
+
+        builder = builder
+            .http2_only(false)
+            .retry_canceled_requests(false)
+            .set_host(false);
+        assert!(matches!(builder.config.ver, Ver::Auto));
+        assert!(!builder.config.retry_canceled_requests);
+        assert!(!builder.config.set_host);
+
+        #[cfg(feature = "http3")]
+        {
+            builder = builder.http3_only(true);
+            assert!(matches!(builder.config.ver, Ver::Http3));
+            builder = builder.http3_only(false);
+            assert!(matches!(builder.config.ver, Ver::Auto));
+        }
+
+        #[cfg(feature = "http1")]
+        {
+            builder = builder.http1_options(crate::http1::Http1Options::default());
+        }
+        #[cfg(feature = "http2")]
+        {
+            builder = builder
+                .http2_options(crate::http2::Http2Options::default())
+                .http2_timer(TokioTimer::new());
+        }
+        assert!(format!("{builder:?}").contains("Builder"));
     }
 }

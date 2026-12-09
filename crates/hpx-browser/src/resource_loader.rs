@@ -152,6 +152,31 @@ pub struct LoadedResource {
     pub content_type: Option<String>,
 }
 
+/// One subresource request as seen by the network layer.
+///
+/// Mirrors the fields CDP needs for `Network.requestWillBeSent`,
+/// `Network.responseReceived`, `Network.loadingFinished` and
+/// `Network.loadingFailed`, and keeps the body for `Network.getResponseBody`.
+#[derive(Debug, Clone)]
+pub struct NetworkResource {
+    pub url: String,
+    /// CDP `Network.*` resource type string.
+    pub request_type: &'static str,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub mime_type: Option<String>,
+    pub body: Vec<u8>,
+    pub error: Option<String>,
+}
+
+enum FetchOutcome {
+    Loaded {
+        loaded: LoadedResource,
+        network: NetworkResource,
+    },
+    Failed(NetworkResource),
+}
+
 /// Fetch all resources concurrently through the SSRF-guarded
 /// [`HttpClient`](crate::net::HttpClient).
 ///
@@ -169,9 +194,21 @@ pub async fn fetch_resources(
     block_types: &HashSet<ResourceType>,
     max_concurrent: usize,
 ) -> Vec<LoadedResource> {
+    fetch_resources_with_log(client, urls, block_types, max_concurrent)
+        .await
+        .0
+}
+
+/// Like [`fetch_resources`], but also returns the per-request network log.
+pub async fn fetch_resources_with_log(
+    client: &crate::net::HttpClient,
+    urls: Vec<ResourceUrl>,
+    block_types: &HashSet<ResourceType>,
+    max_concurrent: usize,
+) -> (Vec<LoadedResource>, Vec<NetworkResource>) {
     let filtered = filter_by_block_types(urls, block_types);
     if filtered.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent));
@@ -195,32 +232,79 @@ pub async fn fetch_resources(
 
                 match result {
                     Ok(Ok(resp)) => {
-                        let content_type = resp.headers.get("content-type").map(|s| s.to_string());
-                        let url = resp.url.clone();
-                        let text = resp.text();
-                        Some(LoadedResource {
-                            url,
+                        let content_type = resp.headers.get("content-type").cloned();
+                        let network = NetworkResource {
+                            url: resp.url.clone(),
+                            request_type: cdp_request_type(resource.resource_type),
+                            status: resp.status,
+                            headers: resp
+                                .headers
+                                .iter()
+                                .map(|(name, value)| (name.clone(), value.clone()))
+                                .collect(),
+                            mime_type: content_type.clone(),
+                            body: resp.body.clone(),
+                            error: None,
+                        };
+                        let loaded = LoadedResource {
+                            url: resp.url.clone(),
                             resource_type: resource.resource_type,
-                            content: text,
+                            content: resp.text(),
                             content_type,
-                        })
+                        };
+                        Some(FetchOutcome::Loaded { loaded, network })
                     }
-                    _ => None,
+                    Ok(Err(error)) => Some(FetchOutcome::Failed(NetworkResource {
+                        url: resource.url,
+                        request_type: cdp_request_type(resource.resource_type),
+                        status: 0,
+                        headers: Vec::new(),
+                        mime_type: None,
+                        body: Vec::new(),
+                        error: Some(error.to_string()),
+                    })),
+                    Err(_) => Some(FetchOutcome::Failed(NetworkResource {
+                        url: resource.url,
+                        request_type: cdp_request_type(resource.resource_type),
+                        status: 0,
+                        headers: Vec::new(),
+                        mime_type: None,
+                        body: Vec::new(),
+                        error: Some("request timed out".to_string()),
+                    })),
                 }
             });
         }
 
-        let mut results = Vec::new();
+        let mut resources = Vec::new();
+        let mut log = Vec::new();
         while let Some(res) = set.join_next().await {
-            if let Ok(Some(loaded)) = res {
-                results.push(loaded);
+            match res {
+                Ok(Some(FetchOutcome::Loaded { loaded, network })) => {
+                    resources.push(loaded);
+                    log.push(network);
+                }
+                Ok(Some(FetchOutcome::Failed(network))) => log.push(network),
+                _ => {}
             }
         }
-        results
+        (resources, log)
     })
     .await;
 
     total.unwrap_or_default()
+}
+
+/// CDP `Network.*` resource type for a fetched resource.
+#[must_use]
+pub fn cdp_request_type(resource_type: ResourceType) -> &'static str {
+    match resource_type {
+        ResourceType::Stylesheet => "Stylesheet",
+        ResourceType::Script => "Script",
+        ResourceType::Image => "Image",
+        ResourceType::Font => "Font",
+        ResourceType::Media => "Media",
+    }
 }
 
 /// Filter resources by blocked types.

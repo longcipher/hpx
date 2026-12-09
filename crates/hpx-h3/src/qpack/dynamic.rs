@@ -279,7 +279,7 @@ impl DynamicTable {
 
     pub const fn set_max_blocked(&mut self, max: usize) -> Result<(), Error> {
         // TODO handle existing data
-        if max >= SETTINGS_MAX_BLOCKED_STREAMS_MAX {
+        if max > SETTINGS_MAX_BLOCKED_STREAMS_MAX {
             return Err(Error::MaxBlockedStreamsTooLarge);
         }
         self.blocked_max = max;

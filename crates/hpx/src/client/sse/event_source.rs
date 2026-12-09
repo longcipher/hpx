@@ -576,4 +576,111 @@ mod builder_tests {
         assert_eq!(ev.as_message().unwrap().event, "tick");
         assert!(ev.into_message().is_some());
     }
+    #[test]
+    fn builder_applies_all_options() {
+        let retry = SseRetryConfig {
+            max_retries: 3,
+            max_backoff_ms: 1000,
+            min_sleep_ms: 10,
+            backoff_multiplier: 1.5,
+            jitter: false,
+        };
+        let source = EventSource::builder(dummy_request())
+            .retry_config(retry)
+            .initial_reconnection_time(Duration::from_millis(1234))
+            .max_payload_size(NonZeroUsize::new(4096).expect("size"))
+            .last_event_id("id")
+            .retry_transient_errors(true)
+            .successful_connection_threshold(Duration::from_secs(9))
+            .build();
+        assert_eq!(source.reconnection_time_ms, 1234);
+        assert_eq!(source.retry_config.max_retries, 3);
+        assert!(source.retry_transient_errors);
+        assert_eq!(
+            source.successful_connection_threshold,
+            Duration::from_secs(9)
+        );
+        assert_eq!(source.last_event_id().map(|id| &**id), Some("id"));
+        assert_eq!(source.ready_state(), ReadyState::Connecting);
+        assert!(format!("{source:?}").contains("EventSource"));
+        let ext = dummy_request()
+            .into_event_source_builder()
+            .last_event_id("ext")
+            .build();
+        assert_eq!(ext.last_event_id().map(|id| &**id), Some("ext"));
+    }
+
+    #[test]
+    fn event_source_new_and_force_reconnect() {
+        let mut source = EventSource::new(dummy_request());
+        assert_eq!(source.ready_state(), ReadyState::Connecting);
+        source.force_reconnect();
+        assert_eq!(source.ready_state(), ReadyState::Connecting);
+        source.force_reconnect_with_id(Some(Arc::from("next")));
+        assert_eq!(source.last_event_id().map(|id| &**id), Some("next"));
+        source.close();
+        assert_eq!(source.ready_state(), ReadyState::Closed);
+    }
+
+    #[test]
+    fn error_display_and_source_cover_all_variants() {
+        let too_large = Error::PayloadTooLarge(PayloadTooLargeError);
+        assert!(too_large.to_string().contains("oversized"));
+        assert!(std::error::Error::source(&too_large).is_some());
+
+        let transport = Error::from(crate::Error::builder("transport"));
+        assert!(transport.to_string().contains("transport"));
+        assert!(std::error::Error::source(&transport).is_some());
+
+        let invalid = HeaderValue::from_str("bad\nvalue").expect_err("invalid header");
+        let error = Error::InvalidLastEventId(invalid);
+        assert!(error.to_string().contains("Last-Event-ID"));
+        assert!(std::error::Error::source(&error).is_some());
+
+        assert!(
+            Error::Status(http::StatusCode::BAD_GATEWAY)
+                .to_string()
+                .contains("502")
+        );
+        assert!(
+            Error::InvalidContentType
+                .to_string()
+                .contains("Content-Type")
+        );
+        assert!(Error::MissingContentType.to_string().contains("missing"));
+        let timeout = Error::Timeout(
+            3,
+            SseErrorEvent::Http(http::StatusCode::SERVICE_UNAVAILABLE),
+        );
+        assert!(timeout.to_string().contains("3 attempts"));
+        assert!(timeout.to_string().contains("503"));
+
+        assert!(SseErrorEvent::Eof.to_string().contains("EOF"));
+        assert!(
+            SseErrorEvent::Http(http::StatusCode::TOO_MANY_REQUESTS)
+                .to_string()
+                .contains("429")
+        );
+        let network = SseErrorEvent::Network(crate::Error::builder("network"));
+        assert!(network.to_string().contains("network"));
+        assert!(std::error::Error::source(&network).is_some());
+        assert!(std::error::Error::source(&SseErrorEvent::Eof).is_none());
+    }
+
+    #[test]
+    fn high_level_event_helpers() {
+        let message = MessageEvent {
+            event: "message".into(),
+            data: "data".into(),
+            last_event_id: None,
+        };
+        let event = SseEvent::from(message.clone());
+        assert!(event.as_message().is_some());
+        assert_eq!(event.into_message().expect("message"), message);
+        assert!(SseEvent::Open.into_message().is_none());
+        assert!(SseEvent::Error(SseErrorEvent::Eof).as_message().is_none());
+        assert_eq!(ReadyState::Connecting as u8, 0);
+        assert_eq!(ReadyState::Open as u8, 1);
+        assert_eq!(ReadyState::Closed as u8, 2);
+    }
 }

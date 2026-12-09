@@ -440,3 +440,280 @@ mod tests {
         assert!(resident_rss_mb(std::process::id()).is_some());
     }
 }
+
+#[cfg(test)]
+mod extra_tests {
+    use std::process::{Command, Stdio};
+
+    use clap::Parser;
+
+    use super::*;
+
+    fn cli(args: &[&str]) -> Cli {
+        let mut full = vec!["hpxless"];
+        full.extend_from_slice(args);
+        Cli::parse_from(full)
+    }
+
+    fn fake_slot(port: u16, served: usize) -> WorkerSlot {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("child");
+        WorkerSlot {
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            child,
+            served: Arc::new(AtomicUsize::new(served)),
+            started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn policy_from_cli_and_recycle_rules() {
+        let policy_cli = cli(&[
+            "--worker-max-connections",
+            "3",
+            "--worker-max-rss",
+            "100",
+            "--worker-max-age",
+            "60",
+            "--worker-drain-timeout",
+            "5",
+        ]);
+        let policy = WorkerPolicy::from_cli(&policy_cli);
+        assert_eq!(policy.max_connections, Some(3));
+        assert_eq!(policy.max_rss_mb, Some(100));
+        assert_eq!(policy.max_age, Some(Duration::from_secs(60)));
+        assert_eq!(policy.drain_timeout, Duration::from_secs(5));
+
+        let metrics = SlotMetrics {
+            connections: 3,
+            age: Duration::from_secs(60),
+            rss_mb: Some(100),
+        };
+        assert!(policy.should_recycle(&metrics));
+        assert!(!policy.should_recycle(&SlotMetrics {
+            connections: 0,
+            age: Duration::ZERO,
+            rss_mb: Some(1),
+        }));
+
+        let disabled = WorkerPolicy::from_cli(&cli(&[
+            "--worker-max-connections",
+            "0",
+            "--worker-max-rss",
+            "0",
+            "--worker-max-age",
+            "0",
+        ]));
+        assert!(disabled.max_connections.is_none());
+        assert!(disabled.max_rss_mb.is_none());
+        assert!(disabled.max_age.is_none());
+        assert!(!disabled.should_recycle(&SlotMetrics {
+            connections: usize::MAX,
+            age: Duration::from_secs(u64::MAX),
+            rss_mb: Some(u64::MAX),
+        }));
+    }
+
+    #[test]
+    fn child_args_include_all_options() {
+        let base_cli = cli(&[
+            "--port",
+            "9222",
+            "--profile",
+            "firefox",
+            "--max-connections",
+            "7",
+            "--command-timeout",
+            "9",
+            "--log-level",
+            "debug",
+            "--stealth",
+            "--allow-private-network",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--block",
+            "image,script",
+            "--url",
+            "https://example.com/",
+        ]);
+        let args = child_args(&base_cli, 9223);
+        for expected in [
+            "--worker",
+            "--port",
+            "9223",
+            "--profile",
+            "firefox",
+            "--max-connections",
+            "7",
+            "--command-timeout",
+            "9",
+            "--log-level",
+            "debug",
+            "--advertise-port",
+            "9222",
+            "--stealth",
+            "--allow-private-network",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--block",
+            "image,script",
+            "--url",
+            "https://example.com/",
+        ] {
+            assert!(args.iter().any(|arg| arg == expected), "missing {expected}");
+        }
+
+        let minimal = child_args(&cli(&[]), 9223);
+        assert!(!minimal.iter().any(|arg| arg == "--stealth"));
+        assert!(!minimal.iter().any(|arg| arg == "--proxy"));
+    }
+
+    #[test]
+    fn worker_readiness_and_rss() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let mut child = Command::new("sleep").arg("30").spawn().expect("child");
+        wait_for_worker(addr, &mut child).expect("ready");
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let mut exited = Command::new("false").spawn().expect("child");
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let closed_addr = closed.local_addr().expect("addr");
+        drop(closed);
+        assert!(wait_for_worker(closed_addr, &mut exited).is_err());
+
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(resident_rss_mb(std::process::id()).is_some());
+        }
+    }
+
+    #[test]
+    fn pick_round_robins_and_enforces_limits() {
+        let cli = cli(&[]);
+        let policy = WorkerPolicy {
+            max_connections: Some(2),
+            max_rss_mb: None,
+            max_age: None,
+            drain_timeout: Duration::from_secs(1),
+        };
+        let mut pool = WorkerPool {
+            slots: vec![fake_slot(10001, 0), fake_slot(10002, 0)],
+            retired: Vec::new(),
+            next_port: 10003,
+            exe: PathBuf::new(),
+            policy,
+        };
+        let next = AtomicUsize::new(0);
+        let first = pool.pick(&cli, &next, false).expect("first");
+        let second = pool.pick(&cli, &next, false).expect("second");
+        assert_ne!(first.addr, second.addr);
+        assert!(pool.pick(&cli, &next, false).is_some());
+        assert!(pool.pick(&cli, &next, false).is_some());
+        assert!(pool.pick(&cli, &next, false).is_none());
+
+        // Pinned picks always target slot 0 and respect its own cap.
+        let mut pinned_pool = WorkerPool {
+            slots: vec![fake_slot(10011, 0), fake_slot(10012, 0)],
+            retired: Vec::new(),
+            next_port: 10013,
+            exe: PathBuf::new(),
+            policy: WorkerPolicy {
+                max_connections: Some(1),
+                max_rss_mb: None,
+                max_age: None,
+                drain_timeout: Duration::from_secs(1),
+            },
+        };
+        let next = AtomicUsize::new(0);
+        assert_eq!(
+            pinned_pool
+                .pick(&cli, &next, true)
+                .expect("pinned")
+                .addr
+                .port(),
+            10011
+        );
+        assert!(pinned_pool.pick(&cli, &next, true).is_none());
+    }
+
+    #[test]
+    fn retired_workers_are_reaped() {
+        let mut pool = WorkerPool {
+            slots: Vec::new(),
+            retired: vec![
+                RetiredWorker {
+                    child: Command::new("sleep").arg("30").spawn().expect("child"),
+                    deadline: Instant::now() - Duration::from_secs(1),
+                },
+                RetiredWorker {
+                    child: Command::new("sleep").arg("30").spawn().expect("child"),
+                    deadline: Instant::now() + Duration::from_secs(30),
+                },
+            ],
+            next_port: 10020,
+            exe: PathBuf::new(),
+            policy: WorkerPolicy {
+                max_connections: None,
+                max_rss_mb: None,
+                max_age: None,
+                drain_timeout: Duration::from_secs(1),
+            },
+        };
+        pool.reap_retired();
+        assert_eq!(pool.retired.len(), 1);
+    }
+
+    #[test]
+    fn recycle_skips_without_a_port_or_a_working_replacement() {
+        let cli = cli(&["--worker-max-connections", "1"]);
+        let policy = WorkerPolicy::from_cli(&cli);
+
+        let mut pool = WorkerPool {
+            slots: vec![fake_slot(10031, 1)],
+            retired: Vec::new(),
+            next_port: u16::MAX,
+            exe: PathBuf::new(),
+            policy: WorkerPolicy::from_cli(&cli),
+        };
+        assert!(!pool.recycle_if_needed(&cli, 0));
+        assert!(pool.retired.is_empty());
+
+        let mut pool = WorkerPool {
+            slots: vec![fake_slot(10032, 1)],
+            retired: Vec::new(),
+            next_port: 10033,
+            exe: PathBuf::from("/nonexistent/hpxless"),
+            policy,
+        };
+        assert!(!pool.recycle_if_needed(&cli, 0));
+        assert!(pool.retired.is_empty());
+
+        let metrics = pool.metrics(0);
+        assert_eq!(metrics.connections, 1);
+        assert!(metrics.age >= Duration::ZERO);
+        assert_eq!(metrics.rss_mb, None);
+    }
+
+    #[test]
+    fn metrics_collect_rss_when_the_policy_enables_it() {
+        let cli = cli(&["--worker-max-rss", "1024"]);
+        let pool = WorkerPool {
+            slots: vec![fake_slot(10041, 4)],
+            retired: Vec::new(),
+            next_port: 10042,
+            exe: PathBuf::new(),
+            policy: WorkerPolicy::from_cli(&cli),
+        };
+        let metrics = pool.metrics(0);
+        assert_eq!(metrics.connections, 4);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(metrics.rss_mb.is_some());
+        }
+    }
+}

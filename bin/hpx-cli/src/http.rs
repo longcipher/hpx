@@ -1,7 +1,4 @@
-use std::{
-    io::{self, Read as _},
-    time::Duration,
-};
+use std::io::{self, Read as _};
 
 use eyre::{OptionExt, Result, WrapErr};
 use hpx::Client;
@@ -118,7 +115,9 @@ async fn apply_request_parts(
     }
 
     if let Some(secs) = cli.timeout {
-        builder = builder.timeout(Duration::from_secs_f64(secs));
+        let duration = std::time::Duration::try_from_secs_f64(secs)
+            .map_err(|error| eyre::eyre!("invalid --timeout {secs}: {error}"))?;
+        builder = builder.timeout(duration);
     }
 
     Ok(builder)
@@ -616,5 +615,95 @@ mod emulation_tests {
     fn unknown_profile_is_rejected() {
         assert!(parse_emulation("netscape4").is_err());
         assert!(parse_emulation("").is_err());
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use clap::Parser;
+
+    use super::*;
+
+    fn cli(args: &[&str]) -> Cli {
+        let mut full = vec!["hpx"];
+        full.extend_from_slice(args);
+        Cli::parse_from(full)
+    }
+
+    #[test]
+    fn method_mapping_and_body_rendering() {
+        for (method, expected) in [
+            (crate::cli::Method::Get, hpx::Method::GET),
+            (crate::cli::Method::Post, hpx::Method::POST),
+            (crate::cli::Method::Put, hpx::Method::PUT),
+            (crate::cli::Method::Delete, hpx::Method::DELETE),
+            (crate::cli::Method::Patch, hpx::Method::PATCH),
+            (crate::cli::Method::Head, hpx::Method::HEAD),
+            (crate::cli::Method::Options, hpx::Method::OPTIONS),
+        ] {
+            assert_eq!(hpx_method(method), expected);
+        }
+
+        let json = cli(&["--format", "json", "https://example.com"]);
+        let rendered = render_body(&json, br#"{"a":1}"#).expect("json");
+        assert!(String::from_utf8(rendered).unwrap().contains('\n'));
+        let auto = cli(&["--format", "auto", "https://example.com"]);
+        let rendered = render_body(&auto, br#"{"a":1}"#).expect("auto json");
+        assert!(String::from_utf8(rendered).unwrap().contains('\n'));
+        let rendered = render_body(&auto, b"plain").expect("auto plain");
+        assert_eq!(rendered, b"plain");
+        let raw = cli(&["--format", "raw", "https://example.com"]);
+        assert_eq!(render_body(&raw, b"x").expect("raw"), b"x");
+        let text = cli(&["--format", "text", "https://example.com"]);
+        assert_eq!(render_body(&text, b"y").expect("text"), b"y");
+        let bad_json = cli(&["--format", "json", "https://example.com"]);
+        assert!(render_body(&bad_json, b"not json").is_err());
+    }
+
+    #[tokio::test]
+    async fn request_parts_and_client_flags() {
+        let request_cli = cli(&[
+            "https://example.com",
+            "-H",
+            "x-test:1",
+            "--cookie",
+            "a=1",
+            "-d",
+            "payload",
+            "--basic",
+            "user:pass",
+            "--bearer",
+            "token",
+            "--timeout",
+            "5",
+            "--proxy",
+            "http://127.0.0.1:8080",
+            "--emulation",
+            "chrome_143",
+            "--cookie-jar",
+            "/tmp/hpx-cli-jar.txt",
+        ]);
+        let client = configure_client(&request_cli).expect("client");
+        let builder = apply_request_parts(client.get("https://example.com"), &request_cli)
+            .await
+            .expect("builder");
+        let request = builder.build().expect("request");
+        assert_eq!(request.headers()["x-test"], "1");
+        assert_eq!(request.headers()["cookie"], "a=1");
+        assert!(request.headers().contains_key("authorization"));
+
+        let invalid_proxy = cli(&["https://example.com", "--proxy", "not a url"]);
+        assert!(configure_client(&invalid_proxy).is_err());
+        let invalid_basic = cli(&["https://example.com", "--basic", "nocolon"]);
+        let client = configure_client(&invalid_basic).expect("client");
+        assert!(
+            apply_request_parts(client.get("https://example.com"), &invalid_basic)
+                .await
+                .is_err()
+        );
+        let http3 = cli(&["https://example.com", "--http3"]);
+        assert!(configure_client(&http3).is_ok());
+        let prefer = cli(&["https://example.com", "--prefer-http3"]);
+        assert!(configure_client(&prefer).is_ok());
     }
 }

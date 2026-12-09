@@ -204,13 +204,11 @@ where
 
 /// Try to resolve a URI reference `relative` against a base URI `base`.
 fn resolve_uri(relative: &str, base: &Uri) -> Option<Uri> {
-    Url::parse(&base.to_string())
-        .ok()?
-        .join(relative)
-        .map(String::from)
-        .ok()?
-        .into_uri()
-        .ok()
+    let mut url = Url::parse(&base.to_string()).ok()?.join(relative).ok()?;
+    // `http::Uri` cannot represent a fragment; a `Location: /dst#frag` is a
+    // valid redirect and the fragment must not prevent following it.
+    url.set_fragment(None);
+    url.to_string().into_uri().ok()
 }
 
 /// Handle the response based on its status code

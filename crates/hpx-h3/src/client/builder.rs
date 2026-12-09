@@ -110,6 +110,49 @@ impl Builder {
         self
     }
 
+    /// Sets the `QPACK_MAX_TABLE_CAPACITY` advertised by this endpoint.
+    pub const fn qpack_max_table_capacity(&mut self, value: u64) -> &mut Self {
+        // RFC 9204 caps the capacity at 2^30 - 1.
+        self.config.settings.qpack_max_table_capacity = if value > 1_073_741_823 {
+            1_073_741_823
+        } else {
+            value
+        };
+        self
+    }
+
+    /// Sets the `QPACK_MAX_BLOCKED_STREAMS` advertised by this endpoint.
+    pub const fn qpack_blocked_streams(&mut self, value: u64) -> &mut Self {
+        // RFC 9204 caps blocked streams at 2^16 - 1.
+        self.config.settings.qpack_blocked_streams = if value > 65_535 { 65_535 } else { value };
+        self
+    }
+
+    /// Set the wire order of SETTINGS identifiers.
+    ///
+    /// Identifiers not listed keep their default relative order after the
+    /// explicitly ordered entries. Entries beyond the internal bound are
+    /// ignored.
+    pub fn settings_order(&mut self, order: &[crate::proto::frame::SettingId]) -> &mut Self {
+        let take = order.len().min(crate::config::MAX_SETTINGS_ORDER);
+        self.config.settings.order[..take].copy_from_slice(&order[..take]);
+        self.config.settings.order_len = take;
+        self
+    }
+
+    /// Append experimental `(identifier, value)` settings.
+    ///
+    /// Entries beyond the internal bound are ignored.
+    pub fn experimental_settings(
+        &mut self,
+        settings: &[(crate::proto::frame::SettingId, u64)],
+    ) -> &mut Self {
+        let take = settings.len().min(crate::config::MAX_EXPERIMENTAL_SETTINGS);
+        self.config.settings.extras[..take].copy_from_slice(&settings[..take]);
+        self.config.settings.extras_len = take;
+        self
+    }
+
     /// Create a new HTTP/3 client from a `quic` connection
     pub async fn build<C, O, B>(
         &mut self,
@@ -122,6 +165,19 @@ impl Builder {
     {
         let open = quic.opener();
         let shared = SharedState::default();
+        {
+            let mut decoder = shared
+                .qpack_decoder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = decoder.set_max_size(
+                usize::try_from(self.config.settings.qpack_max_table_capacity)
+                    .unwrap_or(usize::MAX),
+            );
+            let _ = decoder.set_max_blocked(
+                usize::try_from(self.config.settings.qpack_blocked_streams).unwrap_or(usize::MAX),
+            );
+        }
 
         let conn_state = Arc::new(shared);
 
@@ -143,5 +199,51 @@ impl Builder {
             },
             send_request,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::frame::SettingId;
+
+    #[test]
+    fn builder_setters_apply_and_clamp() {
+        let mut builder = Builder::new();
+        builder
+            .max_field_section_size(8192)
+            .send_grease(false)
+            .enable_datagram(true)
+            .enable_extended_connect(true)
+            .qpack_max_table_capacity(1 << 30)
+            .qpack_blocked_streams(70_000)
+            .settings_order(&[
+                SettingId::MAX_HEADER_LIST_SIZE,
+                SettingId::QPACK_MAX_BLOCKED_STREAMS,
+            ])
+            .experimental_settings(&[(SettingId::grease(), 7)]);
+        assert_eq!(builder.config.settings.max_field_section_size, 8192);
+        assert!(!builder.config.send_grease);
+        assert!(builder.config.settings.enable_datagram);
+        assert!(builder.config.settings.enable_extended_connect);
+        assert_eq!(
+            builder.config.settings.qpack_max_table_capacity,
+            (1 << 30) - 1
+        );
+        assert_eq!(builder.config.settings.qpack_blocked_streams, 65_535);
+        assert_eq!(builder.config.settings.order_len, 2);
+        assert_eq!(
+            builder.config.settings.order[0],
+            SettingId::MAX_HEADER_LIST_SIZE
+        );
+        assert_eq!(builder.config.settings.extras_len, 1);
+
+        // Values above the ordering capacity are ignored.
+        let many = vec![SettingId::MAX_HEADER_LIST_SIZE; 32];
+        builder.settings_order(&many);
+        assert_eq!(
+            builder.config.settings.order_len,
+            crate::config::MAX_SETTINGS_ORDER
+        );
     }
 }

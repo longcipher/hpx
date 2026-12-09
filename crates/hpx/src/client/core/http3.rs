@@ -193,18 +193,22 @@ pub struct Http3Options {
     /// which is observable to network fingerprinters. Chrome pads to 1200
     /// bytes, Firefox to 1232 bytes, and Safari/WebKit does not pad.
     ///
-    /// `None` (default) means no explicit padding — the QUIC library
-    /// decides the initial packet size. NOTE: quinn 0.11 does not expose
-    /// a public API for setting initial packet padding; this field is
-    /// stored for fingerprint documentation and emulation purposes and
-    /// requires quinn upstream support to take effect.
+    /// `None` (default) leaves quinn's standard 1200-byte Initial size.
+    /// `Some(n)` raises quinn's initial/minimum MTU so client Initial
+    /// datagrams are padded to `n` bytes; values below 1200 are clamped by
+    /// quinn because RFC 9000 requires at least 1200.
     pub initial_packet_padding: Option<u16>,
 
-    /// Whether to enable 0-RTT (early data). Maps to
-    /// `rustls::ClientConfig::enable_early_data`.
+    /// Whether to enable TLS 0-RTT (early data) in the QUIC client config.
+    ///
+    /// Maps to `rustls::ClientConfig::enable_early_data`. When enabled, the
+    /// connector attempts `into_0rtt()` only for idempotent methods
+    /// (GET/HEAD/OPTIONS/TRACE/PUT/DELETE); non-idempotent requests always
+    /// wait for the full 1-RTT handshake. If the server rejects early data,
+    /// the connection continues at 1-RTT and `used_0rtt` stays false.
     pub enable_0rtt: bool,
 
-    // ===== h3 protocol parameters (mapped to hpx_h3::client::builder) =====
+    // ===== h3 protocol parameters (consumed by the h3 layer) =====
     /// `MAX_FIELD_SECTION_SIZE` — [RFC 9114 §4.2.2]. Bounds the size of
     /// request/response header blocks.
     ///
@@ -218,10 +222,16 @@ pub struct Http3Options {
 
     /// `QPACK_MAX_TABLE_CAPACITY` — [RFC 9204 §3.2.1].
     ///
+    /// Advertised in the client SETTINGS frame and used as the capacity of
+    /// the stateful QPACK decoder for response headers and trailers.
+    ///
     /// [RFC 9204 §3.2.1]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.1
     pub qpack_max_table_capacity: Option<u64>,
 
     /// `QPACK_BLOCKED_STREAMS` — [RFC 9204 §3.2.2].
+    ///
+    /// Advertised in the client SETTINGS frame; the decoder accepts up to
+    /// this many blocked response streams for headers or trailers.
     ///
     /// [RFC 9204 §3.2.2]: https://www.rfc-editor.org/rfc/rfc9204.html#section-3.2.2
     pub qpack_blocked_streams: Option<u64>,
@@ -231,8 +241,8 @@ pub struct Http3Options {
     /// SETTINGS frame for fingerprint emulation.
     pub experimental_settings: Vec<(u64, u64)>,
 
-    /// Explicit ordering of h3 SETTINGS entries for fingerprint control.
-    /// Entries not listed here are appended in their default order.
+    /// Wire order of h3 SETTINGS identifiers for fingerprint control.
+    /// Identifiers not listed are appended in their default order.
     pub settings_order: Vec<H3SettingId>,
 
     // ===== Extended CONNECT for RFC 9220 WebSocket over h3 =====
@@ -428,7 +438,7 @@ impl Default for Http3Options {
             max_udp_payload_size: Some(65527),
             active_connection_id_limit: Some(2),
             initial_packet_padding: None,
-            enable_0rtt: true,
+            enable_0rtt: false,
 
             // h3 protocol parameters (Chrome 143 baseline)
             max_field_section_size: Some(16 * 1024),
@@ -479,7 +489,7 @@ mod tests {
         assert_eq!(opts.max_udp_payload_size, Some(65527));
         assert_eq!(opts.active_connection_id_limit, Some(2));
         assert_eq!(opts.initial_packet_padding, None);
-        assert!(opts.enable_0rtt);
+        assert!(!opts.enable_0rtt, "0-RTT is replayable and must be opt-in");
 
         // h3 protocol parameters (mapped to hpx_h3::client::builder)
         assert_eq!(opts.max_field_section_size, Some(16 * 1024));
@@ -555,5 +565,62 @@ mod tests {
             ..Http3Options::default()
         };
         assert_eq!(opts.initial_packet_padding, Some(1232));
+    }
+    #[test]
+    fn builder_setters_round_trip() {
+        let opts = Http3Options::customize(|opts| {
+            opts.max_idle_timeout = None;
+        })
+        .with_max_idle_timeout(Some(Duration::from_secs(5)))
+        .with_stream_receive_window(Some(1))
+        .with_conn_receive_window(Some(2))
+        .with_send_window(Some(3))
+        .with_congestion_bbr(false)
+        .with_max_concurrent_bidi_streams(Some(4))
+        .with_max_concurrent_uni_streams(Some(5))
+        .with_initial_max_data(Some(6))
+        .with_initial_max_stream_data_bidi_local(Some(7))
+        .with_initial_max_stream_data_bidi_remote(Some(8))
+        .with_initial_max_stream_data_uni(Some(9))
+        .with_max_udp_payload_size(Some(1200))
+        .with_active_connection_id_limit(Some(4))
+        .with_initial_packet_padding(Some(1232))
+        .with_enable_0rtt(true)
+        .with_max_field_section_size(Some(1024))
+        .with_send_grease(false)
+        .with_qpack_max_table_capacity(Some(2048))
+        .with_qpack_blocked_streams(Some(20))
+        .with_experimental_settings(vec![(0x1234, 1)])
+        .with_settings_order(vec![H3SettingId::MaxFieldSectionSize])
+        .with_enable_connect_protocol(false);
+        assert_eq!(opts.max_idle_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(opts.stream_receive_window, Some(1));
+        assert_eq!(opts.conn_receive_window, Some(2));
+        assert_eq!(opts.send_window, Some(3));
+        assert!(!opts.congestion_bbr);
+        assert_eq!(opts.max_concurrent_bidi_streams, Some(4));
+        assert_eq!(opts.max_concurrent_uni_streams, Some(5));
+        assert_eq!(opts.initial_max_data, Some(6));
+        assert_eq!(opts.initial_max_stream_data_bidi_local, Some(7));
+        assert_eq!(opts.initial_max_stream_data_bidi_remote, Some(8));
+        assert_eq!(opts.initial_max_stream_data_uni, Some(9));
+        assert_eq!(opts.max_udp_payload_size, Some(1200));
+        assert_eq!(opts.active_connection_id_limit, Some(4));
+        assert_eq!(opts.initial_packet_padding, Some(1232));
+        assert!(opts.enable_0rtt);
+        assert_eq!(opts.max_field_section_size, Some(1024));
+        assert!(!opts.send_grease);
+        assert_eq!(opts.qpack_max_table_capacity, Some(2048));
+        assert_eq!(opts.qpack_blocked_streams, Some(20));
+        assert_eq!(opts.experimental_settings, vec![(0x1234, 1)]);
+        assert_eq!(opts.settings_order, vec![H3SettingId::MaxFieldSectionSize]);
+        assert!(!opts.enable_connect_protocol);
+    }
+
+    #[test]
+    fn test_connect_request_builder() {
+        let request = __test_connect_request("https://example.com/chat".parse().expect("uri"));
+        let debug = format!("{request:?}");
+        assert!(debug.contains("example.com"), "{debug}");
     }
 }

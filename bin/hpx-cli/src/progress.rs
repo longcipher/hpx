@@ -184,4 +184,88 @@ mod tests {
         });
         // Should not panic
     }
+
+    #[test]
+    fn progress_display_handles_every_event() {
+        use std::{thread::sleep, time::Duration};
+
+        let id = DownloadId::new();
+        let mut display = ProgressDisplay::new(false);
+        display.handle_event(DownloadEvent::Started { id });
+        display.handle_event(DownloadEvent::Progress {
+            id,
+            downloaded: 10,
+            total: Some(20),
+        });
+
+        display.last_update = Instant::now() - Duration::from_millis(500);
+        display.handle_event(DownloadEvent::Progress {
+            id,
+            downloaded: 10,
+            total: Some(20),
+        });
+        display.last_update = Instant::now() - Duration::from_millis(500);
+        display.handle_event(DownloadEvent::Progress {
+            id,
+            downloaded: 0,
+            total: Some(0),
+        });
+        display.last_update = Instant::now() - Duration::from_millis(500);
+        display.handle_event(DownloadEvent::Progress {
+            id,
+            downloaded: 2048,
+            total: None,
+        });
+        display.handle_event(DownloadEvent::StateChanged {
+            id,
+            state: DownloadState::Failed,
+        });
+        display.handle_event(DownloadEvent::StateChanged {
+            id,
+            state: DownloadState::Connecting,
+        });
+        display.handle_event(DownloadEvent::StateChanged {
+            id,
+            state: DownloadState::Paused,
+        });
+        display.handle_event(DownloadEvent::Failed {
+            id,
+            error: "network down".to_string(),
+        });
+        display.handle_event(DownloadEvent::Added { id });
+
+        let mut terminal = ProgressDisplay::new(true);
+        terminal.start = Instant::now() - Duration::from_secs(2);
+        terminal.last_update = Instant::now() - Duration::from_secs(1);
+        terminal.handle_event(DownloadEvent::Started { id });
+        terminal.handle_event(DownloadEvent::Progress {
+            id,
+            downloaded: 1024,
+            total: Some(4096),
+        });
+        terminal.last_update = Instant::now() - Duration::from_secs(1);
+        terminal.handle_event(DownloadEvent::Progress {
+            id,
+            downloaded: 1024,
+            total: None,
+        });
+        terminal.handle_event(DownloadEvent::StateChanged {
+            id,
+            state: DownloadState::Completed,
+        });
+        terminal.handle_event(DownloadEvent::StateChanged {
+            id,
+            state: DownloadState::Connecting,
+        });
+        terminal.handle_event(DownloadEvent::Failed {
+            id,
+            error: "boom".to_string(),
+        });
+        sleep(Duration::from_millis(210));
+        terminal.handle_event(DownloadEvent::Progress {
+            id,
+            downloaded: 2048,
+            total: Some(4096),
+        });
+    }
 }

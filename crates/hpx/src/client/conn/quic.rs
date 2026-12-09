@@ -58,11 +58,24 @@ use super::{Connected, Connection};
 pub use crate::error::H3Error;
 use crate::{
     client::{core::http3::Http3Options, http::ConnectRequest},
-    dns::{self, Name, resolve},
+    dns::{self, Name, Resolve, resolve},
 };
 
 /// Future returned by [`QuicConnector::call`].
 type H3Future = Pin<Box<dyn Future<Output = Result<H3Connection, H3Error>> + Send>>;
+
+/// Map hpx's public setting ids onto the h3 frame identifiers.
+fn h3_setting_id(id: &crate::client::core::http3::H3SettingId) -> hpx_h3::SettingId {
+    use crate::client::core::http3::H3SettingId;
+    match id {
+        H3SettingId::QpackMaxTableCapacity => hpx_h3::SettingId::QPACK_MAX_TABLE_CAPACITY,
+        H3SettingId::MaxFieldSectionSize => hpx_h3::SettingId::MAX_HEADER_LIST_SIZE,
+        H3SettingId::QpackBlockedStreams => hpx_h3::SettingId::QPACK_MAX_BLOCKED_STREAMS,
+        // Reserved by draft-ietf-httpbis-resilience.
+        H3SettingId::NumPlaceholders => hpx_h3::SettingId(0x9),
+        H3SettingId::Grease(id) => hpx_h3::SettingId(*id),
+    }
+}
 
 /// HTTP/3 connection carrier type.
 ///
@@ -86,10 +99,8 @@ pub struct H3Connection {
     /// "broken" flag without either side holding a `&mut` to the other.
     pub is_broken: Arc<AtomicBool>,
     /// Set to `true` by the 0-RTT acceptance task once the QUIC handshake
-    /// confirms that 0-RTT (early data) was accepted by the server. Using an
-    /// `Arc<AtomicBool>` allows the background task (which awaits the
-    /// `quinn::ZeroRttAccepted` future) and the `H3Connection` carrier to
-    /// share the flag.
+    /// confirms that early data was accepted. `false` for 1-RTT connections
+    /// and when the server rejects early data.
     pub used_0rtt: Arc<AtomicBool>,
 }
 
@@ -186,6 +197,9 @@ pub struct QuicConnector {
     tls_config: Arc<rustls::ClientConfig>,
     /// HTTP/3 protocol options (max field section size, grease, …).
     h3_options: Http3Options,
+    /// DNS resolver shared with the TCP connector (honours `resolve`
+    /// overrides and the configured hickory/system resolver).
+    dns_resolver: Option<Arc<dyn Resolve>>,
     // TODO(T2.2): add alt_svc_cache: Arc<AltSvcCache> (Phase 2; omitted per YAGNI).
 }
 
@@ -208,6 +222,7 @@ impl fmt::Debug for QuicConnector {
             .field("transport_config", &self.transport_config)
             .field("tls_config", &self.tls_config)
             .field("h3_options", &self.h3_options)
+            .field("has_dns_resolver", &self.dns_resolver.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -233,7 +248,15 @@ impl QuicConnector {
             transport_config,
             tls_config,
             h3_options,
+            dns_resolver: None,
         }
+    }
+
+    /// Share the client's DNS resolver (including `resolve` overrides).
+    #[must_use]
+    pub fn with_dns_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
+        self.dns_resolver = Some(resolver);
+        self
     }
 
     /// Routes the QUIC traffic through a SOCKS5 proxy.
@@ -333,6 +356,8 @@ impl Service<ConnectRequest> for QuicConnector {
         let transport_config = self.transport_config.clone();
         let tls_config = self.tls_config.clone();
         let h3_options = self.h3_options.clone();
+        let dns_resolver = self.dns_resolver.clone();
+        let allow_0rtt = req.allow_0rtt();
 
         Box::pin(async move {
             // The endpoint that carries the traffic. When a SOCKS5 proxy is
@@ -390,15 +415,16 @@ impl Service<ConnectRequest> for QuicConnector {
             let addrs: Vec<SocketAddr> = if let Ok(ip) = IpAddr::from_str(host) {
                 vec![SocketAddr::new(ip, port)]
             } else {
-                // Reuse the existing DNS infrastructure. The connector does not
-                // own a `DynResolver` in T1.4 scope; DNS resolution is delegated
-                // to the upstream connector layer in T1.7. For Phase 1, use the
-                // default `GaiResolver`.
-                let mut resolver = dns::GaiResolver::new();
                 let name = Name::new(host.into());
-                let resolved = resolve(&mut resolver, name)
-                    .await
-                    .map_err(|e| H3Error::Other(Box::new(e)))?;
+                let resolved = if let Some(resolver) = dns_resolver.as_ref() {
+                    resolver.resolve(name).await.map_err(H3Error::Other)?
+                } else {
+                    let mut resolver = dns::GaiResolver::new();
+                    let addrs = resolve(&mut resolver, name)
+                        .await
+                        .map_err(|e| H3Error::Other(Box::new(e)))?;
+                    Box::new(addrs) as dns::Addrs
+                };
                 resolved
                     .map(|mut addr| {
                         addr.set_port(port);
@@ -436,29 +462,41 @@ impl Service<ConnectRequest> for QuicConnector {
                 //     0-RTT was actually accepted by the server.
                 //     If `into_0rtt()` returns `Err(connecting)`, 0-RTT is not
                 //     possible — fall back to the full handshake via `.await`.
-                let (quinn_conn, used_0rtt) = match connecting.into_0rtt() {
-                    Ok((conn, accepted)) => {
-                        let used = Arc::new(AtomicBool::new(false));
-                        let used_clone = used.clone();
-                        // Spawn a background task to await the
-                        // `ZeroRttAccepted` future. When it resolves, the
-                        // flag is set to `true` if 0-RTT was accepted, or
-                        // stays `false` if the server rejected it.
-                        // `JoinHandle` is `#[must_use]`; explicitly detach
-                        // via drop.
-                        drop(tokio::spawn(async move {
-                            used_clone.store(accepted.await, Ordering::Release);
-                        }));
-                        (conn, used)
-                    }
-                    Err(connecting) => {
-                        // 0-RTT not possible; perform full TLS handshake.
-                        match connecting.await {
-                            Ok(quinn_conn) => (quinn_conn, Arc::new(AtomicBool::new(false))),
-                            Err(source) => {
-                                last_err = Some(H3Error::Handshake { source });
-                                continue;
+                let (quinn_conn, used_0rtt) = if h3_options.enable_0rtt && allow_0rtt {
+                    match connecting.into_0rtt() {
+                        Ok((conn, accepted)) => {
+                            let used = Arc::new(AtomicBool::new(false));
+                            let used_clone = used.clone();
+                            // Spawn a background task to await the
+                            // `ZeroRttAccepted` future. When it resolves, the
+                            // flag is set to `true` if 0-RTT was accepted, or
+                            // stays `false` if the server rejected it.
+                            // `JoinHandle` is `#[must_use]`; explicitly detach
+                            // via drop.
+                            drop(tokio::spawn(async move {
+                                used_clone.store(accepted.await, Ordering::Release);
+                            }));
+                            (conn, used)
+                        }
+                        Err(connecting) => {
+                            // 0-RTT not possible; perform full TLS handshake.
+                            match connecting.await {
+                                Ok(quinn_conn) => (quinn_conn, Arc::new(AtomicBool::new(false))),
+                                Err(source) => {
+                                    last_err = Some(H3Error::Handshake { source });
+                                    continue;
+                                }
                             }
+                        }
+                    }
+                } else {
+                    // 0-RTT is opt-in and replay-safe methods only; everything
+                    // else performs the full 1-RTT handshake.
+                    match connecting.await {
+                        Ok(quinn_conn) => (quinn_conn, Arc::new(AtomicBool::new(false))),
+                        Err(source) => {
+                            last_err = Some(H3Error::Handshake { source });
+                            continue;
                         }
                     }
                 };
@@ -473,6 +511,28 @@ impl Service<ConnectRequest> for QuicConnector {
                 }
                 builder.send_grease(h3_options.send_grease);
                 builder.enable_extended_connect(h3_options.enable_connect_protocol);
+                if let Some(capacity) = h3_options.qpack_max_table_capacity {
+                    builder.qpack_max_table_capacity(capacity);
+                }
+                if let Some(blocked) = h3_options.qpack_blocked_streams {
+                    builder.qpack_blocked_streams(blocked);
+                }
+                if !h3_options.settings_order.is_empty() {
+                    let order: Vec<_> = h3_options
+                        .settings_order
+                        .iter()
+                        .map(h3_setting_id)
+                        .collect();
+                    builder.settings_order(&order);
+                }
+                if !h3_options.experimental_settings.is_empty() {
+                    let settings: Vec<_> = h3_options
+                        .experimental_settings
+                        .iter()
+                        .map(|(id, value)| (hpx_h3::SettingId(*id), *value))
+                        .collect();
+                    builder.experimental_settings(&settings);
+                }
                 let (h3_conn, send_request) = builder
                     .build(h3_quinn_conn)
                     .await
@@ -604,6 +664,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn with_dns_resolver_records_the_shared_resolver() -> TestResult<()> {
+        struct TestResolver;
+
+        impl crate::dns::Resolve for TestResolver {
+            fn resolve(&self, _name: crate::dns::Name) -> crate::dns::Resolving {
+                Box::pin(async { Ok(Box::new(std::iter::empty()) as crate::dns::Addrs) })
+            }
+        }
+
+        let endpoint = make_test_endpoint()?;
+        let connector = QuicConnector::new(
+            endpoint,
+            Arc::new(TransportConfig::default()),
+            make_test_tls_config()?,
+            Http3Options::default(),
+        );
+        assert!(connector.dns_resolver.is_none());
+
+        let connector = connector.with_dns_resolver(Arc::new(TestResolver));
+        assert!(connector.dns_resolver.is_some());
+        Ok(())
+    }
+
     /// (c) `H3Error::Handshake { source }` Display output contains the expected
     /// prefix per the minimal `H3Error` definition.
     #[test]
@@ -674,6 +758,82 @@ mod tests {
         // We do not assert the exact variant (Handshake vs Other) to keep the
         // test robust against `quinn::ConnectError` vs `ConnectionError`
         // mapping decisions; the key invariant is "no panic, returns Err".
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn call_rejects_a_uri_without_a_host() -> TestResult<()> {
+        let mut connector = QuicConnector::new(
+            make_test_endpoint()?,
+            Arc::new(TransportConfig::default()),
+            make_test_tls_config()?,
+            Http3Options::default(),
+        );
+        let req = ConnectRequest::new(Uri::from_static("/relative"), None);
+        let result = tokio::time::timeout(Duration::from_secs(2), connector.call(req)).await;
+        let error = match result {
+            Ok(result) => result.expect_err("relative URI must fail"),
+            Err(_) => return Err("call future should resolve within 2s".into()),
+        };
+        assert!(error.to_string().contains("URI missing host"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn call_reports_an_empty_dns_answer() -> TestResult<()> {
+        struct EmptyResolver;
+
+        impl crate::dns::Resolve for EmptyResolver {
+            fn resolve(&self, _name: crate::dns::Name) -> crate::dns::Resolving {
+                Box::pin(async { Ok(Box::new(std::iter::empty()) as crate::dns::Addrs) })
+            }
+        }
+
+        let mut connector = QuicConnector::new(
+            make_test_endpoint()?,
+            Arc::new(TransportConfig::default()),
+            make_test_tls_config()?,
+            Http3Options::default(),
+        )
+        .with_dns_resolver(Arc::new(EmptyResolver));
+        let req = ConnectRequest::new(Uri::from_static("https://example.com/"), None);
+        let result = tokio::time::timeout(Duration::from_secs(2), connector.call(req)).await;
+        let error = match result {
+            Ok(result) => result.expect_err("empty DNS answer must fail"),
+            Err(_) => return Err("call future should resolve within 2s".into()),
+        };
+        assert!(
+            error.to_string().contains("no addresses resolved"),
+            "{error}"
+        );
+        assert!(format!("{connector:?}").contains("QuicConnector"));
+        assert!(format!("{connector:?}").contains("has_dns_resolver: true"));
+        Ok(())
+    }
+
+    #[cfg(all(feature = "socks", feature = "http3"))]
+    #[tokio::test]
+    async fn socks5_proxy_accessors_round_trip() -> TestResult<()> {
+        let connector = QuicConnector::new(
+            make_test_endpoint()?,
+            Arc::new(TransportConfig::default()),
+            make_test_tls_config()?,
+            Http3Options::default(),
+        );
+        assert!(connector.socks5_proxy().is_none());
+        let proxy = Socks5Proxy {
+            address: "127.0.0.1:1080".parse()?,
+            credentials: Some(("user".to_string(), "pass".to_string())),
+            uri: "socks5h://127.0.0.1:1080".to_string(),
+        };
+        let connector = connector.with_socks5_proxy(proxy);
+        let proxy = connector.socks5_proxy().expect("proxy");
+        assert_eq!(proxy.address.port(), 1080);
+        assert_eq!(
+            proxy.credentials.as_ref().expect("credentials"),
+            &("user".to_string(), "pass".to_string())
+        );
+        assert!(format!("{proxy:?}").contains("socks5h"));
         Ok(())
     }
 }

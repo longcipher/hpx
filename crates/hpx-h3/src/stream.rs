@@ -57,12 +57,25 @@ pub struct WriteBuf<B> {
     len: usize,
     pos: usize,
     frame: Option<Frame<B>>,
+    /// Unframed bytes (QPACK encoder/decoder instructions).
+    raw: Option<Bytes>,
 }
 
 impl<B> WriteBuf<B>
 where
     B: Buf,
 {
+    /// Wrap unframed bytes (used by QPACK encoder/decoder streams).
+    pub(crate) fn from_raw(raw: Bytes) -> Self {
+        Self {
+            buf: [0; WRITE_BUF_ENCODE_SIZE],
+            len: 0,
+            pos: 0,
+            frame: None,
+            raw: Some(raw),
+        }
+    }
+
     fn encode_stream_type(&mut self, ty: StreamType) {
         let mut buf_mut = &mut self.buf[self.len..];
 
@@ -95,6 +108,7 @@ where
             len: 0,
             pos: 0,
             frame: None,
+            raw: None,
         };
         me.encode_stream_type(ty);
         me
@@ -111,6 +125,7 @@ where
             len: 0,
             pos: 0,
             frame: None,
+            raw: None,
         };
 
         this.encode_value(header);
@@ -156,6 +171,7 @@ where
             len: 0,
             pos: 0,
             frame: None,
+            raw: None,
         };
 
         this.encode_value(header);
@@ -188,6 +204,7 @@ where
             len: 0,
             pos: 0,
             frame: Some(frame),
+            raw: None,
         };
         me.encode_frame_header();
         me
@@ -205,6 +222,7 @@ where
             len: 0,
             pos: 0,
             frame: Some(frame),
+            raw: None,
         };
         me.encode_value(ty);
         me.encode_frame_header();
@@ -223,6 +241,7 @@ where
                 .as_ref()
                 .and_then(|f| f.payload())
                 .map_or(0, |x| x.remaining())
+            + self.raw.as_ref().map_or(0, Buf::remaining)
     }
 
     fn chunk(&self) -> &[u8] {
@@ -230,6 +249,8 @@ where
             &self.buf[self.pos..self.len]
         } else if let Some(payload) = self.frame.as_ref().and_then(|f| f.payload()) {
             payload.chunk()
+        } else if let Some(raw) = self.raw.as_ref() {
+            raw.chunk()
         } else {
             &[]
         }
@@ -245,6 +266,8 @@ where
 
         if let Some(payload) = self.frame.as_mut().and_then(|f| f.payload_mut()) {
             payload.advance(cnt);
+        } else if let Some(raw) = self.raw.as_mut() {
+            raw.advance(cnt);
         }
     }
 }
@@ -323,9 +346,33 @@ where
         let mut stream_stopped = None;
 
         loop {
+            // Parse from already-buffered bytes first. A single QUIC chunk can
+            // contain the stream type and its id (PUSH_ID / session id); polling
+            // the transport again would observe EOF and discard the buffered id.
+            {
+                let mut buf = self.stream.buf_mut();
+                if self.expected.is_none() && buf.remaining() >= 1 {
+                    self.expected = Some(VarInt::encoded_size(buf.chunk()[0]));
+                }
+
+                if let Some(expected) = self.expected
+                    && buf.remaining() >= expected
+                {
+                    let value = VarInt::decode(&mut buf).map_err(|_| {
+                        PollTypeError::InternalError(InternalConnectionError::new(
+                            Code::H3_INTERNAL_ERROR,
+                            "Unexpected end parsing varint".to_string(),
+                        ))
+                    })?;
+                    self.expected = None;
+                    return Poll::Ready(Ok((value, stream_stopped)));
+                }
+            }
+
             if stream_stopped.is_some() {
                 return Poll::Ready(Err(PollTypeError::EndOfStream));
             }
+
             //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
             //# A receiver MUST tolerate unidirectional streams being
             //# closed or reset prior to the reception of the unidirectional stream
@@ -346,28 +393,6 @@ where
                     Some(StreamEnd::Other)
                 }
             };
-
-            let mut buf = self.stream.buf_mut();
-            if self.expected.is_none() && buf.remaining() >= 1 {
-                self.expected = Some(VarInt::encoded_size(buf.chunk()[0]));
-            }
-
-            if let Some(expected) = self.expected {
-                if buf.remaining() < expected {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-
-            let reult = VarInt::decode(&mut buf).map_err(|_| {
-                PollTypeError::InternalError(InternalConnectionError::new(
-                    Code::H3_INTERNAL_ERROR,
-                    "Unexpected end parsing varint".to_string(),
-                ))
-            })?;
-
-            return Poll::Ready(Ok((reult, stream_stopped)));
         }
     }
 
@@ -465,6 +490,11 @@ where
 }
 
 impl<B, S: RecvStream> BufRecvStream<S, B> {
+    /// QUIC stream id as a plain integer (for QPACK acknowledgements).
+    pub(crate) fn recv_id_u64(&self) -> u64 {
+        crate::proto::varint::VarInt::from(self.stream.recv_id()).into_inner()
+    }
+
     /// Reads more data into the buffer, returning the number of bytes read.
     ///
     /// Returns `true` if the end of the stream is reached.
@@ -798,5 +828,407 @@ mod tests {
 
         wbuf.advance(4);
         assert_eq!(wbuf.chunk(), b"ey");
+    }
+    use std::{collections::VecDeque, task::Waker};
+
+    struct MockRecv {
+        chunks: VecDeque<Result<Option<Bytes>, StreamErrorIncoming>>,
+        id: quic::StreamId,
+    }
+
+    impl MockRecv {
+        fn new(chunks: Vec<Result<Option<Bytes>, StreamErrorIncoming>>) -> Self {
+            Self {
+                chunks: chunks.into_iter().collect(),
+                id: quic::StreamId::from(VarInt::from(4u32)),
+            }
+        }
+    }
+
+    impl crate::quic::RecvStream for MockRecv {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            Poll::Ready(self.chunks.pop_front().unwrap_or(Ok(None)))
+        }
+
+        fn stop_sending(&mut self, _error_code: u64) {}
+
+        fn recv_id(&self) -> quic::StreamId {
+            self.id
+        }
+    }
+
+    impl crate::quic::Is0rtt for MockRecv {
+        fn is_0rtt(&self) -> bool {
+            false
+        }
+    }
+
+    fn ctx() -> Context<'static> {
+        let waker = Waker::noop();
+        Context::from_waker(waker)
+    }
+
+    #[test]
+    fn write_buf_raw_and_stream_headers() {
+        let raw = Bytes::from_static(b"hello");
+        let mut write = WriteBuf::<Bytes>::from_raw(raw.clone());
+        assert_eq!(write.remaining(), 5);
+        assert_eq!(write.chunk(), b"hello");
+        write.advance(2);
+        assert_eq!(write.chunk(), b"llo");
+        assert_eq!(write.remaining(), 3);
+
+        for header in [UniStreamHeader::Encoder, UniStreamHeader::Decoder] {
+            let write = WriteBuf::<Bytes>::from(header);
+            assert!(write.remaining() > 0);
+        }
+        let control = WriteBuf::<Bytes>::from(UniStreamHeader::Control(Settings::default()));
+        assert!(control.remaining() > 0);
+        let webtransport = WriteBuf::<Bytes>::from(UniStreamHeader::WebTransportUni(
+            SessionId::from_varint(VarInt(5)),
+        ));
+        assert!(webtransport.remaining() > 0);
+        let bidi = WriteBuf::<Bytes>::from(BidiStreamHeader::WebTransportBidi(
+            SessionId::from_varint(VarInt(6)),
+        ));
+        assert!(bidi.remaining() > 0);
+    }
+
+    #[test]
+    fn buf_recv_stream_accumulates_and_limits() {
+        let mock = MockRecv::new(vec![
+            Ok(Some(Bytes::from_static(b"ab"))),
+            Ok(Some(Bytes::from_static(b"cd"))),
+            Ok(None),
+        ]);
+        let mut stream = BufRecvStream::<_, Bytes>::new(mock);
+        assert!(!stream.is_eos());
+        assert!(!stream.has_remaining());
+        let mut cx = ctx();
+        assert!(matches!(stream.poll_read(&mut cx), Poll::Ready(Ok(false))));
+        assert!(stream.has_remaining());
+        assert_eq!(stream.take_chunk(1).as_deref(), Some(&b"a"[..]));
+        assert!(matches!(stream.poll_read(&mut cx), Poll::Ready(Ok(false))));
+        assert_eq!(stream.take_chunk(usize::MAX).as_deref(), Some(&b"b"[..]));
+        assert_eq!(stream.take_chunk(usize::MAX).as_deref(), Some(&b"cd"[..]));
+        assert!(matches!(stream.poll_read(&mut cx), Poll::Ready(Ok(true))));
+        assert!(stream.is_eos());
+        assert!(stream.take_chunk(1).is_none());
+        assert_eq!(stream.recv_id_u64(), 4);
+        assert!(!stream.is_0rtt());
+        assert!(format!("{stream:?}").contains("BufRecvStream"));
+    }
+
+    #[test]
+    fn buf_recv_stream_poll_data_returns_buffered_then_inner() {
+        let mock = MockRecv::new(vec![Ok(Some(Bytes::from_static(b"xyz"))), Ok(None)]);
+        let mut stream = BufRecvStream::<_, Bytes>::new(mock);
+        let mut cx = ctx();
+        let _ = stream.poll_read(&mut cx);
+        assert!(matches!(
+            crate::quic::RecvStream::poll_data(&mut stream, &mut cx),
+            Poll::Ready(Ok(Some(ref data))) if data == &Bytes::from_static(b"xyz")
+        ));
+        assert!(matches!(
+            crate::quic::RecvStream::poll_data(&mut stream, &mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        assert!(stream.is_eos());
+    }
+
+    #[test]
+    fn accept_stream_poll_type_variants() {
+        let mut webtransport = Vec::new();
+        VarInt::from(0x54u32).encode(&mut webtransport);
+        VarInt::from(7u32).encode(&mut webtransport);
+        type TypePredicate = fn(&AcceptedRecvStream<MockRecv, Bytes>) -> bool;
+        let types: &[(&[u8], TypePredicate)] = &[
+            (&[0x00], |s| matches!(s, AcceptedRecvStream::Control(_))),
+            (&[0x01, 0x05], |s| matches!(s, AcceptedRecvStream::Push(_))),
+            (&[0x02], |s| matches!(s, AcceptedRecvStream::Encoder(_))),
+            (&[0x03], |s| matches!(s, AcceptedRecvStream::Decoder(_))),
+            (webtransport.as_slice(), |s| {
+                matches!(s, AcceptedRecvStream::WebTransportUni(_, _))
+            }),
+            (&[0x21], |s| matches!(s, AcceptedRecvStream::Unknown(_))),
+        ];
+        let mut cx = ctx();
+        for (bytes, predicate) in types {
+            let mock = MockRecv::new(vec![Ok(Some(Bytes::copy_from_slice(bytes))), Ok(None)]);
+            let mut accept = AcceptRecvStream::<MockRecv, Bytes>::new(mock);
+            assert!(
+                matches!(accept.poll_type(&mut cx), Poll::Ready(Ok(()))),
+                "failed to parse type bytes {bytes:?}"
+            );
+            let accepted = accept.into_stream();
+            assert!(predicate(&accepted));
+        }
+    }
+
+    #[test]
+    fn accept_stream_unresolved_and_error_paths() {
+        let mut cx = ctx();
+        let accept = AcceptRecvStream::<MockRecv, Bytes>::new(MockRecv::new(vec![Ok(None)]));
+        assert!(matches!(
+            accept.into_stream(),
+            AcceptedRecvStream::Unknown(_)
+        ));
+
+        let mock = MockRecv::new(vec![Err(StreamErrorIncoming::StreamTerminated {
+            error_code: 7,
+        })]);
+        let mut accept = AcceptRecvStream::<MockRecv, Bytes>::new(mock);
+        assert!(matches!(
+            accept.poll_type(&mut cx),
+            Poll::Ready(Err(PollTypeError::EndOfStream))
+        ));
+
+        let mock = MockRecv::new(vec![Err(StreamErrorIncoming::ConnectionErrorIncoming {
+            connection_error: ConnectionErrorIncoming::Timeout,
+        })]);
+        let mut accept = AcceptRecvStream::<MockRecv, Bytes>::new(mock);
+        assert!(matches!(
+            accept.poll_type(&mut cx),
+            Poll::Ready(Err(PollTypeError::IncomingError(
+                ConnectionErrorIncoming::Timeout
+            )))
+        ));
+
+        // A partial type byte followed by EOF must not be parsed as a type.
+        let mock = MockRecv::new(vec![Ok(None)]);
+        let mut accept = AcceptRecvStream::<MockRecv, Bytes>::new(mock);
+        assert!(matches!(
+            accept.poll_type(&mut cx),
+            Poll::Ready(Err(PollTypeError::EndOfStream))
+        ));
+    }
+
+    struct MockSend {
+        sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        chunk: usize,
+    }
+
+    impl MockSend {
+        fn new(chunk: usize) -> Self {
+            Self {
+                sent: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                chunk,
+            }
+        }
+    }
+
+    impl crate::quic::SendStream<Bytes> for MockSend {
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn send_data<T: Into<WriteBuf<Bytes>>>(
+            &mut self,
+            data: T,
+        ) -> Result<(), StreamErrorIncoming> {
+            let mut data = data.into();
+            while data.has_remaining() {
+                let n = data
+                    .remaining()
+                    .min(self.chunk.max(1))
+                    .min(data.chunk().len());
+                let chunk = data.chunk()[..n].to_vec();
+                self.sent.lock().expect("sent").extend_from_slice(&chunk);
+                data.advance(n);
+            }
+            Ok(())
+        }
+
+        fn poll_finish(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn reset(&mut self, _reset_code: u64) {}
+
+        fn send_id(&self) -> quic::StreamId {
+            quic::StreamId::from(VarInt::from(9u32))
+        }
+    }
+
+    impl crate::quic::SendStreamUnframed<Bytes> for MockSend {
+        fn poll_send<D: Buf>(
+            &mut self,
+            _cx: &mut Context<'_>,
+            buf: &mut D,
+        ) -> Poll<Result<usize, StreamErrorIncoming>> {
+            let n = buf.remaining().min(self.chunk.max(1));
+            let mut chunk = Vec::with_capacity(n);
+            for _ in 0..n {
+                chunk.push(buf.get_u8());
+            }
+            self.sent.lock().expect("sent").extend_from_slice(&chunk);
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    #[tokio::test]
+    async fn buf_recv_stream_implements_tokio_async_read() {
+        let mock = MockRecv::new(vec![Ok(Some(Bytes::from_static(b"hello"))), Ok(None)]);
+        let mut stream = BufRecvStream::<_, Bytes>::new(mock);
+        let mut buf = [0u8; 3];
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("first read");
+        assert_eq!(&buf[..n], b"hel");
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("second read");
+        assert_eq!(&buf[..n], b"lo");
+        let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("eof");
+        assert_eq!(n, 0);
+
+        let mock = MockRecv::new(vec![Err(StreamErrorIncoming::StreamTerminated {
+            error_code: 1,
+        })]);
+        let mut stream = BufRecvStream::<_, Bytes>::new(mock);
+        assert!(
+            tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn buf_recv_stream_implements_futures_async_read() {
+        let mock = MockRecv::new(vec![Ok(Some(Bytes::from_static(b"abcdef"))), Ok(None)]);
+        let mut stream = BufRecvStream::<_, Bytes>::new(mock);
+        let mut buf = [0u8; 4];
+        let n = futures_util::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("read");
+        assert_eq!(&buf[..n], b"abcd");
+        let n = futures_util::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("read");
+        assert_eq!(&buf[..n], b"ef");
+        let n = futures_util::io::AsyncReadExt::read(&mut stream, &mut buf)
+            .await
+            .expect("eof");
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn buf_recv_stream_implements_tokio_async_write() {
+        let send = MockSend::new(2);
+        let sent = send.sent.clone();
+        let mut stream = BufRecvStream::<_, Bytes>::new(send);
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"abcdef")
+            .await
+            .expect("write");
+        tokio::io::AsyncWriteExt::flush(&mut stream)
+            .await
+            .expect("flush");
+        tokio::io::AsyncWriteExt::shutdown(&mut stream)
+            .await
+            .expect("shutdown");
+        assert_eq!(&*sent.lock().expect("sent"), b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn buf_recv_stream_implements_futures_async_write() {
+        let send = MockSend::new(4);
+        let sent = send.sent.clone();
+        let mut stream = BufRecvStream::<_, Bytes>::new(send);
+        futures_util::io::AsyncWriteExt::write_all(&mut stream, b"wxyz")
+            .await
+            .expect("write");
+        futures_util::io::AsyncWriteExt::flush(&mut stream)
+            .await
+            .expect("flush");
+        futures_util::io::AsyncWriteExt::close(&mut stream)
+            .await
+            .expect("close");
+        assert_eq!(&*sent.lock().expect("sent"), b"wxyz");
+    }
+
+    struct MockBidi {
+        send: MockSend,
+        recv: MockRecv,
+    }
+
+    impl crate::quic::SendStream<Bytes> for MockBidi {
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.send.poll_ready(cx)
+        }
+
+        fn send_data<T: Into<WriteBuf<Bytes>>>(
+            &mut self,
+            data: T,
+        ) -> Result<(), StreamErrorIncoming> {
+            self.send.send_data(data)
+        }
+
+        fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.send.poll_finish(cx)
+        }
+
+        fn reset(&mut self, reset_code: u64) {
+            self.send.reset(reset_code);
+        }
+
+        fn send_id(&self) -> quic::StreamId {
+            self.send.send_id()
+        }
+    }
+
+    impl crate::quic::RecvStream for MockBidi {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            self.recv.poll_data(cx)
+        }
+
+        fn stop_sending(&mut self, error_code: u64) {
+            self.recv.stop_sending(error_code);
+        }
+
+        fn recv_id(&self) -> quic::StreamId {
+            self.recv.recv_id()
+        }
+    }
+
+    impl crate::quic::BidiStream<Bytes> for MockBidi {
+        type SendStream = MockSend;
+        type RecvStream = MockRecv;
+
+        fn split(self) -> (Self::SendStream, Self::RecvStream) {
+            (self.send, self.recv)
+        }
+    }
+
+    #[test]
+    fn buf_recv_stream_split_keeps_send_and_recv_state() {
+        let send = MockSend::new(8);
+        let sent = send.sent.clone();
+        let recv = MockRecv::new(vec![Ok(Some(Bytes::from_static(b"buffered"))), Ok(None)]);
+        let mut stream = BufRecvStream::<_, Bytes>::new(MockBidi { send, recv });
+        let mut cx = ctx();
+        assert!(matches!(stream.poll_read(&mut cx), Poll::Ready(Ok(false))));
+        let (mut send, mut recv) = stream.split();
+        assert_eq!(
+            recv.take_chunk(usize::MAX).as_deref(),
+            Some(&b"buffered"[..])
+        );
+        assert!(matches!(recv.poll_read(&mut cx), Poll::Ready(Ok(true))));
+
+        crate::quic::SendStream::send_data(&mut send, Frame::Data(Bytes::from_static(b"out")))
+            .expect("send");
+        let sent = sent.lock().expect("sent");
+        assert!(sent.ends_with(b"out"), "{sent:?}");
     }
 }

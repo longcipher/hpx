@@ -216,12 +216,10 @@ impl Body for Incoming {
                         }
                         Some(Err(e)) => {
                             return match e.reason() {
-                                // These reasons should cause the body reading to stop, but not fail
-                                // it. The same logic as for `Read
-                                // for H2Upgraded` is applied here.
-                                Some(http2::Reason::NO_ERROR | http2::Reason::CANCEL) => {
-                                    Poll::Ready(None)
-                                }
+                                // RFC 9113 §8.1: only NO_ERROR means the response
+                                // ended cleanly and early. CANCEL means the peer
+                                // aborted the stream; the body may be truncated.
+                                Some(http2::Reason::NO_ERROR) => Poll::Ready(None),
                                 _ => Poll::Ready(Some(Err(Error::new_body(e)))),
                             };
                         }

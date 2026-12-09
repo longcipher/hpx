@@ -69,6 +69,14 @@ impl SqliteStorage {
             .await
             .map_err(|e| DownloadError::Storage(e.to_string()))?;
 
+        // The database stores URLs and request metadata; keep it readable only
+        // by the owner.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+
         Self::migrate(&pool).await?;
 
         Ok(Self { pool })
@@ -218,6 +226,7 @@ fn deserialize_request(
             speed_limit: None,
             mirrors: Vec::new(),
             proxy: None,
+            retry_max_attempts: None,
         }),
     }
 }

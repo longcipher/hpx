@@ -556,7 +556,9 @@ impl EngineInner {
     fn mark_segment_downloading(&self, id: DownloadId, index: u32) -> Result<(), DownloadError> {
         self.downloads
             .update_sync(&id, |_, entry| {
-                if let Some(segment) = entry.segments.get_mut(index as usize) {
+                if let Some(segment) = entry.segments.get_mut(index as usize)
+                    && segment.state != SegmentStatus::Completed
+                {
                     segment.state = SegmentStatus::Downloading;
                 }
                 entry.touch();
@@ -574,7 +576,9 @@ impl EngineInner {
         error: &str,
     ) -> Result<(), DownloadError> {
         self.update_entry(id, |entry| {
-            if let Some(segment) = entry.segments.get_mut(index as usize) {
+            if let Some(segment) = entry.segments.get_mut(index as usize)
+                && segment.state != SegmentStatus::Completed
+            {
                 segment.state = SegmentStatus::Failed;
                 entry.last_error = Some(error.to_string());
             }
@@ -1036,7 +1040,9 @@ impl EngineInner {
 
         downloader = downloader
             .with_retry_config(
-                self.config.retry_max_attempts,
+                request
+                    .retry_max_attempts
+                    .unwrap_or(self.config.retry_max_attempts),
                 self.config.retry_initial_delay,
                 self.config.retry_max_delay,
                 self.config.retry_jitter,
@@ -2203,5 +2209,45 @@ mod tests {
         // State must remain unchanged after a rejected transition.
         let status = engine.status(id).expect("status");
         assert_eq!(status.state, DownloadState::Queued);
+    }
+    #[tokio::test]
+    async fn pause_resume_remove_and_status() {
+        let storage = Arc::new(TestStorage::default());
+        let engine = EngineBuilder::new()
+            .storage(storage)
+            .retry_max_attempts(0)
+            .build()
+            .expect("engine");
+        let request =
+            DownloadRequest::builder("http://127.0.0.1:9/file.bin", "/tmp/hpx-dl-pause-test.bin")
+                .build()
+                .expect("request");
+        let id = engine.add(request).await.expect("add");
+        engine.pause(id).await.expect("pause");
+        let status = engine.status(id).expect("status");
+        assert_eq!(status.state, DownloadState::Paused);
+        assert_eq!(engine.list().expect("list").len(), 1);
+        engine.resume(id).await.expect("resume");
+        engine.pause(id).await.expect("pause again");
+        engine.remove(id).await.expect("remove");
+        assert!(matches!(engine.status(id), Err(DownloadError::NotFound(_))));
+        assert!(engine.list().expect("list").is_empty());
+
+        // Missing ids surface typed errors.
+        assert!(matches!(
+            engine.pause(DownloadId::new()).await,
+            Err(DownloadError::NotFound(_))
+        ));
+        assert!(matches!(
+            engine.resume(DownloadId::new()).await,
+            Err(DownloadError::NotFound(_))
+        ));
+        assert!(matches!(
+            engine.remove(DownloadId::new()).await,
+            Err(DownloadError::NotFound(_))
+        ));
+        assert_eq!(engine.config().retry_max_attempts, 0);
+        let _ = engine.client();
+        let _ = engine.subscribe();
     }
 }

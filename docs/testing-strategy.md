@@ -122,15 +122,17 @@ imported `yawc::` after the crate was renamed to `hpx-yawc`.
 
 ## Known coverage gaps
 
-Overall line coverage sits near 80%. The largest remaining gaps, in order of
-missed lines:
+Overall line coverage is above 90% and CI enforces that floor. The largest
+remaining gaps, in order of missed lines:
 
-- `hpx-browser`: `canvas/canvas2d.rs` (533), `dom.rs` (266),
-  `chrome/browser.rs` (233), `canvas/text/mod.rs` (173)
-- `hpx-dl`: `engine.rs` (413)
-- `hpx`: `client/http/builder.rs` (293), `client/ws/backend_yawc.rs` (231),
-  `client/request.rs` (238)
-- `hpx-h3`: `connection.rs` (219), `quic.rs` (164)
+- `hpx-browser`: `page.rs` (241), `protocol/session.rs` (218),
+  `js_runtime/runtime.rs` (118)
+- `hpx-h3`: `connection.rs` (222), `quinn.rs` (150)
+- `hpx`: `client/core/proto/h1/conn.rs` (183),
+  `client/http/client.rs` (174), `client/core/proto/h3/client.rs` (128)
+- `hpx-yawc`: `native/mod.rs` (175)
+- `hpx-dl`: `engine.rs` (139)
+- `hpx-cli`: `main.rs` (115)
 
 `hpx-h3` is vendored and excluded from mutation testing (`exclude_globs` in
 `.cargo/mutants.toml`).

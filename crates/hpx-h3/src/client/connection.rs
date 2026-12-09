@@ -21,7 +21,6 @@ use crate::{
     },
     frame::FrameStream,
     proto::{frame::Frame, headers::Header, push::PushId},
-    qpack,
     quic::{self, StreamId},
     shared_state::{ConnectionState, SharedState},
     stream::{self, BufRecvStream},
@@ -184,13 +183,33 @@ where
         //# ([COOKIES]) MAY be split into separate field lines, each with one or
         //# more cookie-pairs, before compression.
 
+        // The request stream id is known before encoding; it scopes the
+        // dynamic-table references tracked by the stateful encoder.
+        let stream_id = crate::proto::varint::VarInt::from(quic::SendStream::send_id(&stream));
+        let stream_id = stream_id.into_inner();
+
         let mut block = BytesMut::with_capacity(256);
-        let mem_size = qpack::encode_stateless(&mut block, headers).map_err(|_e| {
-            self.handle_connection_error_on_stream(InternalConnectionError {
-                code: Code::H3_INTERNAL_ERROR,
-                message: "Failed to encode headers".to_string(),
-            })
-        })?;
+        let mut encoder_out = BytesMut::new();
+        let encoded = {
+            let mut encoder = self
+                .conn_state
+                .qpack_encoder
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            encoder.encode(stream_id, &mut block, &mut encoder_out, headers)
+        };
+        let mem_size = match encoded {
+            Ok((_, mem_size)) => mem_size,
+            Err(_e) => {
+                return Err(
+                    self.handle_connection_error_on_stream(InternalConnectionError {
+                        code: Code::H3_INTERNAL_ERROR,
+                        message: "Failed to encode headers".to_string(),
+                    }),
+                );
+            }
+        };
+        self.conn_state.push_qpack_encoder_out(&encoder_out);
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
         //# An implementation that

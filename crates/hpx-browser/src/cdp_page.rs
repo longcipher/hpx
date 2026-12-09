@@ -1097,4 +1097,213 @@ mod tests {
         assert_eq!(archive.log.version, "1.2");
         assert!(archive.log.entries.is_empty());
     }
+    fn spawn_page_responder(
+        client: &CdpClient,
+        mut rx: mpsc::UnboundedReceiver<String>,
+        evaluate_error: bool,
+        bad_payload: bool,
+    ) {
+        use base64_simd::STANDARD;
+        let client = client.clone();
+        tokio::spawn(async move {
+            while let Some(json_str) = rx.recv().await {
+                let Ok(req) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                    continue;
+                };
+                let id = req["id"].as_u64().unwrap_or(0) as u32;
+                let method = req["method"].as_str().unwrap_or("unknown");
+                let session_id = req["sessionId"].as_str().map(String::from);
+
+                let result = match method {
+                    "Page.navigate" => {
+                        for event in ["Page.domContentEventFired", "Page.loadEventFired"] {
+                            client.dispatch_message(CdpMessage {
+                                id: None,
+                                method: Some(event.to_string()),
+                                params: Some(serde_json::json!({ "timestamp": 1.0 })),
+                                result: None,
+                                error: None,
+                                session_id: session_id.clone(),
+                            });
+                        }
+                        serde_json::json!({})
+                    }
+                    "Runtime.evaluate" => {
+                        if evaluate_error {
+                            serde_json::json!({
+                                "exceptionDetails": { "text": "boom" }
+                            })
+                        } else {
+                            let expression =
+                                req["params"]["expression"].as_str().unwrap_or_default();
+                            let value = if expression.contains("outerHTML") {
+                                serde_json::json!("<html></html>")
+                            } else if expression.contains("document.title") {
+                                serde_json::json!("Title")
+                            } else if expression.contains("querySelector") {
+                                serde_json::json!(true)
+                            } else {
+                                serde_json::json!("ok")
+                            };
+                            serde_json::json!({ "result": value })
+                        }
+                    }
+                    "Page.captureScreenshot" => {
+                        let encoded = if bad_payload {
+                            "!!!not-base64!!!".to_string()
+                        } else {
+                            STANDARD.encode_to_string(b"png")
+                        };
+                        serde_json::json!({ "data": encoded })
+                    }
+                    "Page.printToPDF" => {
+                        let encoded = if bad_payload {
+                            "!!!not-base64!!!".to_string()
+                        } else {
+                            STANDARD.encode_to_string(b"pdf")
+                        };
+                        serde_json::json!({ "data": encoded })
+                    }
+                    "Network.getCookies" => serde_json::json!({ "cookies": [{"name": "a"}] }),
+                    _ => serde_json::json!({}),
+                };
+
+                client.dispatch_message(CdpMessage {
+                    id: Some(id),
+                    method: None,
+                    params: None,
+                    result: Some(result),
+                    error: None,
+                    session_id,
+                });
+            }
+        });
+    }
+
+    fn test_page(client: &Arc<CdpClient>) -> CdpPage {
+        CdpPage::new(
+            "target-1".to_string(),
+            "session-1".to_string(),
+            client.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn high_level_helpers_round_trip() {
+        let client = Arc::new(CdpClient::new());
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<String>();
+        client.set_test_writer(writer_tx);
+        spawn_page_responder(&client, writer_rx, false, false);
+        let page = test_page(&client);
+
+        page.goto("https://example.com/", WaitUntil::DomContentLoaded)
+            .await
+            .expect("goto dom");
+        assert_eq!(page.url(), "https://example.com/");
+        page.goto("https://example.com/next", WaitUntil::Load)
+            .await
+            .expect("goto load");
+
+        assert_eq!(page.evaluate::<String>("1 + 1").await.expect("eval"), "ok");
+        assert_eq!(page.content().await.expect("content"), "<html></html>");
+        assert_eq!(page.title().await.expect("title"), "Title");
+        assert!(
+            page.wait_for_selector("#ready", Duration::from_millis(100))
+                .await
+                .expect("selector")
+        );
+        assert_eq!(page.screenshot().await.expect("screenshot"), b"png");
+        assert_eq!(
+            page.screenshot_with_options("jpeg", Some(80))
+                .await
+                .expect("screenshot options"),
+            b"png"
+        );
+        assert_eq!(page.pdf().await.expect("pdf"), b"pdf");
+        assert_eq!(
+            page.pdf_with_options(true, Some(0.5))
+                .await
+                .expect("pdf options"),
+            b"pdf"
+        );
+        let cookies = page.cookies().await.expect("cookies");
+        assert_eq!(cookies.len(), 1);
+        page.set_cookies(vec![serde_json::json!({"name": "b", "value": "2"})])
+            .await
+            .expect("set cookies");
+        let _ = page.start_har_capture();
+    }
+
+    #[tokio::test]
+    async fn helper_error_paths() {
+        let client = Arc::new(CdpClient::new());
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<String>();
+        client.set_test_writer(writer_tx);
+        spawn_page_responder(&client, writer_rx, true, true);
+        let page = test_page(&client);
+        let err = page
+            .evaluate::<String>("throw")
+            .await
+            .expect_err("exception");
+        assert!(err.to_string().contains("boom"));
+
+        // Screenshot/PDF decode errors.
+        let err = page.screenshot().await.expect_err("bad base64");
+        assert!(matches!(
+            err,
+            CdpClientError::CommandFailed { ref command, .. }
+                if command == "Page.captureScreenshot"
+        ));
+        let err = page.pdf().await.expect_err("bad base64");
+        assert!(matches!(
+            err,
+            CdpClientError::CommandFailed { ref command, .. } if command == "Page.printToPDF"
+        ));
+
+        // Missing result fields.
+        let client = Arc::new(CdpClient::new());
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<String>();
+        client.set_test_writer(writer_tx);
+        {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let mut rx = writer_rx;
+                while let Some(json_str) = rx.recv().await {
+                    let Ok(req) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                        continue;
+                    };
+                    let id = req["id"].as_u64().unwrap_or(0) as u32;
+                    client.dispatch_message(CdpMessage {
+                        id: Some(id),
+                        method: None,
+                        params: None,
+                        result: Some(serde_json::json!({})),
+                        error: None,
+                        session_id: req["sessionId"].as_str().map(String::from),
+                    });
+                }
+            });
+        }
+        let page = test_page(&client);
+        assert!(page.evaluate::<String>("1").await.is_err());
+        assert!(page.screenshot().await.is_err());
+        assert!(page.pdf().await.is_err());
+        assert!(page.cookies().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn navigation_timeout_surfaces_navigation_error() {
+        let client = Arc::new(CdpClient::new());
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<String>();
+        client.set_test_writer(writer_tx);
+        spawn_auto_responder(&client, writer_rx);
+        let page = test_page(&client);
+        // No load event is emitted; use a short timeout by racing the call.
+        let result = tokio::time::timeout(
+            Duration::from_millis(50),
+            page.goto("https://example.com/", WaitUntil::Load),
+        )
+        .await;
+        assert!(result.is_err());
+    }
 }

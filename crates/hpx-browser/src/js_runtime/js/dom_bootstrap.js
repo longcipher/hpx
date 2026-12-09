@@ -415,6 +415,27 @@
     }
   }
 
+  class Location {
+    get href() {
+      return core.ops.op_dom_get_base_url();
+    }
+    set href(value) {
+      core.ops.op_nav_request(String(value));
+    }
+    assign(value) {
+      this.href = value;
+    }
+    replace(value) {
+      this.href = value;
+    }
+    reload() {
+      core.ops.op_nav_request(this.href);
+    }
+    toString() {
+      return this.href;
+    }
+  }
+
   class Document extends Node {
     constructor() {
       super(DOCUMENT_NODE);
@@ -492,7 +513,7 @@
       return core.ops.op_dom_get_base_url();
     }
     get location() {
-      return { href: this.URL };
+      return globalThis.location;
     }
   }
 
@@ -538,6 +559,16 @@
   globalThis.Text = TextNode;
   documentInstance = new Document();
   globalThis.document = documentInstance;
+  const locationInstance = new Location();
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    get() {
+      return locationInstance;
+    },
+    set(value) {
+      locationInstance.href = value;
+    },
+  });
   globalThis.__hpx_wrapNode = wrapNode;
   globalThis.__hpx_dispatch = function (nodeId, type, init) {
     const node = wrapNode(nodeId);

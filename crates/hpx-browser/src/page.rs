@@ -11,13 +11,14 @@ use crate::js_runtime::runtime::BrowserJsRuntime;
 use crate::{
     challenge::{ChallengeVerdict, EngineClass, engine_classify, engine_classify_lower},
     dom::{Dom, NodeId},
-    js_value::ScriptResult,
+    js_value::{CallArgument, PropertyInfo, ScriptResult},
     net::{
         HttpClient, NetConfig, RedirectPolicy, SharedNetConfig, SharedSession,
         csp::{Directive, PolicySet},
     },
     resource_loader::{
-        ResourceType, extract_resource_urls, fetch_resources, filter_by_block_types,
+        NetworkResource, ResourceType, extract_resource_urls, fetch_resources_with_log,
+        filter_by_block_types,
     },
     stealth::StealthProfile,
 };
@@ -30,6 +31,10 @@ const DEFAULT_MAX_ITERATIONS: u8 = 3;
 const DEFAULT_JS_EVENT_LOOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Default wall-clock budget for one synchronous page script.
 const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Intercepted response payload used without the `cdp` feature.
+#[cfg(not(feature = "cdp"))]
+type FulfilledResponse = Option<(u16, Vec<(String, String)>, Vec<u8>)>;
 
 /// Common interface for browser page types.
 ///
@@ -59,6 +64,8 @@ pub struct Page {
     html: String,
     challenge_class: EngineClass,
     profile: Option<StealthProfile>,
+    /// Wire-level emulation derived from `profile` (TLS/H2 + ordered headers).
+    emulation: Option<hpx::Emulation>,
     stealth: bool,
     subresource_block_types: HashSet<ResourceType>,
     /// Shared network policy (proxy + SSRF opt-out) for every request this
@@ -94,6 +101,8 @@ pub struct Page {
     last_mime_type: String,
     /// Body of the last main-document response.
     last_response_body: Vec<u8>,
+    /// Subresource requests observed while loading the current document.
+    network_log: Vec<crate::resource_loader::NetworkResource>,
     /// Scripts injected by `Page.addScriptToEvaluateOnNewDocument`.
     init_scripts: Vec<String>,
     /// Whether `init_scripts` have run for the current document.
@@ -149,6 +158,7 @@ impl Page {
                 len: 0,
             },
             profile: None,
+            emulation: None,
             stealth: false,
             subresource_block_types: HashSet::new(),
             net_config: NetConfig::shared(),
@@ -162,6 +172,7 @@ impl Page {
             last_headers: Vec::new(),
             last_mime_type: "text/html".to_string(),
             last_response_body: Vec::new(),
+            network_log: Vec::new(),
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
@@ -200,6 +211,7 @@ impl Page {
             html: html.to_string(),
             challenge_class,
             profile: None,
+            emulation: None,
             stealth,
             subresource_block_types: HashSet::new(),
             net_config: NetConfig::shared(),
@@ -213,6 +225,7 @@ impl Page {
             last_headers: Vec::new(),
             last_mime_type: "text/html".to_string(),
             last_response_body: Vec::new(),
+            network_log: Vec::new(),
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
@@ -249,6 +262,7 @@ impl Page {
             html: html.to_string(),
             challenge_class,
             profile: None,
+            emulation: None,
             stealth: true,
             subresource_block_types: HashSet::new(),
             net_config: NetConfig::shared(),
@@ -262,6 +276,7 @@ impl Page {
             last_headers: Vec::new(),
             last_mime_type: "text/html".to_string(),
             last_response_body: Vec::new(),
+            network_log: Vec::new(),
             init_scripts: Vec::new(),
             init_scripts_ran: false,
             session: Arc::new(SharedSession::new()),
@@ -288,6 +303,7 @@ impl Page {
         page.set_profile(profile);
         #[cfg(not(feature = "v8"))]
         {
+            page.emulation = profile.http_emulation();
             page.profile = Some(profile);
         }
         page.refresh_meta_csp();
@@ -322,12 +338,13 @@ impl Page {
                 let rt_dom = crate::html_parser::parse_html(html);
                 if let Some(ref mut rt) = self.js_runtime {
                     rt.update_dom(rt_dom);
+                    rt.set_base_url(url::Url::parse(url).ok());
                 }
             } else {
                 let rt_dom = crate::html_parser::parse_html(html);
                 match BrowserJsRuntime::with_net_config_and_session(
                     rt_dom,
-                    None,
+                    url::Url::parse(&self.url).ok(),
                     Arc::clone(&self.net_config),
                     Arc::clone(&self.session),
                 ) {
@@ -336,9 +353,16 @@ impl Page {
                 }
             }
         }
+        #[cfg(feature = "v8")]
+        {
+            if let Ok(client) = self.make_client()
+                && let Some(rt) = self.js_runtime.as_mut()
+            {
+                rt.set_fetch_client(client);
+            }
+        }
         self.sync_runtime_csp();
     }
-
     /// Re-collect the `<meta http-equiv="content-security-policy">` policies
     /// from the current DOM.
     fn refresh_meta_csp(&mut self) {
@@ -437,6 +461,14 @@ impl Page {
             proxy: self.net_config.load().proxy.clone(),
             allow_private_network: allow,
         }));
+        // The JS runtime owns a separate HttpClient; rebuild it so fetch()
+        // observes the new policy without waiting for the next reload.
+        #[cfg(feature = "v8")]
+        if let Ok(client) = self.make_client()
+            && let Some(rt) = self.js_runtime.as_mut()
+        {
+            rt.set_fetch_client(client);
+        }
     }
 
     /// Shared network policy handle for this page.
@@ -451,10 +483,11 @@ impl Page {
     fn make_client(&self) -> Result<HttpClient, PageError> {
         // ponytail: always Chrome profile; per-profile routing via tls_impersonate
         let config = self.net_config.load();
-        let mut client = HttpClient::with_session_and_proxy(
+        let mut client = HttpClient::with_session_proxy_and_emulation(
             Arc::clone(&self.session),
             hpx::BrowserProfile::Chrome,
             config.proxy.clone(),
+            self.emulation.clone(),
         )
         .map_err(PageError::Net)?;
         client.set_allow_private_network(config.allow_private_network);
@@ -473,7 +506,43 @@ impl Page {
     pub async fn navigate(&mut self, url: &str) -> Result<(), PageError> {
         let client = self.make_client()?;
         self.navigate_inner(url, &client, DEFAULT_MAX_ITERATIONS, DEFAULT_NAV_BUDGET)
-            .await
+            .await?;
+        self.apply_pending_navigation().await?;
+        Ok(())
+    }
+
+    /// Take a navigation requested by script (`location.href = ...`).
+    pub fn take_pending_navigation(&mut self) -> Option<String> {
+        #[cfg(feature = "v8")]
+        {
+            return self
+                .js_runtime
+                .as_mut()
+                .and_then(BrowserJsRuntime::take_pending_navigation);
+        }
+        #[cfg(not(feature = "v8"))]
+        {
+            None
+        }
+    }
+
+    /// Follow script-initiated navigations until the page stops requesting
+    /// them. Bounded so a `location.href` loop cannot hang the caller.
+    pub async fn apply_pending_navigation(&mut self) -> Result<bool, PageError> {
+        const MAX_SCRIPT_NAVIGATIONS: usize = 10;
+        let mut navigated = false;
+        for _ in 0..MAX_SCRIPT_NAVIGATIONS {
+            let Some(url) = self.take_pending_navigation() else {
+                return Ok(navigated);
+            };
+            let client = self.make_client()?;
+            self.navigate_inner(&url, &client, DEFAULT_MAX_ITERATIONS, DEFAULT_NAV_BUDGET)
+                .await?;
+            navigated = true;
+        }
+        Err(PageError::Navigation(
+            "too many script-initiated navigations".into(),
+        ))
     }
 
     /// Navigate with a custom solver list.
@@ -492,7 +561,9 @@ impl Page {
             DEFAULT_MAX_ITERATIONS,
             DEFAULT_NAV_BUDGET,
         )
-        .await
+        .await?;
+        self.apply_pending_navigation().await?;
+        Ok(())
     }
 
     /// Warm navigation — reuse existing page state, fetch new URL.
@@ -510,6 +581,7 @@ impl Page {
         self.reload_html(&html, &resp_url);
         self.apply_response_meta(&resp);
         self.load_subresources().await?;
+        self.apply_pending_navigation().await?;
         Ok(())
     }
 
@@ -550,6 +622,7 @@ impl Page {
         max_iterations: u8,
         budget: Duration,
     ) -> Result<(), PageError> {
+        self.network_log.clear();
         let t0 = Instant::now();
         let iterations = max_iterations.max(1);
 
@@ -710,8 +783,9 @@ impl Page {
                 let result = rt
                     .execute_script_async(script, self.js_event_loop_timeout, self.script_timeout)
                     .await
-                    .map_err(|e| PageError::Evaluation(e.to_string()))?;
-                return Ok(serde_json::Value::String(result));
+                    .map_err(|e| PageError::Evaluation(e.to_string()));
+                self.sync_dom_from_runtime();
+                return result.map(serde_json::Value::String);
             }
         }
         let _ = script;
@@ -833,9 +907,11 @@ impl Page {
         {
             self.ensure_js_runtime();
             if let Some(ref mut rt) = self.js_runtime {
-                return rt
+                let result = rt
                     .execute_script_with_timeout(script, self.script_timeout)
                     .map_err(|e| PageError::Evaluation(e.to_string()));
+                self.sync_dom_from_runtime();
+                return result;
             }
         }
         let _ = script;
@@ -847,16 +923,40 @@ impl Page {
     /// Unlike [`Page::evaluate`], objects and arrays are preserved as JSON
     /// instead of being flattened by `Value::to_string`.
     pub fn evaluate_result(&mut self, script: &str) -> Result<ScriptResult, PageError> {
+        self.evaluate_result_inner(script, false)
+            .map(|(result, _)| result)
+    }
+
+    /// Like [`Self::evaluate_result`], but retains object/function results as
+    /// a live handle for `Runtime.callFunctionOn`.
+    pub fn evaluate_result_with_handle(
+        &mut self,
+        script: &str,
+    ) -> Result<(ScriptResult, Option<u64>), PageError> {
+        self.evaluate_result_inner(script, true)
+    }
+
+    fn evaluate_result_inner(
+        &mut self,
+        script: &str,
+        keep_object: bool,
+    ) -> Result<(ScriptResult, Option<u64>), PageError> {
         #[cfg(feature = "v8")]
         {
             self.ensure_js_runtime();
             if let Some(ref mut rt) = self.js_runtime {
-                return rt
-                    .execute_script_result_with_timeout(script, self.script_timeout)
-                    .map_err(|e| PageError::Evaluation(e.to_string()));
+                let result = if keep_object {
+                    rt.execute_script_object_with_timeout(script, self.script_timeout)
+                } else {
+                    rt.execute_script_result_with_timeout(script, self.script_timeout)
+                        .map(|result| (result, None))
+                }
+                .map_err(|e| PageError::Evaluation(e.to_string()));
+                self.sync_dom_from_runtime();
+                return result;
             }
         }
-        let _ = script;
+        let _ = (script, keep_object);
         Err(PageError::Evaluation(
             "evaluate_result requires v8 feature".into(),
         ))
@@ -872,6 +972,25 @@ impl Page {
         &mut self,
         expression: &str,
     ) -> Result<ScriptResult, PageError> {
+        self.evaluate_await_inner(expression, false)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Like [`Self::evaluate_await_result`], but retains object/function
+    /// results as a live handle.
+    pub async fn evaluate_await_result_with_handle(
+        &mut self,
+        expression: &str,
+    ) -> Result<(ScriptResult, Option<u64>), PageError> {
+        self.evaluate_await_inner(expression, true).await
+    }
+
+    async fn evaluate_await_inner(
+        &mut self,
+        expression: &str,
+        keep_object: bool,
+    ) -> Result<(ScriptResult, Option<u64>), PageError> {
         #[cfg(feature = "v8")]
         {
             self.ensure_js_runtime();
@@ -901,6 +1020,7 @@ impl Page {
                             script_timeout,
                         )
                         .map_err(|e| PageError::Evaluation(e.to_string()))?;
+                    self.sync_dom_from_runtime();
                     return Err(PageError::Evaluation(
                         error
                             .value
@@ -908,18 +1028,123 @@ impl Page {
                             .unwrap_or_else(|| "promise rejected".into()),
                     ));
                 }
-                return rt
-                    .execute_script_result_with_timeout(
+                let result = if keep_object {
+                    rt.execute_script_object_with_timeout(
                         "globalThis.__hpx_await_result.value",
                         script_timeout,
                     )
-                    .map_err(|e| PageError::Evaluation(e.to_string()));
+                } else {
+                    rt.execute_script_result_with_timeout(
+                        "globalThis.__hpx_await_result.value",
+                        script_timeout,
+                    )
+                    .map(|result| (result, None))
+                }
+                .map_err(|e| PageError::Evaluation(e.to_string()));
+                self.sync_dom_from_runtime();
+                return result;
             }
         }
-        let _ = expression;
+        let _ = (expression, keep_object);
         Err(PageError::Evaluation(
             "evaluate_await_result requires v8 feature".into(),
         ))
+    }
+
+    /// Invoke a CDP function declaration against a live handle/argument set.
+    ///
+    /// Returns the structured result and, when the result is an object or
+    /// function, a live handle callers can address as `obj-<id>`.
+    pub async fn call_function_on(
+        &mut self,
+        this: Option<CallArgument>,
+        declaration: &str,
+        arguments: &[CallArgument],
+        await_promise: bool,
+    ) -> Result<(ScriptResult, Option<u64>), PageError> {
+        #[cfg(feature = "v8")]
+        {
+            self.ensure_js_runtime();
+            let event_loop_timeout = self.js_event_loop_timeout;
+            let script_timeout = self.script_timeout;
+            if let Some(ref mut rt) = self.js_runtime {
+                let result = rt
+                    .call_function_on(
+                        this,
+                        declaration,
+                        arguments,
+                        await_promise,
+                        event_loop_timeout,
+                        script_timeout,
+                    )
+                    .await
+                    .map_err(|e| PageError::Evaluation(e.to_string()));
+                self.sync_dom_from_runtime();
+                return result;
+            }
+        }
+        let _ = (this, declaration, arguments, await_promise);
+        Err(PageError::Evaluation(
+            "callFunctionOn requires v8 feature".into(),
+        ))
+    }
+
+    /// Release a live object handle created by a previous evaluation.
+    pub fn release_object(&mut self, object_id: u64) -> bool {
+        #[cfg(feature = "v8")]
+        {
+            if let Some(ref mut rt) = self.js_runtime {
+                return rt.release_object(object_id);
+            }
+        }
+        let _ = object_id;
+        false
+    }
+
+    /// Enumerate properties of a live object or DOM node.
+    pub fn get_properties(
+        &mut self,
+        target: CallArgument,
+        own_only: bool,
+    ) -> Result<Vec<PropertyInfo>, PageError> {
+        #[cfg(feature = "v8")]
+        {
+            self.ensure_js_runtime();
+            if let Some(ref mut rt) = self.js_runtime {
+                let result = rt
+                    .get_properties(&target, own_only)
+                    .map_err(|e| PageError::Evaluation(e.to_string()));
+                self.sync_dom_from_runtime();
+                return result;
+            }
+        }
+        let _ = (target, own_only);
+        Err(PageError::Evaluation(
+            "getProperties requires v8 feature".into(),
+        ))
+    }
+
+    /// Copy JS DOM mutations back into the page DOM.
+    ///
+    /// `BrowserJsRuntime` owns the live DOM; `Page` keeps a layout copy.
+    /// After scripts/evaluate, serialize the runtime document and rebuild the
+    /// page copy so extraction, CDP and screenshots see JS-rendered content.
+    #[cfg(feature = "v8")]
+    fn sync_dom_from_runtime(&mut self) {
+        let Some(html) = self
+            .js_runtime
+            .as_ref()
+            .and_then(BrowserJsRuntime::dom_html)
+        else {
+            return;
+        };
+        if html == self.html {
+            return;
+        }
+        self.html = html;
+        self.dom = crate::html_parser::parse_html(&self.html);
+        self.title = extract_title(&self.html);
+        self.refresh_meta_csp();
     }
 
     /// Lazily create the V8 runtime from current page HTML.
@@ -931,7 +1156,7 @@ impl Page {
         let rt_dom = crate::html_parser::parse_html(&self.html);
         match BrowserJsRuntime::with_net_config_and_session(
             rt_dom,
-            None,
+            url::Url::parse(&self.url).ok(),
             Arc::clone(&self.net_config),
             Arc::clone(&self.session),
         ) {
@@ -939,6 +1164,9 @@ impl Page {
                 if let Some(user_agent) = &self.user_agent_override {
                     rt.set_user_agent(user_agent);
                     rt.run_page_init();
+                }
+                if let Ok(client) = self.make_client() {
+                    rt.set_fetch_client(client);
                 }
                 self.js_runtime = Some(rt);
             }
@@ -981,6 +1209,8 @@ impl Page {
             }
         }
 
+        #[cfg(feature = "v8")]
+        self.sync_dom_from_runtime();
         Ok(())
     }
 
@@ -1017,6 +1247,8 @@ impl Page {
             }
         }
 
+        #[cfg(feature = "v8")]
+        self.sync_dom_from_runtime();
         Ok(())
     }
 
@@ -1161,6 +1393,12 @@ impl Page {
         &self.last_response_body
     }
 
+    /// Drain the subresource network log for the current navigation.
+    #[must_use]
+    pub fn take_network_log(&mut self) -> Vec<NetworkResource> {
+        std::mem::take(&mut self.network_log)
+    }
+
     /// MIME type of the last main-document response.
     #[must_use]
     pub fn mime_type(&self) -> &str {
@@ -1180,6 +1418,7 @@ impl Page {
     /// JavaScript environment.
     #[cfg(feature = "v8")]
     pub fn set_profile(&mut self, profile: StealthProfile) {
+        self.emulation = profile.http_emulation();
         self.apply_profile_network(&profile);
         self.csp_enforced = profile.enforce_csp;
         self.ensure_js_runtime();
@@ -1187,6 +1426,7 @@ impl Page {
             rt.set_user_agent(&profile.user_agent);
             rt.set_platform(&profile.platform, &profile.os_name, &profile.os_version);
             rt.set_stealth(true);
+            rt.apply_profile(&profile);
             rt.run_page_init();
         }
         self.profile = Some(profile);
@@ -1342,6 +1582,17 @@ impl Page {
             .map_err(PageError::Render)
     }
 
+    /// Render the full page, crop `clip`, and encode the result as PNG.
+    #[cfg(feature = "render")]
+    pub fn capture_png_clipped(
+        &mut self,
+        scale: f64,
+        clip: crate::render::Clip,
+    ) -> Result<Vec<u8>, PageError> {
+        crate::render::capture_png_clipped(self.dom.inner_mut(), self.viewport, scale, clip)
+            .map_err(PageError::Render)
+    }
+
     /// Render the page to JPEG with the pure-Rust paint pipeline.
     #[cfg(feature = "render")]
     pub fn capture_jpeg(
@@ -1355,6 +1606,24 @@ impl Page {
             self.viewport,
             full_page,
             scale,
+            quality,
+        )
+        .map_err(PageError::Render)
+    }
+
+    /// Render the full page, crop `clip`, and encode the result as JPEG.
+    #[cfg(feature = "render")]
+    pub fn capture_jpeg_clipped(
+        &mut self,
+        scale: f64,
+        clip: crate::render::Clip,
+        quality: u8,
+    ) -> Result<Vec<u8>, PageError> {
+        crate::render::capture_jpeg_clipped(
+            self.dom.inner_mut(),
+            self.viewport,
+            scale,
+            clip,
             quality,
         )
         .map_err(PageError::Render)
@@ -1407,6 +1676,35 @@ impl Page {
             .map_err(|error| PageError::Evaluation(error.to_string()))
     }
 
+    /// Navigate a child iframe by document-order index.
+    ///
+    /// Updates the iframe's `src`, drops any `srcdoc`, and rebuilds the child
+    /// realms. The top-level document and history are untouched.
+    #[cfg(feature = "v8")]
+    pub async fn navigate_frame(&mut self, index: usize, url: &str) -> Result<(), PageError> {
+        let iframes = crate::iframe::find_iframes(&self.dom);
+        let iframe = iframes
+            .get(index)
+            .ok_or_else(|| PageError::Navigation(format!("frame index {index} does not exist")))?;
+        let node_id = iframe.node_id;
+        self.dom.remove_attribute(node_id, "srcdoc");
+        // `Dom::set_attribute` appends rather than replacing, so drop the old
+        // `src` first; otherwise `find_iframes` keeps reading the stale value.
+        self.dom.remove_attribute(node_id, "src");
+        self.dom.set_attribute(node_id, "src", url);
+        self.html = self.dom.serialize_html(self.dom.document());
+        self.load_iframes().await
+    }
+
+    /// No-op without V8: child frames have no independent realm to navigate.
+    #[cfg(not(feature = "v8"))]
+    pub async fn navigate_frame(&mut self, index: usize, url: &str) -> Result<(), PageError> {
+        let _ = (index, url);
+        Err(PageError::Navigation(
+            "frame navigation requires the v8 feature".into(),
+        ))
+    }
+
     /// Load child iframe documents into independent JS realms.
     #[cfg(feature = "v8")]
     async fn load_iframes(&mut self) -> Result<(), PageError> {
@@ -1429,11 +1727,104 @@ impl Page {
                     .and_then(|base| base.join(src).ok())
                     .map(|url| url.to_string())
                     .unwrap_or_else(|| src.to_string());
-                crate::iframe::ChildIframe::from_url(
+                #[cfg(feature = "cdp")]
+                let mut resolved = resolved;
+
+                #[cfg(feature = "cdp")]
+                let mut fulfilled = None;
+                #[cfg(feature = "cdp")]
+                if let Some(broker) = self.fetch_broker.clone() {
+                    match broker.pause(&resolved, "GET", "Document").await {
+                        crate::protocol::intercept::FetchDecision::Continue {
+                            url: Some(url),
+                            ..
+                        } => resolved = url,
+                        crate::protocol::intercept::FetchDecision::Continue { .. } => {}
+                        crate::protocol::intercept::FetchDecision::Fulfill {
+                            status,
+                            headers,
+                            body,
+                        } => fulfilled = Some((status, headers, body)),
+                        crate::protocol::intercept::FetchDecision::Fail(reason) => {
+                            self.network_log.push(NetworkResource {
+                                url: resolved,
+                                request_type: "Document",
+                                status: 0,
+                                headers: Vec::new(),
+                                mime_type: None,
+                                body: Vec::new(),
+                                error: Some(reason),
+                            });
+                            continue;
+                        }
+                    }
+                }
+
+                #[cfg(feature = "cdp")]
+                let fulfilled = fulfilled;
+                #[cfg(not(feature = "cdp"))]
+                let fulfilled: FulfilledResponse = None;
+
+                let (html, final_url) = if let Some((status, headers, body)) = fulfilled {
+                    let content_type = headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                        .map(|(_, value)| {
+                            value.split(';').next().unwrap_or(value).trim().to_string()
+                        });
+                    self.network_log.push(NetworkResource {
+                        url: resolved.clone(),
+                        request_type: "Document",
+                        status,
+                        headers,
+                        mime_type: content_type,
+                        body: body.clone(),
+                        error: None,
+                    });
+                    (String::from_utf8_lossy(&body).to_string(), resolved)
+                } else {
+                    match client
+                        .request("GET", &resolved, None, &[], RedirectPolicy::Manual)
+                        .await
+                    {
+                        Ok(resp) => {
+                            let content_type = resp.headers.get("content-type").cloned();
+                            let final_url = resp.url.clone();
+                            self.network_log.push(NetworkResource {
+                                url: final_url.clone(),
+                                request_type: "Document",
+                                status: resp.status,
+                                headers: resp
+                                    .headers
+                                    .iter()
+                                    .map(|(name, value)| (name.clone(), value.clone()))
+                                    .collect(),
+                                mime_type: content_type,
+                                body: resp.body.clone(),
+                                error: None,
+                            });
+                            (resp.text(), final_url)
+                        }
+                        Err(error) => {
+                            self.network_log.push(NetworkResource {
+                                url: resolved,
+                                request_type: "Document",
+                                status: 0,
+                                headers: Vec::new(),
+                                mime_type: None,
+                                body: Vec::new(),
+                                error: Some(error.to_string()),
+                            });
+                            continue;
+                        }
+                    }
+                };
+
+                crate::iframe::ChildIframe::from_html_at_url(
                     iframe.node_id,
-                    &resolved,
-                    &client,
-                    Some(&profile),
+                    &html,
+                    &final_url,
+                    &profile,
                 )
                 .await
             } else {
@@ -1714,6 +2105,15 @@ impl Page {
             .map(|style| style.content.clone())
             .collect();
         self.dom.inject_stylesheets(&css);
+        // Keep the raw HTML used to bootstrap a fresh V8 runtime in sync, so
+        // external CSS is present when scripts first run.
+        self.html = self.dom.serialize_html(self.dom.document());
+        #[cfg(feature = "v8")]
+        if let Some(rt) = self.js_runtime.as_mut() {
+            for stylesheet in &css {
+                rt.append_style(stylesheet);
+            }
+        }
     }
 
     /// Set which resource types to block during subresource loading.
@@ -1746,7 +2146,101 @@ impl Page {
         // networks referenced by page markup are rejected like main-document
         // navigations are.
         let client = self.make_client()?;
-        let loaded = fetch_resources(&client, filtered, &self.subresource_block_types, 6).await;
+
+        // CDP Fetch interception can pause, redirect, fulfill, or fail any
+        // subresource before it reaches the network.
+        #[cfg(feature = "cdp")]
+        let mut to_fetch = filtered;
+        #[cfg(not(feature = "cdp"))]
+        let to_fetch = filtered;
+        #[cfg(feature = "cdp")]
+        let mut intercepted = Vec::new();
+        #[cfg(feature = "cdp")]
+        let mut intercepted_log = Vec::new();
+        #[cfg(feature = "cdp")]
+        {
+            if let Some(broker) = self.fetch_broker.clone() {
+                let mut pending = Vec::new();
+                for mut resource in std::mem::take(&mut to_fetch) {
+                    match broker
+                        .pause(
+                            &resource.url,
+                            "GET",
+                            crate::resource_loader::cdp_request_type(resource.resource_type),
+                        )
+                        .await
+                    {
+                        crate::protocol::intercept::FetchDecision::Continue {
+                            url: Some(url),
+                            ..
+                        } => {
+                            resource.url = url;
+                            pending.push(resource);
+                        }
+                        crate::protocol::intercept::FetchDecision::Continue {
+                            url: None, ..
+                        } => {
+                            pending.push(resource);
+                        }
+                        crate::protocol::intercept::FetchDecision::Fulfill {
+                            status,
+                            headers,
+                            body,
+                        } => {
+                            let content_type = headers
+                                .iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                                .map(|(_, value)| {
+                                    value.split(';').next().unwrap_or(value).trim().to_string()
+                                });
+                            intercepted.push(crate::resource_loader::LoadedResource {
+                                url: resource.url.clone(),
+                                resource_type: resource.resource_type,
+                                content: String::from_utf8_lossy(&body).to_string(),
+                                content_type: content_type.clone(),
+                            });
+                            intercepted_log.push(NetworkResource {
+                                url: resource.url,
+                                request_type: crate::resource_loader::cdp_request_type(
+                                    resource.resource_type,
+                                ),
+                                status,
+                                headers,
+                                mime_type: content_type,
+                                body,
+                                error: None,
+                            });
+                        }
+                        crate::protocol::intercept::FetchDecision::Fail(reason) => {
+                            intercepted_log.push(NetworkResource {
+                                url: resource.url,
+                                request_type: crate::resource_loader::cdp_request_type(
+                                    resource.resource_type,
+                                ),
+                                status: 0,
+                                headers: Vec::new(),
+                                mime_type: None,
+                                body: Vec::new(),
+                                error: Some(reason),
+                            });
+                        }
+                    }
+                }
+                to_fetch = pending;
+            }
+        }
+
+        let (loaded, network_log) =
+            fetch_resources_with_log(&client, to_fetch, &self.subresource_block_types, 6).await;
+        #[cfg(feature = "cdp")]
+        let (loaded, network_log) = {
+            let mut loaded = loaded;
+            let mut network_log = network_log;
+            loaded.extend(intercepted);
+            network_log.extend(intercepted_log);
+            (loaded, network_log)
+        };
+        self.network_log.extend(network_log);
 
         let styles: Vec<_> = loaded
             .iter()
@@ -1785,6 +2279,7 @@ impl Page {
         if let Some(ref mut rt) = self.js_runtime {
             rt.drain_event_loop(self.js_event_loop_timeout).await;
         }
+        self.sync_dom_from_runtime();
     }
 
     /// No-op without the `v8` feature.
@@ -2034,6 +2529,79 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn location_href_triggers_a_real_navigation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let read = stream.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let body = if request.starts_with("GET /next") {
+                        "<html><body>next</body></html>"
+                    } else {
+                        "<html><body><script>location.href = '/next'</script>start</body></html>"
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+        page.set_allow_private_network(true);
+        page.navigate(&format!("http://{addr}/")).await.unwrap();
+
+        assert!(page.url().ends_with("/next"), "url: {}", page.url());
+        let text = page.evaluate("document.body.textContent").unwrap();
+        assert!(text.contains("next"), "{text}");
+        server.abort();
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn window_location_assignment_schedules_a_navigation() {
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .unwrap();
+        page.evaluate("window.location = 'https://example.com/x'")
+            .unwrap();
+        assert_eq!(
+            page.take_pending_navigation().as_deref(),
+            Some("https://example.com/x")
+        );
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn navigate_frame_updates_the_iframe_src_attribute() {
+        let mut page = Page::from_html(
+            "<html><body><iframe src=\"about:child\"></iframe></body></html>",
+            false,
+        )
+        .await
+        .unwrap();
+        // The child fetch may fail (`about:` is not an HTTP URL); the DOM
+        // update must still be visible.
+        let _ = page.navigate_frame(0, "about:new").await;
+        let html = page.dom().serialize_html(page.dom().document());
+        assert!(html.contains("about:new"), "{html}");
+    }
+
     #[cfg(feature = "render")]
     #[tokio::test]
     async fn capture_png_renders_a_non_blank_page() {
@@ -2045,10 +2613,44 @@ mod tests {
         .unwrap();
         let png = page.capture_png(false, 1.0).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-        let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+        let (width, height) = png_size(&png);
+        assert!(width > 0 && height > 0);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test]
+    async fn capture_png_clipped_crops_the_rendered_page() {
+        let mut page = Page::from_html(
+            "<html><body><div style='width:120px;height:60px;background:#3366cc'></div></body></html>",
+            false,
+        )
+        .await
+        .unwrap();
+        let full = page.capture_png(true, 1.0).unwrap();
+        let (full_width, full_height) = png_size(&full);
+
+        let clipped = page
+            .capture_png_clipped(
+                1.0,
+                crate::render::Clip {
+                    x: 10.0,
+                    y: 5.0,
+                    width: 40.0,
+                    height: 20.0,
+                },
+            )
+            .unwrap();
+        let (width, height) = png_size(&clipped);
+        assert_eq!((width, height), (40, 20));
+        assert!(full_width >= width && full_height >= height);
+    }
+
+    #[cfg(feature = "render")]
+    fn png_size(bytes: &[u8]) -> (u32, u32) {
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         let reader = decoder.read_info().unwrap();
         let info = reader.info();
-        assert!(info.width > 0 && info.height > 0);
+        (info.width, info.height)
     }
 
     #[cfg(feature = "pdf")]
@@ -2644,5 +3246,492 @@ Checking your browser before accessing the site...
         assert_eq!(resolved[0].url, "https://example.com/app.js");
         assert_eq!(resolved[1].url, "https://example.com/dir/logo.png");
         assert_eq!(resolved[2].url, "https://cdn.example.com/site.css");
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn js_dom_mutation_is_visible_to_the_page() {
+        let mut page = Page::from_html(
+            "<html><body><div id='target'>before</div></body></html>",
+            false,
+        )
+        .await
+        .unwrap();
+        page.evaluate("document.getElementById('target').textContent = 'after'")
+            .unwrap();
+        assert!(
+            page.content().contains("after"),
+            "page HTML must contain the JS mutation: {}",
+            page.content()
+        );
+        assert_eq!(page.text_content().await.unwrap().trim(), "after");
+    }
+    #[tokio::test]
+    async fn public_api_round_trip() {
+        let html = r#"<html><head><title>Test Title</title><style>body{color:red}</style></head><body><h1>Heading</h1><p id="p">Hello <b>bold</b></p><a href="/x">link</a><div id="d" style="width:20px;height:10px"></div></body></html>"#;
+        let mut page = Page::from_html(html, false).await.expect("page");
+        assert_eq!(page.title(), "Test Title");
+        assert!(page.url().contains("about:blank") || page.url().is_empty());
+        assert!(page.content().contains("Heading"));
+        assert_eq!(page.mime_type(), "text/html");
+        assert!(page.status_code() <= 599);
+        let _ = page.response_headers();
+        let _ = page.last_response_body();
+        assert!(!page.stealth());
+        assert!(page.frame_count() == 0);
+        assert!(page.text_content().await.expect("text").contains("Heading"));
+        assert_eq!(page.text_of("h1").await.expect("text_of"), "Heading");
+        assert!(page.text_of(".missing").await.is_err());
+        assert!(page.has_element("#p"));
+        assert!(!page.has_element(".missing"));
+        assert!(page.to_markdown().contains("Heading"));
+        assert!(
+            page.visible_text(crate::visibility::VisibilityPolicy::Moderate)
+                .contains("Heading")
+        );
+        assert!(
+            page.visible_text(crate::visibility::VisibilityPolicy::Off)
+                .contains("Heading")
+        );
+        assert!(
+            page.visible_text(crate::visibility::VisibilityPolicy::Strict)
+                .contains("Heading")
+        );
+        let _ = page.challenge_verdict();
+        let _ = page.engine_class();
+        let _ = page.accessibility_tree();
+        let _ = page.accessibility_tree_update();
+
+        page.set_viewport(800.0, 600.0, 2.0);
+        let viewport = page.viewport();
+        assert_eq!(viewport.width, 800.0);
+        assert_eq!(viewport.height, 600.0);
+        assert_eq!(viewport.device_pixel_ratio, 2.0);
+
+        page.set_script_timeout(Duration::from_secs(1));
+        assert_eq!(page.script_timeout(), Duration::from_secs(1));
+        page.set_js_event_loop_timeout(Duration::from_millis(10));
+        page.add_init_script("globalThis.__init = 7".to_string());
+        page.evaluate("globalThis.__init = 7").expect("eval init");
+        page.pump_javascript().await;
+        assert_eq!(page.evaluate("globalThis.__init").expect("eval"), "7");
+
+        page.set_user_agent_override(Some("TestAgent/1.0".to_string()));
+        page.set_user_agent_override(None);
+        page.set_extra_headers(vec![("x-test".into(), "v".into())]);
+        page.set_allow_private_network(true);
+        page.set_proxy(None);
+        let _ = page.net_config();
+        page.set_csp_headers(Some("default-src 'self'"), Some("img-src *"));
+        page.set_csp_enforced(false);
+        page.set_profile(crate::stealth::StealthProfile::default());
+
+        let doc = page.dom().document();
+        assert!(page.node_rect(doc).width >= 0.0);
+        let quad = page.node_quad(doc);
+        assert_eq!(quad.len(), 8);
+        let (width, height) = page.content_size();
+        assert!(width > 0.0 && height > 0.0);
+        let _ = page.element_at_point(1.0, 1.0);
+        assert!(page.element_at_point(-100.0, -100.0).is_none());
+        let _ = page.dispatch_mouse_event("mouseMoved", 1.0, 1.0, 0, 1);
+        let _ = page.dispatch_mouse_event("mousePressed", 1.0, 1.0, 0, 1);
+        let _ = page.dispatch_mouse_event("mouseReleased", 1.0, 1.0, 0, 1);
+        let _ = page.dispatch_key_event("keyDown", "a", "KeyA", 65, Some("a"));
+        let _ = page.insert_text("x");
+
+        page.record_history();
+        let history = page.history();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].1);
+        assert!(!page.go_back().await.expect("back"));
+        assert!(!page.go_forward().await.expect("forward"));
+        assert!(!page.navigate_history_index(99).await.expect("index"));
+
+        #[cfg(feature = "render")]
+        {
+            let png = page.capture_png(false, 1.0).expect("png");
+            assert_eq!(&png[..4], b"\x89PNG");
+            let clip = crate::render::Clip {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            };
+            let clipped = page.capture_png_clipped(1.0, clip).expect("clipped png");
+            assert_eq!(&clipped[..4], b"\x89PNG");
+            let jpeg = page.capture_jpeg(false, 1.0, 80).expect("jpeg");
+            assert_eq!(&jpeg[..2], b"\xFF\xD8");
+            let jpeg_clipped = page
+                .capture_jpeg_clipped(1.0, clip, 80)
+                .expect("clipped jpeg");
+            assert_eq!(&jpeg_clipped[..2], b"\xFF\xD8");
+        }
+
+        #[cfg(feature = "pdf")]
+        {
+            let pdf = page.print_to_pdf(false, 1.0).expect("pdf");
+            assert!(pdf.starts_with(b"%PDF"));
+            let pdf = page
+                .print_to_pdf_with_options(false, 1.0, crate::render::PdfOptions::default())
+                .expect("pdf options");
+            assert!(pdf.starts_with(b"%PDF"));
+        }
+
+        #[cfg(feature = "extract")]
+        {
+            let options = crate::article::ExtractOptions::default();
+            let article = page.extract_article(&options).expect("article");
+            assert!(!article.title.is_empty() || !article.text.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn new_page_and_reload_html() {
+        let mut page = Page::new();
+        assert!(page.dom().document().to_f64() >= 0.0);
+        page.reload_html(
+            "<html><head><title>Reloaded</title></head><body>body</body></html>",
+            "https://example.com/",
+        );
+        assert_eq!(page.title(), "Reloaded");
+        assert_eq!(page.url(), "https://example.com/");
+        assert!(page.text_content().await.expect("text").contains("body"));
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn evaluate_handles_async_and_call_function() {
+        use crate::js_value::CallArgument;
+
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .expect("page");
+        let result = page.evaluate_result("1 + 2").expect("number");
+        assert_eq!(result.value, Some(serde_json::json!(3)));
+
+        let (object, handle) = page
+            .evaluate_result_with_handle("({ answer: 41 })")
+            .expect("object");
+        assert_eq!(object.js_type, "object");
+        let handle = handle.expect("handle");
+
+        let (called, returned) = page
+            .call_function_on(
+                Some(CallArgument::Object(handle)),
+                "function () { return this.answer + 1; }",
+                &[],
+                false,
+            )
+            .await
+            .expect("call");
+        assert_eq!(called.value, Some(serde_json::json!(42)));
+        assert!(returned.is_none());
+
+        let properties = page
+            .get_properties(CallArgument::Object(handle), true)
+            .expect("properties");
+        assert!(properties.iter().any(|property| property.name == "answer"));
+        assert!(page.release_object(handle));
+        assert!(!page.release_object(handle));
+
+        let awaited = page
+            .evaluate_await_result("Promise.resolve(7)")
+            .await
+            .expect("await");
+        assert_eq!(awaited.value, Some(serde_json::json!(7)));
+        let (awaited_obj, awaited_handle) = page
+            .evaluate_await_result_with_handle("Promise.resolve({ x: 1 })")
+            .await
+            .expect("await handle");
+        assert_eq!(awaited_obj.js_type, "object");
+        assert!(awaited_handle.is_some());
+        assert!(
+            page.evaluate_await_result("Promise.reject(new Error('boom'))")
+                .await
+                .is_err()
+        );
+
+        let err = page
+            .call_function_on(None, "function(){ return 1; }", &[], false)
+            .await;
+        assert!(err.is_ok());
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn scripts_frames_and_history() {
+        let mut page = Page::from_html(
+            "<html><head><script>globalThis.__inline = 1;</script></head><body><iframe srcdoc=\"<html><body>frame</body></html>\"></iframe></body></html>",
+            false,
+        )
+        .await
+        .expect("page");
+
+        let inline = page.collect_inline_scripts();
+        assert!(inline.iter().any(|script| script.contains("__inline")));
+        page.execute_inline_scripts().expect("inline scripts");
+        assert_eq!(page.evaluate("globalThis.__inline").expect("eval"), "1");
+
+        let external = crate::resource_loader::LoadedResource {
+            url: "https://example.com/app.js".to_string(),
+            resource_type: crate::resource_loader::ResourceType::Script,
+            content: "globalThis.__external = 2;".to_string(),
+            content_type: Some("application/javascript".to_string()),
+        };
+        let stylesheet = crate::resource_loader::LoadedResource {
+            url: "https://example.com/app.css".to_string(),
+            resource_type: crate::resource_loader::ResourceType::Stylesheet,
+            content: "body{}".to_string(),
+            content_type: Some("text/css".to_string()),
+        };
+        page.execute_scripts(&[external, stylesheet])
+            .expect("external scripts");
+        assert_eq!(page.evaluate("globalThis.__external").expect("eval"), "2");
+
+        page.apply_stylesheets(&[]);
+        page.set_subresource_block_types(std::collections::HashSet::new());
+        page.load_subresources().await.expect("subresources");
+
+        assert_eq!(page.frame_count(), 1);
+        assert_eq!(
+            page.evaluate_in_frame(0, "1 + 1")
+                .await
+                .expect("frame eval"),
+            "2"
+        );
+        assert!(page.evaluate_in_frame(99, "1").await.is_err());
+        assert!(page.navigate_frame(99, "about:blank").await.is_err());
+
+        page.reload_html("<html><body>a</body></html>", "https://example.com/a");
+        page.record_history();
+        page.reload_html("<html><body>b</body></html>", "https://example.com/b");
+        page.record_history();
+        assert_eq!(page.history().len(), 2);
+        assert!(page.go_back().await.expect("back"));
+        assert!(page.url().ends_with("/a"));
+        assert!(page.go_forward().await.expect("forward"));
+        assert!(page.url().ends_with("/b"));
+        assert!(page.navigate_history_index(0).await.expect("index"));
+        assert!(!page.navigate_history_index(99).await.expect("bad index"));
+    }
+
+    #[tokio::test]
+    async fn navigate_warm_and_with_solvers_use_local_server() {
+        use axum::{Router, response::Html, routing::get};
+
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                Html("<html><head><title>Warm</title></head><body><h1>Warm page</h1></body></html>")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}/");
+
+        let mut page = Page::from_html("<html><body>cold</body></html>", false)
+            .await
+            .expect("page");
+        page.set_allow_private_network(true);
+        page.navigate_warm(&url).await.expect("warm");
+        assert_eq!(page.title(), "Warm");
+        assert!(
+            page.text_content()
+                .await
+                .expect("text")
+                .contains("Warm page")
+        );
+
+        let mut page = Page::from_html("<html><body>cold</body></html>", false)
+            .await
+            .expect("page");
+        page.set_allow_private_network(true);
+        page.navigate_with_solvers(&url, &[])
+            .await
+            .expect("solvers");
+        assert_eq!(page.title(), "Warm");
+    }
+
+    #[test]
+    fn new_page_defaults() {
+        let page = Page::new();
+        assert_eq!(page.url(), "about:blank");
+        assert_eq!(page.title(), "");
+        assert_eq!(page.mime_type(), "text/html");
+        assert_eq!(page.status_code(), 200);
+        assert!(!page.stealth());
+        assert!(page.history().is_empty());
+        let _ = format!("{page:?}");
+        let _ = Page::default();
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn evaluation_and_input_error_paths() {
+        let mut page = Page::from_html("<html><body><p id='p'>text</p></body></html>", false)
+            .await
+            .expect("page");
+        assert!(page.evaluate("(").is_err());
+        assert!(page.evaluate_result("(").is_err());
+        assert!(
+            page.evaluate_await_result("Promise.reject('no')")
+                .await
+                .is_err()
+        );
+        assert!(
+            page.call_function_on(None, "function(){ throw new Error('x'); }", &[], false)
+                .await
+                .is_err()
+        );
+        assert!(
+            page.get_properties(crate::js_value::CallArgument::Object(999_999), false)
+                .is_err()
+        );
+        assert!(!page.release_object(999_999));
+        assert!(page.take_pending_navigation().is_none());
+        assert!(
+            !page
+                .apply_pending_navigation()
+                .await
+                .expect("no pending navigation")
+        );
+
+        // No focused element: key/text input is a no-op.
+        let _ = page
+            .dispatch_key_event("keyDown", "a", "KeyA", 65, Some("a"))
+            .expect("key");
+        let _ = page.insert_text("x").expect("insert");
+
+        // Out-of-range clip coordinates are clamped/rendered or rejected.
+        #[cfg(feature = "render")]
+        {
+            let clip = crate::render::Clip {
+                x: -10.0,
+                y: -10.0,
+                width: 10_000.0,
+                height: 10_000.0,
+            };
+            let png = page.capture_png_clipped(2.0, clip).expect("clipped");
+            assert_eq!(&png[..4], b"\x89PNG");
+        }
+    }
+
+    #[tokio::test]
+    async fn navigate_invalid_url_is_an_error() {
+        let mut page = Page::from_html("<html><body></body></html>", false)
+            .await
+            .expect("page");
+        page.set_allow_private_network(true);
+        assert!(page.navigate("not a url").await.is_err());
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn dom_api_surface_round_trip() {
+        let mut page = Page::from_html(
+            "<html><body><div id='root' class='a b' data-x='1'><span>one</span><span>two</span></div></body></html>",
+            false,
+        )
+        .await
+        .expect("page");
+
+        let result = page
+            .evaluate(
+                r#"(() => {
+                    const root = document.getElementById('root');
+                    const byTag = document.getElementsByTagName('span');
+                    const byClass = document.getElementsByClassName('a');
+                    const query = document.querySelector('#root');
+                    const queryAll = document.querySelectorAll('span');
+                    const el = document.createElement('em');
+                    el.setAttribute('id', 'em');
+                    el.textContent = 'three';
+                    root.appendChild(el);
+                    const text = document.createTextNode('tail');
+                    root.insertBefore(text, el);
+                    root.removeChild(text);
+                    const fragment = document.createDocumentFragment();
+                    fragment.appendChild(document.createElement('i'));
+                    root.setAttribute('data-y', '2');
+                    root.removeAttribute('data-y');
+                    const attrs = root.getAttributeNames ? root.getAttributeNames() : [];
+                    const rect = root.getBoundingClientRect();
+                    const matches = root.matches('.a');
+                    const inner = root.innerHTML;
+                    const outer = root.outerHTML;
+                    const parent = root.parentNode === document.body;
+                    const children = root.children.length;
+                    const childNodes = root.childNodes.length;
+                    const first = root.firstChild !== null;
+                    const last = root.lastChild !== null;
+                    const next = root.nextSibling === null;
+                    const prev = root.previousSibling !== null;
+                    const textContent = root.textContent;
+                    localStorage.setItem('k', 'v');
+                    sessionStorage.setItem('s', '1');
+                    const ls = [localStorage.length, localStorage.getItem('k'), localStorage.key(0)];
+                    localStorage.removeItem('k');
+                    localStorage.clear();
+                    sessionStorage.removeItem('s');
+                    sessionStorage.clear();
+                    return JSON.stringify({
+                        byTag: byTag.length, byClass: byClass.length,
+                        query: query === root, queryAll: queryAll.length,
+                        attrs, rect: rect.width >= 0,
+                        matches, inner: inner.includes('three'),
+                        outer: outer.includes('root'), parent,
+                        children, childNodes, first, last, next, prev,
+                        textContent, ls,
+                        base: document.baseURI,
+                    });
+                })()"#,
+            )
+            .expect("dom api");
+        let value: serde_json::Value = serde_json::from_str(&result).expect("json");
+        assert_eq!(value["byTag"], 2);
+        assert_eq!(value["byClass"], 1);
+        assert_eq!(value["query"], true);
+        assert_eq!(value["queryAll"], 2);
+        assert_eq!(value["matches"], true);
+        assert_eq!(value["children"], 3);
+        assert!(
+            value["textContent"]
+                .as_str()
+                .unwrap_or("")
+                .contains("three")
+        );
+    }
+
+    #[cfg(feature = "v8")]
+    #[tokio::test]
+    async fn js_dom_mutations_sync_into_page_dom() {
+        let mut page = Page::from_html("<html><body><div id='root'></div></body></html>", false)
+            .await
+            .expect("page");
+        page.evaluate(
+            r#"(() => {
+                const root = document.getElementById('root');
+                root.innerHTML = '<p id="p">synced</p>';
+                root.setAttribute('data-flag', 'yes');
+                root.classList.add('added');
+            })()"#,
+        )
+        .expect("mutate");
+        assert!(page.has_element("#p"));
+        assert_eq!(page.text_of("#p").await.expect("text"), "synced");
+        let root = page
+            .dom()
+            .query_selector(page.dom().document(), "#root")
+            .expect("query");
+        assert!(root.is_some());
+        let root = root.expect("root");
+        assert_eq!(page.dom().node_ref(root).get_attr("data-flag"), Some("yes"));
+        assert!(page.dom().node_ref(root).has_class("added"));
     }
 }

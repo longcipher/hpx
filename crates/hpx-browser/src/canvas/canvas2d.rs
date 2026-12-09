@@ -1296,4 +1296,365 @@ mod tests {
             Some(Color::from_rgba8(0, 0, 0, 255))
         );
     }
+
+    #[test]
+    fn color_components_are_normalized() {
+        let c = Color::from_rgba8(255, 128, 0, 64);
+        assert_eq!(c.red(), 1.0);
+        assert!((c.green() - 128.0 / 255.0).abs() < f32::EPSILON);
+        assert_eq!(c.blue(), 0.0);
+        assert!((c.alpha() - 64.0 / 255.0).abs() < f32::EPSILON);
+        assert_eq!(Color::BLACK.a, 255);
+        assert_eq!(Color::WHITE.r, 255);
+        assert_eq!(Color::TRANSPARENT.a, 0);
+        let _ = c.to_color4f();
+    }
+
+    #[test]
+    fn css_color_parses_all_forms() {
+        assert_eq!(
+            parse_css_color(" white "),
+            Some(Color::from_rgba8(255, 255, 255, 255))
+        );
+        assert_eq!(
+            parse_css_color("green"),
+            Some(Color::from_rgba8(0, 128, 0, 255))
+        );
+        assert_eq!(
+            parse_css_color("blue"),
+            Some(Color::from_rgba8(0, 0, 255, 255))
+        );
+        assert_eq!(
+            parse_css_color("yellow"),
+            Some(Color::from_rgba8(255, 255, 0, 255))
+        );
+        assert_eq!(
+            parse_css_color("cyan"),
+            Some(Color::from_rgba8(0, 255, 255, 255))
+        );
+        assert_eq!(
+            parse_css_color("magenta"),
+            Some(Color::from_rgba8(255, 0, 255, 255))
+        );
+        assert_eq!(
+            parse_css_color("transparent"),
+            Some(Color::from_rgba8(0, 0, 0, 0))
+        );
+        assert_eq!(
+            parse_css_color("#0f0"),
+            Some(Color::from_rgba8(0, 255, 0, 255))
+        );
+        assert_eq!(
+            parse_css_color("#11223344"),
+            Some(Color::from_rgba8(0x11, 0x22, 0x33, 0x44))
+        );
+        assert_eq!(
+            parse_css_color("rgb(1, 2, 3)"),
+            Some(Color::from_rgba8(1, 2, 3, 255))
+        );
+        assert_eq!(
+            parse_css_color("rgba(1,2,3,0.5)"),
+            Some(Color::from_rgba8(1, 2, 3, 127))
+        );
+        assert_eq!(parse_css_color("#zzzzzz"), None);
+        assert_eq!(parse_css_color("#12345"), None);
+        assert_eq!(parse_css_color("rgb(1,2)"), None);
+        assert_eq!(parse_css_color("not-a-color"), None);
+    }
+
+    #[test]
+    fn composite_operation_names_map() {
+        for (name, expected) in [
+            ("source-over", BlendMode::SrcOver),
+            ("source-in", BlendMode::SrcIn),
+            ("source-out", BlendMode::SrcOut),
+            ("source-atop", BlendMode::SrcATop),
+            ("destination-over", BlendMode::DstOver),
+            ("destination-in", BlendMode::DstIn),
+            ("destination-out", BlendMode::DstOut),
+            ("destination-atop", BlendMode::DstATop),
+            ("lighter", BlendMode::Plus),
+            ("copy", BlendMode::Src),
+            ("xor", BlendMode::Xor),
+            ("multiply", BlendMode::Multiply),
+            ("screen", BlendMode::Screen),
+            ("overlay", BlendMode::Overlay),
+            ("darken", BlendMode::Darken),
+            ("lighten", BlendMode::Lighten),
+            ("color-dodge", BlendMode::ColorDodge),
+            ("color-burn", BlendMode::ColorBurn),
+            ("hard-light", BlendMode::HardLight),
+            ("soft-light", BlendMode::SoftLight),
+            ("difference", BlendMode::Difference),
+            ("exclusion", BlendMode::Exclusion),
+            ("hue", BlendMode::Hue),
+            ("saturation", BlendMode::Saturation),
+            ("color", BlendMode::Color),
+            ("luminosity", BlendMode::Luminosity),
+            ("unknown", BlendMode::SrcOver),
+        ] {
+            assert_eq!(parse_composite_operation(name), expected);
+        }
+    }
+
+    #[test]
+    fn filter_chain_parses_units_and_unknown_ops() {
+        assert!(parse_filter_chain("").is_empty());
+        assert!(parse_filter_chain("none").is_empty());
+        let ops = parse_filter_chain(
+            "blur(4px) grayscale(50%) sepia(0.2) invert(1) brightness(1.2) \
+             contrast(80%) saturate(2) opacity(0.5) unknown(1)",
+        );
+        assert_eq!(ops.len(), 8);
+        assert!(matches!(ops[0], FilterOp::Blur(v) if v == 4.0));
+        assert!(matches!(ops[1], FilterOp::Grayscale(v) if (v - 0.5).abs() < 1e-6));
+        assert!(matches!(ops[6], FilterOp::Saturate(v) if v == 2.0));
+        assert!(matches!(ops[7], FilterOp::Opacity(v) if (v - 0.5).abs() < 1e-6));
+
+        let pt = parse_filter_chain("blur(12pt) brightness(120%)");
+        assert!(matches!(pt[0], FilterOp::Blur(v) if (v - 16.0).abs() < 1e-6));
+        assert!(matches!(pt[1], FilterOp::Brightness(v) if (v - 1.2).abs() < 1e-6));
+    }
+
+    #[test]
+    fn pattern_repetition_parses() {
+        assert_eq!(PatternRepetition::parse(""), PatternRepetition::Repeat);
+        assert_eq!(
+            PatternRepetition::parse("repeat"),
+            PatternRepetition::Repeat
+        );
+        assert_eq!(
+            PatternRepetition::parse("repeat-x"),
+            PatternRepetition::RepeatX
+        );
+        assert_eq!(
+            PatternRepetition::parse("repeat-y"),
+            PatternRepetition::RepeatY
+        );
+        assert_eq!(
+            PatternRepetition::parse("no-repeat"),
+            PatternRepetition::NoRepeat
+        );
+        assert_eq!(PatternRepetition::parse("bogus"), PatternRepetition::Repeat);
+        let _ = PatternRepetition::Repeat.tile_modes();
+        let _ = PatternRepetition::RepeatX.tile_modes();
+        let _ = PatternRepetition::RepeatY.tile_modes();
+        let _ = PatternRepetition::NoRepeat.tile_modes();
+    }
+
+    #[test]
+    fn gradients_and_patterns_paint() {
+        let mut c = Canvas2D::new(64, 64, "Linux".to_string(), 0).expect("canvas");
+        let stops = vec![
+            (0.0, Color::from_rgba8(255, 0, 0, 255)),
+            (1.0, Color::from_rgba8(0, 0, 255, 255)),
+        ];
+        c.set_fill_gradient(Gradient::Linear {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 64.0,
+            y1: 64.0,
+            stops: stops.clone(),
+        });
+        c.fill_rect(0.0, 0.0, 64.0, 64.0);
+        assert!(c.has_content());
+
+        c.set_stroke_gradient(Gradient::Radial {
+            x0: 32.0,
+            y0: 32.0,
+            r0: 0.0,
+            x1: 32.0,
+            y1: 32.0,
+            r1: 32.0,
+            stops: stops.clone(),
+        });
+        c.stroke_rect(2.0, 2.0, 60.0, 60.0);
+
+        c.set_fill_gradient(Gradient::Conic {
+            cx: 32.0,
+            cy: 32.0,
+            start_angle: 0.0,
+            stops: stops.clone(),
+        });
+        c.fill_rect(0.0, 0.0, 64.0, 64.0);
+
+        // A gradient with fewer than two stops has no shader.
+        c.set_fill_gradient(Gradient::Linear {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+            stops: vec![(0.0, Color::BLACK)],
+        });
+        c.fill_rect(0.0, 0.0, 10.0, 10.0);
+
+        let pattern = Pattern {
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+            width: 2,
+            height: 2,
+            repetition: PatternRepetition::Repeat,
+        };
+        c.set_fill_pattern(pattern.clone());
+        c.fill_rect(0.0, 0.0, 32.0, 32.0);
+        c.set_stroke_pattern(Pattern {
+            repetition: PatternRepetition::NoRepeat,
+            ..pattern
+        });
+        c.stroke_rect(0.0, 0.0, 32.0, 32.0);
+
+        // Zero-sized patterns fall back to the solid paint.
+        c.set_fill_pattern(Pattern {
+            rgba: Vec::new(),
+            width: 0,
+            height: 0,
+            repetition: PatternRepetition::Repeat,
+        });
+        c.fill_rect(0.0, 0.0, 1.0, 1.0);
+        assert!(c.has_content());
+    }
+
+    #[test]
+    fn paint_state_setters_apply() {
+        let mut c = Canvas2D::new(32, 32, "Linux".to_string(), 0).expect("canvas");
+        c.set_fill_color_str("rgba(10, 20, 30, 0.5)");
+        c.set_fill_color_str("not-a-color");
+        c.set_stroke_color_str("#00ff00");
+        c.set_stroke_color_str("nope");
+        c.set_global_alpha(2.0);
+        assert!((c.build_fill_paint().alpha_f() - 0.5).abs() < 0.01);
+        c.set_global_alpha(-1.0);
+        assert_eq!(c.build_fill_paint().alpha_f(), 0.0);
+        c.set_global_alpha(0.5);
+        c.set_global_composite_operation("multiply");
+        assert_eq!(c.state.global_composite_operation, BlendMode::Multiply);
+
+        c.set_shadow_blur(-2.0);
+        c.set_shadow_offset_x(1.0);
+        c.set_shadow_offset_y(2.0);
+        c.set_shadow_color(0, 0, 0, 128);
+        c.set_shadow_color_str("red");
+        c.set_shadow_color_str("bad");
+        c.set_filter("blur(2px)");
+        c.set_font("14px Arial");
+        c.set_line_width(3.0);
+        c.fill_rect(0.0, 0.0, 10.0, 10.0);
+        c.stroke_rect(0.0, 0.0, 10.0, 10.0);
+        assert!(c.has_content());
+    }
+
+    #[test]
+    fn transforms_and_path_ops() {
+        let mut c = Canvas2D::new(64, 64, "Linux".to_string(), 0).expect("canvas");
+        c.set_fill_color(255, 0, 0, 1.0);
+        c.set_stroke_color(0, 0, 255, 1.0);
+        c.translate(4.0, 4.0);
+        c.rotate(0.3);
+        c.scale(1.5, 0.75);
+        c.set_transform(1.0, 0.0, 0.0, 1.0, 2.0, 3.0);
+        c.reset_transform();
+        c.begin_path();
+        c.move_to(5.0, 5.0);
+        c.line_to(20.0, 5.0);
+        c.bezier_curve_to(25.0, 5.0, 30.0, 10.0, 30.0, 20.0);
+        c.quadratic_curve_to(20.0, 30.0, 10.0, 20.0);
+        c.arc(20.0, 20.0, 10.0, 0.0, std::f32::consts::PI, false);
+        c.arc_to(10.0, 10.0, 20.0, 20.0, 3.0);
+        c.ellipse(20.0, 20.0, 8.0, 4.0, 0.2, 0.0, std::f32::consts::TAU, false);
+        c.close_path();
+        c.fill();
+        c.stroke();
+        assert!(c.has_content());
+    }
+
+    #[test]
+    fn image_data_round_trip_and_clipping() {
+        let mut c = Canvas2D::new(8, 8, "Linux".to_string(), 0).expect("canvas");
+        c.put_image_data(&[255, 0, 0, 255], 0, 0, 1, 1);
+        assert!(c.has_content());
+        let data = c.get_image_data(0, 0, 1, 1);
+        assert_eq!(data, vec![255, 0, 0, 255]);
+
+        // Read past the right/bottom edges is clipped.
+        let clipped = c.get_image_data(7, 7, 4, 4);
+        assert_eq!(clipped, vec![0, 0, 0, 0]);
+
+        // Short source data and out-of-bounds destinations are skipped.
+        c.put_image_data(&[1, 2, 3], 0, 0, 2, 2);
+        c.put_image_data(&[9, 9, 9, 255], 100, 100, 1, 1);
+
+        // Transparent pixels round-trip as zeroes.
+        c.put_image_data(&[1, 2, 3, 0], 1, 0, 1, 1);
+        assert_eq!(c.get_image_data(1, 0, 1, 1), vec![0, 0, 0, 0]);
+
+        // draw_image_pixels is put_image_data at a float position.
+        c.draw_image_pixels(&[0, 255, 0, 255], 1, 1, 2.0, 2.0);
+        assert_eq!(c.get_image_data(2, 2, 1, 1), vec![0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn image_decode_and_png_encoding() {
+        let mut c = Canvas2D::new(4, 4, "Linux".to_string(), 0).expect("canvas");
+        c.set_fill_color(255, 0, 0, 1.0);
+        c.fill_rect(0.0, 0.0, 4.0, 4.0);
+        let png = c.to_png_bytes().expect("png");
+        assert_eq!(c.encode_png().expect("png"), png);
+        let (rgba, w, h) = Canvas2D::decode_image(&png).expect("decode");
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(rgba.len(), 4 * 4 * 4);
+        assert!(Canvas2D::decode_image(b"not an image").is_none());
+    }
+
+    #[test]
+    fn text_measure_and_stroke() {
+        let mut c = Canvas2D::new(200, 80, "Linux".to_string(), 0).expect("canvas");
+        c.set_font("20px Arial");
+        assert!(c.measure_text("Hello") > 0.0);
+        let metrics = c.measure_text_metrics("Hello");
+        assert!(metrics.width > 0.0);
+        assert_eq!(c.measure_text(""), 0.0);
+        c.set_stroke_color(0, 0, 0, 1.0);
+        c.stroke_text("Hello", 10.0, 40.0);
+        assert!(c.has_content());
+        // Empty text is a no-op.
+        c.stroke_text("", 0.0, 0.0);
+    }
+    #[test]
+    fn filters_shadows_and_parse_helpers() {
+        let mut c = Canvas2D::new(32, 32, "Linux".to_string(), 0).expect("canvas");
+        c.set_fill_color(255, 0, 0, 1.0);
+        for filter in [
+            "blur(1px)",
+            "blur(0px)",
+            "grayscale(1)",
+            "sepia(1)",
+            "invert(1)",
+            "brightness(1)",
+            "contrast(1)",
+            "saturate(1)",
+            "opacity(0.5)",
+            "none",
+        ] {
+            c.set_filter(filter);
+            c.fill_rect(0.0, 0.0, 16.0, 16.0);
+        }
+
+        c.set_shadow_blur(2.0);
+        c.set_shadow_offset_x(1.0);
+        c.set_shadow_offset_y(1.0);
+        c.set_shadow_color(0, 0, 0, 128);
+        c.fill_rect(0.0, 0.0, 8.0, 8.0);
+        c.set_shadow_color_str("rgba(0,0,0,0.5)");
+        c.fill_rect(0.0, 0.0, 8.0, 8.0);
+
+        assert_eq!(parse_length_px("4px"), Some(4.0));
+        assert_eq!(parse_length_px("12pt"), Some(16.0));
+        assert_eq!(parse_length_px("5"), Some(5.0));
+        assert_eq!(parse_length_px("bad"), None);
+        assert_eq!(parse_percent("50%"), Some(0.5));
+        assert_eq!(parse_percent("0.25"), Some(0.25));
+        assert_eq!(parse_percent("bad"), None);
+        assert_eq!(parse_filter_chain("blur(bad) grayscale(50%)").len(), 2);
+    }
 }

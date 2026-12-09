@@ -217,15 +217,33 @@ impl MetalinkFile {
             return Ok(requests);
         }
 
-        let mirrors: Vec<String> = self.urls[1..].iter().map(|u| u.url.clone()).collect();
+        // Metalink priority: lower numbers are preferred. Stable sort keeps
+        // document order for equal/missing priorities.
+        let mut urls = self.urls;
+        urls.sort_by_key(|url| url.priority.unwrap_or(u32::MAX));
 
-        let request = DownloadRequest::builder(&self.urls[0].url, dest)
-            .checksum_opt(self.hashes.first().cloned())
+        let mirrors: Vec<String> = urls[1..].iter().map(|u| u.url.clone()).collect();
+        let best_hash = self
+            .hashes
+            .into_iter()
+            .max_by_key(|hash| hash_strength(hash.algorithm));
+
+        let request = DownloadRequest::builder(&urls[0].url, dest)
+            .checksum_opt(best_hash)
             .mirrors(mirrors)
             .build()?;
 
         requests.push(request);
         Ok(requests)
+    }
+}
+
+fn hash_strength(algorithm: HashAlgorithm) -> u8 {
+    match algorithm {
+        HashAlgorithm::Md5 => 1,
+        HashAlgorithm::Sha1 => 2,
+        HashAlgorithm::Sha256 => 3,
+        HashAlgorithm::Sha512 => 4,
     }
 }
 
@@ -306,6 +324,7 @@ fn map_hash_algorithm(name: &str) -> Option<HashAlgorithm> {
         "md5" => Some(HashAlgorithm::Md5),
         "sha-1" | "sha1" => Some(HashAlgorithm::Sha1),
         "sha-256" | "sha256" => Some(HashAlgorithm::Sha256),
+        "sha-512" | "sha512" => Some(HashAlgorithm::Sha512),
         _ => None,
     }
 }
@@ -485,6 +504,48 @@ mod tests {
     }
 
     #[test]
+    fn into_download_requests_uses_priority_and_strongest_hash() {
+        let file = MetalinkFile {
+            name: "example.iso".to_string(),
+            size: None,
+            urls: vec![
+                MetalinkUrl {
+                    url: "https://slow.example.com/example.iso".to_string(),
+                    priority: Some(10),
+                },
+                MetalinkUrl {
+                    url: "https://fast.example.com/example.iso".to_string(),
+                    priority: Some(1),
+                },
+            ],
+            hashes: vec![
+                ChecksumSpec {
+                    algorithm: HashAlgorithm::Md5,
+                    expected: "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                },
+                ChecksumSpec {
+                    algorithm: HashAlgorithm::Sha256,
+                    expected: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .to_string(),
+                },
+            ],
+        };
+
+        let requests = file
+            .into_download_requests("/tmp/example.iso")
+            .expect("requests");
+        assert_eq!(requests[0].url, "https://fast.example.com/example.iso");
+        assert_eq!(
+            requests[0].mirrors,
+            vec!["https://slow.example.com/example.iso"]
+        );
+        assert_eq!(
+            requests[0].checksum.as_ref().map(|c| c.algorithm),
+            Some(HashAlgorithm::Sha256)
+        );
+    }
+
+    #[test]
     fn into_download_requests_no_urls() {
         let file = MetalinkFile {
             name: "empty.bin".to_string(),
@@ -648,13 +709,13 @@ mod tests {
         let xml = r#"<?xml version="1.0"?>
 <metalink xmlns="urn:ietf:params:xml:ns:metalink">
   <file name="test.bin">
-    <hash type="sha-512">abcdef</hash>
+    <hash type="sha-999">abcdef</hash>
     <hash type="sha-256">123456</hash>
   </file>
 </metalink>"#;
 
         let files = parse_metalink(xml.as_bytes()).expect("parse");
-        // sha-512 should be silently ignored
+        // Unknown hash types are silently ignored.
         assert_eq!(files[0].hashes.len(), 1);
         assert_eq!(files[0].hashes[0].algorithm, HashAlgorithm::Sha256);
     }
@@ -722,7 +783,8 @@ mod tests {
         assert_eq!(map_hash_algorithm("sha1"), Some(HashAlgorithm::Sha1));
         assert_eq!(map_hash_algorithm("sha-256"), Some(HashAlgorithm::Sha256));
         assert_eq!(map_hash_algorithm("sha256"), Some(HashAlgorithm::Sha256));
-        assert_eq!(map_hash_algorithm("sha-512"), None);
+        assert_eq!(map_hash_algorithm("sha-512"), Some(HashAlgorithm::Sha512));
+        assert_eq!(map_hash_algorithm("sha512"), Some(HashAlgorithm::Sha512));
         assert_eq!(map_hash_algorithm("unknown"), None);
     }
 

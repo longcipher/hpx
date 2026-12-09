@@ -957,4 +957,187 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn error_kinds_and_display() {
+        let uri: Uri = "https://example.com/path".parse().expect("uri");
+
+        let builder = Error::builder("bad builder");
+        assert!(builder.is_builder());
+        assert!(!builder.is_request());
+        assert!(builder.to_string().contains("builder error"));
+
+        let tls = Error::tls("bad tls");
+        assert!(tls.is_tls());
+        assert!(tls.to_string().contains("tls error"));
+
+        let redirect = Error::redirect("too many redirects", uri.clone());
+        assert!(redirect.is_redirect());
+        assert_eq!(redirect.uri(), Some(&uri));
+        assert!(redirect.to_string().contains("error following redirect"));
+
+        let upgrade = Error::upgrade("no upgrade");
+        assert!(upgrade.is_upgrade());
+
+        let canceled = Error::canceled("canceled");
+        assert!(canceled.is_canceled());
+
+        let channel = Error::channel_closed("closed");
+        assert!(channel.is_channel_closed());
+
+        let io_error = Error::io("io");
+        assert!(io_error.is_io());
+
+        let body_write = Error::body_write("write");
+        assert!(body_write.is_body_write());
+
+        let shutdown = Error::shutdown("shutdown");
+        assert!(shutdown.is_shutdown());
+
+        let http2 = Error::http2("h2");
+        assert!(http2.is_http2());
+
+        let proxy = Error::proxy_connect("proxy");
+        assert!(proxy.is_proxy_connect_kind());
+        assert!(proxy.source().is_some());
+        assert!(proxy.to_string().contains("proxy connect error"));
+
+        let decode = Error::decode("decode");
+        assert!(decode.is_decode());
+
+        let bad_scheme = Error::uri_bad_scheme(uri.clone());
+        assert!(bad_scheme.is_builder());
+        assert_eq!(bad_scheme.uri(), Some(&uri));
+        assert!(bad_scheme.to_string().contains("URI scheme"));
+
+        let status = Error::status_code(
+            uri.clone(),
+            StatusCode::NOT_FOUND,
+            Some(crate::client::ext::ReasonPhrase::from_static(b"Not Found")),
+        );
+        assert!(status.is_status());
+        assert_eq!(status.status(), Some(StatusCode::NOT_FOUND));
+        let text = status.to_string();
+        assert!(text.contains("HTTP status client error"), "{text}");
+        assert!(text.contains("404"), "{text}");
+        assert!(text.contains("Not Found"), "{text}");
+        assert!(text.contains(&uri.to_string()), "{text}");
+
+        let server = Error::status_code(uri.clone(), StatusCode::INTERNAL_SERVER_ERROR, None);
+        assert!(server.to_string().contains("HTTP status server error"));
+        assert!(server.to_string().contains("500"));
+
+        let mut with_uri = Error::request("request");
+        assert!(with_uri.uri().is_none());
+        with_uri = with_uri.with_uri(uri.clone());
+        assert_eq!(with_uri.uri(), Some(&uri));
+        if let Some(uri_mut) = with_uri.uri_mut() {
+            *uri_mut = "https://example.com/next".parse().expect("uri");
+        }
+        assert_eq!(with_uri.uri().map(|uri| uri.path()), Some("/next"));
+        let without = with_uri.without_uri();
+        assert!(without.uri().is_none());
+
+        let body = Error::body("body");
+        assert!(body.is_body());
+        let request = Error::request("request");
+        assert!(request.is_request());
+        assert!(format!("{request:?}").contains("Request"));
+        assert!(format!("{builder:?}").contains("Builder"));
+
+        #[cfg(feature = "ws-yawc")]
+        {
+            let websocket = Error::websocket("ws");
+            assert!(websocket.is_websocket());
+            assert!(websocket.to_string().contains("websocket error"));
+        }
+    }
+
+    #[test]
+    fn timeout_and_dns_predicates_are_false_for_unrelated_errors() {
+        let err = Error::builder("no timeout");
+        assert!(!err.is_timeout());
+        assert!(!err.is_dns());
+        assert!(!err.is_connection_reset());
+    }
+
+    #[test]
+    fn display_covers_every_error_kind() {
+        let cases: Vec<(Kind, &str)> = vec![
+            (Kind::Builder, "builder error"),
+            (Kind::Request, "error sending request"),
+            (Kind::Connect, "connection error"),
+            (Kind::Body, "request or response body error"),
+            (Kind::Tls, "tls error"),
+            (Kind::Decode, "error decoding response body"),
+            (Kind::Redirect, "error following redirect"),
+            (Kind::Upgrade, "error upgrading connection"),
+            (Kind::Canceled, "request canceled"),
+            (Kind::ChannelClosed, "channel closed"),
+            (Kind::Io, "I/O error"),
+            (Kind::BodyWrite, "error writing body"),
+            (Kind::Shutdown, "error shutting down connection"),
+            (Kind::Http2, "HTTP/2 error"),
+            (Kind::ProxyConnect, "proxy connect error"),
+        ];
+        for (kind, expected) in cases {
+            let error = Error::new(kind, None::<Error>);
+            assert_eq!(error.to_string(), expected);
+        }
+
+        #[cfg(feature = "ws-yawc")]
+        {
+            let error = Error::new(Kind::WebSocket, None::<Error>);
+            assert_eq!(error.to_string(), "websocket error");
+        }
+    }
+
+    #[cfg(feature = "http3")]
+    #[test]
+    fn h3_error_display_source_and_kind_mapping() {
+        let handshake = H3Error::Handshake {
+            source: quinn::ConnectionError::TimedOut,
+        };
+        assert!(handshake.to_string().contains("QUIC handshake failed"));
+        assert!(handshake.source().is_some());
+        assert!(Error::from(handshake).is_connect());
+
+        let reset = H3Error::StreamReset {
+            code: 0x10c,
+            stream_id: 4,
+        };
+        let text = reset.to_string();
+        assert!(text.contains("0x10c"), "{text}");
+        assert!(text.contains('4'), "{text}");
+        assert!(reset.source().is_none());
+        assert!(reset.is_stop_sending(0x10c));
+        assert!(!reset.is_stop_sending(0x10d));
+        assert!(Error::from(reset).is_body());
+
+        for error in [
+            H3Error::IdleClose,
+            H3Error::ZeroRttRejected,
+            H3Error::MigrationFailed,
+            H3Error::VersionNegotiationFailed,
+            H3Error::GoAwayDrained,
+            H3Error::AltSvcUnreachable,
+        ] {
+            assert!(!error.to_string().is_empty());
+            assert!(error.source().is_none());
+            assert!(Error::from(error).is_connect());
+        }
+
+        assert!(Error::from(H3Error::FlowControl).is_body());
+        assert!(Error::from(H3Error::MaxConcurrentStreamsExceeded).is_request());
+
+        let other = H3Error::Other(Box::new(io::Error::other("boom")));
+        assert!(other.to_string().contains("boom"));
+        assert!(other.source().is_some());
+        assert!(Error::from(other).is_request());
+
+        let from_connect = H3Error::from(quinn::ConnectError::CidsExhausted);
+        assert!(from_connect.to_string().contains("HTTP/3 connector error"));
+        let boxed: Box<dyn StdError + Send + Sync> = Box::new(io::Error::other("boxed"));
+        let from_boxed = H3Error::from(boxed);
+        assert!(from_boxed.to_string().contains("boxed"));
+    }
 }

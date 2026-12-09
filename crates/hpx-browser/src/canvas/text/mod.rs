@@ -323,4 +323,110 @@ mod tests {
         let w2 = measure_text_width("Hello", &big, "Linux");
         assert!(w2 > w1 * 3.0);
     }
+
+    #[test]
+    fn zero_metrics_and_empty_measurements() {
+        let zero = TextMetrics::zero();
+        assert_eq!(zero.width, 0.0);
+        assert_eq!(zero.ideographic_baseline, 0.0);
+
+        let font = ParsedFont::parse("16px Arial").expect("should parse");
+        assert_eq!(measure_text_width("", &font, "Linux"), 0.0);
+        assert_eq!(
+            measure_text_metrics("", &font, "Linux"),
+            TextMetrics::zero()
+        );
+        assert!(shape_run("", &font, "Linux").is_none());
+        assert!(rasterize_text("", 0.0, 0.0, &font, (0, 0, 0), 1.0, "Linux").is_empty());
+    }
+
+    #[test]
+    fn shape_and_rasterize_non_empty_text() {
+        let font = ParsedFont::parse("24px Arial").expect("should parse");
+        let (data, idx, run) = shape_run("A", &font, "Linux").expect("shaped run");
+        assert!(!data.is_empty());
+        let _ = idx;
+        assert!(!run.glyphs.is_empty());
+
+        let glyphs = rasterize_text("A", 2.0, 20.0, &font, (10, 20, 30), 0.5, "Linux");
+        assert!(!glyphs.is_empty());
+        assert!(glyphs.iter().any(|glyph| !glyph.coverage.is_empty()));
+        assert_eq!(glyphs[0].r, 10);
+        assert_eq!(glyphs[0].g, 20);
+        assert_eq!(glyphs[0].b, 30);
+        assert_eq!(glyphs[0].alpha, 0.5);
+    }
+
+    #[test]
+    fn text_outline_appends_path() {
+        let font = ParsedFont::parse("32px Arial").expect("should parse");
+        let mut path = crate::canvas::path::Path2D::new();
+        assert!(append_text_outline_to_path(
+            &mut path, "A", 0.0, 32.0, &font, "Linux"
+        ));
+        assert!(path.to_skia_path().is_some());
+
+        let mut empty = crate::canvas::path::Path2D::new();
+        assert!(!append_text_outline_to_path(
+            &mut empty, "", 0.0, 0.0, &font, "Linux"
+        ));
+        assert!(empty.is_empty());
+
+        let mut unknown = crate::canvas::path::Path2D::new();
+        let bad = ParsedFont::parse("16px NoSuchFontFamily-xyz").expect("should parse");
+        let _ = append_text_outline_to_path(&mut unknown, "A", 0.0, 16.0, &bad, "Linux");
+    }
+
+    #[test]
+    fn composite_glyph_blends_and_clips() {
+        let mut pixels = vec![0u8; 4 * 4 * 4];
+        let glyph = PlacedGlyph {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            coverage: vec![255, 128, 0, 64],
+            r: 255,
+            g: 0,
+            b: 0,
+            alpha: 0.5,
+        };
+        composite_glyph(&glyph, &mut pixels, 4, 4);
+        assert!(pixels[3] > 0);
+        assert!(pixels[0] > 0);
+        // Transparent coverage leaves the pixel untouched.
+        assert_eq!(&pixels[8..12], &[0, 0, 0, 0]);
+
+        // Partially off-canvas glyphs are clipped without panicking.
+        let mut clipped = vec![0u8; 4 * 4 * 4];
+        let off = PlacedGlyph {
+            x: -1,
+            y: -1,
+            width: 2,
+            height: 2,
+            coverage: vec![255, 255, 255, 255],
+            r: 0,
+            g: 255,
+            b: 0,
+            alpha: 1.0,
+        };
+        composite_glyph(&off, &mut clipped, 4, 4);
+        assert_eq!(clipped[0], 0);
+
+        // Coverage shorter than width*height and zero alpha are ignored.
+        let short = PlacedGlyph {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            coverage: vec![255],
+            r: 1,
+            g: 2,
+            b: 3,
+            alpha: 0.0,
+        };
+        let mut untouched = vec![0u8; 4 * 4 * 4];
+        composite_glyph(&short, &mut untouched, 4, 4);
+        assert!(untouched.iter().all(|byte| *byte == 0));
+    }
 }
