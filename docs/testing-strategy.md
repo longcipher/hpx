@@ -22,7 +22,7 @@ just lint        # fmt, clippy, inheritance, AGENTS.md version check
 just build-docs  # rustdoc with -D warnings
 just fuzz-build  # build every fuzz target
 just fuzz-list   # list every fuzz target
-just fuzz-smoke  # 20s per target; the CI gate
+just fuzz-smoke  # 20s per target; the nightly gate
 just fuzz 300    # 300s per target
 just fuzz-one hpx-streams json_array 120
 just mutate      # cargo-mutants over the workspace
@@ -88,8 +88,8 @@ Fuzz crates pin their own dependency versions rather than using
 - **`libxml2-dev` must be installed** (the `libxml2` runtime package was
   renamed in Ubuntu 26.04). libFuzzer uses `llvm-symbolizer` to render
   stack traces; if it cannot start, the target dies with `SIGPIPE` *before
-  fuzzing a single input*, which looks like a crash but is not one. The `fuzz`
-  CI job installs it.
+  fuzzing a single input*, which looks like a crash but is not one. The nightly
+  `fuzz` job installs it.
 - **`just fuzz-smoke` invokes the built binary directly**, not
   `cargo fuzz run`, because cargo-fuzz does not reliably reap the target: a
   `-max_total_time` run would sit there after libFuzzer had already exited.
@@ -115,14 +115,15 @@ Two configuration traps, both fixed:
 ## Doctests
 
 `just test` uses nextest, which **does not run doctests**. They are therefore a
-separate CI step (`cargo test --workspace --all-features --doc`). Several were
+separate pre-push hook and nightly CI step (`cargo test --workspace
+--all-features --doc`). Several were
 silently broken: `hpx-streams` used a `?` on `Client::new()` after that API
 stopped returning a `Result`, and every doctest in `hpx-yawc`'s `frame.rs` still
 imported `yawc::` after the crate was renamed to `hpx-yawc`.
 
 ## Known coverage gaps
 
-Overall line coverage is above 90% and CI enforces that floor. The largest
+Overall line coverage is above 90% and nightly CI enforces that floor. The largest
 remaining gaps, in order of missed lines:
 
 - `hpx-browser`: `page.rs` (241), `protocol/session.rs` (218),

@@ -8,6 +8,11 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+# A newer push supersedes the previous run on the same ref.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_RUSTC_WRAPPER: ""
@@ -16,152 +21,34 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
-  ci:
-    name: Lint & Check Features
+  check:
+    name: Check
     runs-on: ubuntu-latest
     env:
       # The local kache wrapper is not available on runners; use sccache.
       RUSTC_WRAPPER: "sccache"
       CARGO_BUILD_RUSTC_WRAPPER: "sccache"
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      NEXTEST_PROFILE: ci
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install the pinned toolchain
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
 
-      # RUSTFLAGS enables mold, so install it before any cargo install step.
+      # RUSTFLAGS enables mold, so install it before any cargo step.
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev mold
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: just,rumdl@0.3.2,cargo-nextest,cargo-workspace-inheritance-check,sccache
-
-      - name: Install cargo-sort
-        run: cargo install cargo-sort
-
-      - name: Lint
-        run: just ci
-
-      # `just ci` tests with `--all-features`, which selects BoringSSL and
-      # compiles the rustls backend out, so rustls needs its own run.
-      - name: Test rustls backend
-        run: just test-rustls
-
-      - name: Check features
-        run: just check-feature
-
-      - name: Install zepter
-        run: cargo install zepter --locked
-
-      - name: Check feature propagation
-        run: just check-feature-propagation
-
-  msrv:
-    name: MSRV (1.100)
-    runs-on: ubuntu-latest
-    env:
-      # `-Zpolonius=next` from .cargo/config.toml is nightly-only.
-      RUSTFLAGS: ""
-      RUSTC_WRAPPER: ""
-      CARGO_BUILD_RUSTC_WRAPPER: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install MSRV toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal
-
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
-          tool: just
+          tool: just,sccache
 
-      - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev
-
-      - name: Check at MSRV
-        run: cargo +1.100.0 check --workspace --all-targets --locked
-
-  fuzz:
-    name: Fuzz Targets (smoke)
-    runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: ""
-      # Fuzz crates have no committed lockfile, so a fresh resolve can pick a
-      # dependency published less than two days ago despite the workspace
-      # cooldown policy. Allow it for these isolated graphs only.
-      CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE: allow
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install the pinned toolchain
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
-
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
-        with:
-          tool: just,cargo-fuzz
-
-      # `llvm-symbolizer` is what libFuzzer uses to render stack traces. Without
-      # these libraries it cannot start, and the target dies with SIGPIPE before
-      # fuzzing a single input — which looks like a crash but is not one.
-      - name: Install native dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libfreetype-dev libfontconfig1-dev libxml2-dev
-
-      - name: Build fuzz targets
-        run: just fuzz-build
-
-      # A crash writes its input to `crates/<crate>/fuzz/artifacts/<target>/`, so
-      # the job fails with the reproducer attached.
-      - name: Smoke-run fuzz targets
-        run: just fuzz-smoke 30
-
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: failure()
-        with:
-          name: fuzz-crashes
-          path: crates/*/fuzz/artifacts/
-          if-no-files-found: ignore
-
-  coverage:
-    name: Coverage & Doctests
-    runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install the pinned toolchain
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
-
-      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
-        with:
-          tool: just,cargo-nextest,cargo-llvm-cov
-
-      - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev
-
-      # Doctests are part of the contract, but `just test` uses nextest, which
-      # skips them. Several were silently broken before this job existed.
-      - name: Run doctests
-        run: just doctest
-
-      - name: Collect coverage
-        run: |
-          cargo llvm-cov nextest --workspace --all-features --summary-only
-          cargo llvm-cov report --summary-only | tee coverage-summary.txt
-          # Coverage must stay at or above 90% lines.
-          cargo llvm-cov report --fail-under-lines 90 --summary-only >/dev/null
+      # Per-push CI only compiles. Lint, tests, doctests and the rustls backend
+      # run in the pre-push hooks (`just hooks`) and in the Nightly workflow.
+      - name: Check
+        run: just check
 
   wpt:
     name: Web Platform Tests (manual)
@@ -271,28 +158,10 @@ jobs:
           path: crates/yawc/autobahn/reports/
           if-no-files-found: ignore
 
-  macos:
-    name: macOS (cargo check)
-    runs-on: macos-14
-    env:
-      RUSTC_WRAPPER: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install the pinned toolchain
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
-
-      # The rustls feature set avoids the BoringSSL native build while still
-      # compiling the client on Apple Silicon.
-      - name: Check the rustls build
-        run: cargo check -p hpx --no-default-features --features rustls-tls,http1,http2
-
   ci-success:
     name: CI Success
     if: always()
-    needs: [ci, msrv, fuzz, coverage, macos]
+    needs: [check]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0

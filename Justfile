@@ -100,8 +100,10 @@ check-feature-propagation:
   zepter run check
 
 # Run the prek commit hooks on every tracked file (requires prek)
+# Run every hook at both stages (pre-commit checks + pre-push suite)
 hooks:
   prek run --all-files
+  prek run --all-files --stage pre-push
 
 # Run the fast test suite (nextest default filter)
 test:

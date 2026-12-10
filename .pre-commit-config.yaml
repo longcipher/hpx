@@ -1,19 +1,30 @@
-# prek / pre-commit hooks for fast, commit-sized checks.
-# Install once with `prek install`; run everything with `prek run --all-files`.
-# Tests stay in `just test` and CI; this file intentionally does not run `cargo test`.
+# prek / pre-commit hooks. Fast checks run at pre-commit; the expensive ones
+# (clippy, the nextest suite, doctests, the rustls backend) run at pre-push.
+# Per-push CI is therefore only `cargo check`; the full gate + coverage + fuzz
+# run in the nightly workflow.
+#
+# Install both shims once:
+#   prek install -t pre-commit -t pre-push
+# Run everything with `just hooks`.
+# `cargo-nextest` is required for the pre-push suite:
+#   cargo install cargo-nextest
 #
 # `repo: builtin` is a prek extension. Install prek:
 # https://github.com/j178/prek#installation
 #
-# The cargo hooks mirror this repository's own `just lint` gate, so the hook is
-# always a subset of the gate. `rustup run <toolchain> cargo ...` pins the
-# toolchain explicitly instead of relying on the PATH order of `cargo`.
+# The cargo hooks mirror this repository's own `just lint` / `just test` gates.
+# `rustup run <toolchain> cargo ...` pins the toolchain explicitly instead of
+# relying on the PATH order of `cargo`.
+
+# Hooks without an explicit `stages` entry run at pre-commit only.
+default_stages: [pre-commit]
 
 priorities:
   fix: 0
   checks: 10
   lint: 20
   compile: 30
+  test: 40
 
 repos:
   - repo: builtin
@@ -22,13 +33,16 @@ repos:
       # same file concurrently.
       - id: trailing-whitespace
         priority: fix
+        stages: [pre-commit]
       - id: end-of-file-fixer
         priority: 1
+        stages: [pre-commit]
 
       # Read-only repository hygiene checks.
       - id: check-added-large-files
         args: [--maxkb=1024]
         priority: checks
+        stages: [pre-commit]
       - id: check-case-conflict
         priority: checks
       - id: check-illegal-windows-names
@@ -88,6 +102,41 @@ repos:
         pass_filenames: false
         priority: 21
 
-      # `cargo clippy` is not hooked here yet: the gate has not been verified green
-      # in this workspace. Run `prek run cargo-clippy --all-files` once, fix what it
-      # reports, then enable this hook. Enabling it now could block every commit.
+      # Pre-push stage: the checks that are too slow for every commit.
+      # `RUSTC_WRAPPER=` is cleared for clippy exactly as `just lint` does it
+      # (kache bypasses the rustup proxy and breaks the pinned nightly).
+      - id: cargo-clippy
+        name: cargo clippy
+        language: system
+        entry: env RUSTC_WRAPPER= rustup run nightly-2026-11-06 cargo clippy --all --all-targets -- -D warnings
+        files: (\.rs$|(^|/)Cargo\.(toml|lock)$)
+        pass_filenames: false
+        stages: [pre-push]
+        priority: compile
+
+      - id: cargo-test
+        name: cargo nextest
+        language: system
+        entry: rustup run nightly-2026-11-06 cargo nextest run --workspace --all-features
+        files: (\.rs$|(^|/)Cargo\.(toml|lock)$)
+        pass_filenames: false
+        stages: [pre-push]
+        priority: test
+
+      - id: cargo-doctest
+        name: cargo doctest
+        language: system
+        entry: rustup run nightly-2026-11-06 cargo test --workspace --all-features --doc
+        files: (\.rs$|(^|/)Cargo\.(toml|lock)$)
+        pass_filenames: false
+        stages: [pre-push]
+        priority: 41
+
+      - id: cargo-test-rustls
+        name: cargo nextest (rustls backend)
+        language: system
+        entry: rustup run nightly-2026-11-06 cargo nextest run -p hpx --no-default-features --features rustls-tls,http1,http2,ws,keylog
+        files: (\.rs$|(^|/)Cargo\.(toml|lock)$)
+        pass_filenames: false
+        stages: [pre-push]
+        priority: 42

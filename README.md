@@ -13,28 +13,32 @@ A high-performance HTTP client workspace for crypto exchange HFT applications. F
 ## Pre-commit Hooks
 
 This repository ships a [prek](https://github.com/j178/prek) configuration in
-`.pre-commit-config.yaml` for fast, commit-sized checks. It runs:
+`.pre-commit-config.yaml` with two stages. The pre-commit stage runs the fast
+checks:
 
 - file hygiene: trailing whitespace, final newline, merge conflicts, large
   files, YAML/TOML/JSON syntax, broken symlinks, and private keys
 - [Kingfisher](https://github.com/mongodb/kingfisher) secret scanning on the
   staged files, with `--no-validate --redact` so the hook stays offline and
   never prints a detected secret
-- `rumdl`, `cargo fmt --check`, `cargo sort --check`, and `cargo clippy -D
-  warnings`
+- `rumdl`, `cargo fmt --check`, and `cargo sort --check`
 
-Tests are deliberately excluded: `cargo test` stays in `just test` and CI.
+The pre-push stage runs the time-consuming checks that per-push CI no longer
+does: `cargo clippy -D warnings`, the nextest suite, doctests, and the
+rustls-backend tests. CI on every push is only `cargo check`; the full gate,
+coverage and fuzz run in the nightly workflow.
+
 The first Kingfisher run downloads and caches the pinned binary; later runs
 reuse it. The auto-download hook needs `bash`, `curl`, and `tar` (`unzip` on
 Windows); on Windows use the Bash shipped with Git for Windows.
 
-The hooks call `typos`, `rumdl`, and the project toolchain directly, so run
-`just setup` once first. Then install the Git hook once per clone (install
+The hooks call `rumdl`, `cargo-nextest`, and the project toolchain directly, so
+run `just setup` once first. Then install the Git hook once per clone (install
 prek with `brew install prek`, `uv tool install prek`, or
 `cargo install --locked prek`):
 
 ```bash
-prek install
+prek install -t pre-commit -t pre-push
 ```
 
 Run every hook on every tracked file:
@@ -751,7 +755,7 @@ just test-all
 # Run mutation testing (cargo-mutants)
 just mutate
 
-# Full CI check (lint + test-all + build-docs)
+# Full gate (lint + test-all + build-docs); runs nightly
 just ci
 ```
 
