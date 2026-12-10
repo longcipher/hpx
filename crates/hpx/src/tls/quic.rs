@@ -74,6 +74,10 @@ pub fn build_quinn_client_config_with_root_store(
 
     // Per [C-03]: TLS config uses rustls. Use `builder_with_provider` with an
     // explicit `ring` provider to avoid the CryptoProvider ambiguity panic.
+    #[expect(
+        deprecated,
+        reason = "the rustls-ring feature still selects ring; rustls 0.23.48 deprecates it"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -365,6 +369,10 @@ fn quic_rustls_client_config(
         )));
     }
 
+    #[expect(
+        deprecated,
+        reason = "the rustls-ring feature still selects ring; rustls 0.23.48 deprecates it"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(QUIC_PROTOCOL_VERSIONS)

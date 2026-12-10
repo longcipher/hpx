@@ -54,6 +54,13 @@
     missing_docs,
     unfulfilled_lint_expectations
 )]
+// rustls 0.23.48 deprecates `ring::default_provider` over post-quantum support,
+// but every test here must pin the ring provider to avoid CryptoProvider
+// ambiguity between the two backends `--all-features` links.
+#![expect(
+    deprecated,
+    reason = "ring provider is pinned on purpose in this test crate"
+)]
 mod support;
 
 use std::{

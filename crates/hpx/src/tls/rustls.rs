@@ -663,6 +663,10 @@ where
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "the rustls-ring feature still selects ring; rustls 0.23.48 deprecates it"
+)]
 fn rustls_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }

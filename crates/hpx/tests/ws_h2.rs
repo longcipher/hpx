@@ -648,6 +648,10 @@ async fn h2_wss_echo() {
 
     // 2. The TLS server half: accept TCP, run TLS with ALPN `h2`, then serve
     //    the RFC 8441 handshake on the decrypted stream.
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -677,6 +681,10 @@ async fn h2_wss_echo() {
     });
 
     // 3. The client trusts the self-signed certificate.
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let client_provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add(cert_der).unwrap();

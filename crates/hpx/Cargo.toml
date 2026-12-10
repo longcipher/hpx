@@ -94,6 +94,9 @@ hotpath = ["dep:hotpath", "hpx-yawc/hotpath"]
 
 # Enable hotpath per-function allocation profiling (implies `hotpath`).
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "hpx-yawc/hotpath-alloc"]
+# Enable hotpath-cloud report upload (implies `hotpath`).
+# Profiling-only: not part of the `hft` or `stealth` presets.
+hotpath-cloud = ["hotpath", "hotpath/hotpath-cloud", "hpx-yawc/hotpath-cloud"]
 
 # Enable TLS key logging for debugging (writes session keys to SSLKEYLOGFILE).
 # NOT for production — disabled by default for security.

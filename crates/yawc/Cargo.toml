@@ -37,6 +37,8 @@ default = ["rustls-ring"]
 h2 = ["dep:hpx-http2", "dep:http"]
 hotpath = ["dep:hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+# Enable hotpath-cloud report upload (implies `hotpath`).
+hotpath-cloud = ["hotpath", "hotpath/hotpath-cloud"]
 proxy = []
 rustls-aws-lc-rs = ["tokio-rustls/aws-lc-rs"]
 rustls-ring = ["tokio-rustls/ring"]

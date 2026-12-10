@@ -784,6 +784,10 @@ fn parse_key(pem: &[u8]) -> rustls::pki_types::PrivateKeyDer<'static> {
 
 #[cfg(feature = "rustls-tls")]
 fn rustls_mtls_tls_acceptor() -> TlsAcceptor {
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     let (added, ignored) = roots.add_parsable_certificates(parse_certs(CA_CERT_PEM));
@@ -809,6 +813,10 @@ fn rustls_mtls_tls_acceptor() -> TlsAcceptor {
 
 #[cfg(feature = "rustls-tls")]
 fn rustls_proxy_tls_acceptor() -> TlsAcceptor {
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

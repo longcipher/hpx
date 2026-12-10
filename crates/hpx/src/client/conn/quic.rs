@@ -602,6 +602,10 @@ mod tests {
     /// `ClientConfig::builder()` panic with "Could not automatically determine
     /// the process-level CryptoProvider".
     fn make_test_tls_config() -> TestResult<Arc<ClientConfig>> {
+        #[expect(
+            deprecated,
+            reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

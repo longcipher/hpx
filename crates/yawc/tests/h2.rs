@@ -292,6 +292,10 @@ async fn h2_wss_echo_with_custom_trust() {
     let key_der: PrivateKeyDer<'static> =
         PrivatePkcs8KeyDer::from(certified_key.signing_key.serialize_der()).into();
 
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut server_tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -319,6 +323,10 @@ async fn h2_wss_echo_with_custom_trust() {
         }
     });
 
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let client_provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add(cert_der).unwrap();

@@ -100,6 +100,10 @@ where
 }
 
 fn main() {
+    #[expect(
+        deprecated,
+        reason = "this example installs the ring provider on purpose; rustls 0.23.48 deprecates it"
+    )]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");

@@ -87,6 +87,10 @@ async fn setup_h3() -> (
         PrivatePkcs8KeyDer::from(certified_key.signing_key.serialize_der()).into();
 
     // 2. Build the server-side rustls `ServerConfig` with ALPN `[b"h3"]`.
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut server_rustls_config = RustlsServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -153,6 +157,10 @@ async fn setup_h3() -> (
     //    and the self-signed cert as a trusted root.
     let mut root_store = RootCertStore::empty();
     root_store.add(cert_der.clone()).unwrap();
+    #[expect(
+        deprecated,
+        reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+    )]
     let client_provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut client_tls_config = rustls::ClientConfig::builder_with_provider(client_provider)
         .with_safe_default_protocol_versions()

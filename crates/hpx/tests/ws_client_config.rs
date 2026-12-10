@@ -179,6 +179,10 @@ impl WsServer {
 
     /// Serves `wss://` with the server certificate of `pki`.
     async fn tls(pki: &PrivatePki) -> Self {
+        #[expect(
+            deprecated,
+            reason = "ring is pinned to avoid CryptoProvider ambiguity; rustls 0.23.48 deprecates it"
+        )]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

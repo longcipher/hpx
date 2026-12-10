@@ -1826,6 +1826,10 @@ fn build_tls_connector(alpn_protocols: Vec<Vec<u8>>) -> std::result::Result<TlsC
     #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
     let provider = maybe_provider.unwrap_or_else(|| {
         #[cfg(feature = "rustls-ring")]
+        #[expect(
+            deprecated,
+            reason = "the rustls-ring feature still selects ring; rustls 0.23.48 deprecates it"
+        )]
         let _provider = rustls::crypto::ring::default_provider();
         #[cfg(feature = "rustls-aws-lc-rs")]
         let _provider = rustls::crypto::aws_lc_rs::default_provider();
