@@ -136,12 +136,18 @@ type BaseClientService = ResponseBodyTimeout<
 >;
 
 /// The complete HTTP client service stack with all middleware layers.
-pub(super) type ClientService = Retry<RetryPolicy, Timeout<ResponseRecovery<BaseClientService>>>;
+pub(super) type ClientService = MapErr<
+    Retry<RetryPolicy, Timeout<ResponseRecovery<BaseClientService>>>,
+    fn(BoxError) -> BoxError,
+>;
 
 /// Hooks-enabled client service path that remains statically dispatched.
-type HookedClientService = Retry<
-    RetryPolicy,
-    Timeout<super::layer::hooks::HooksService<ResponseRecovery<BaseClientService>>>,
+type HookedClientService = MapErr<
+    Retry<
+        RetryPolicy,
+        Timeout<super::layer::hooks::HooksService<ResponseRecovery<BaseClientService>>>,
+    >,
+    fn(BoxError) -> BoxError,
 >;
 
 /// Type-erased client service for dynamic middleware composition.
@@ -159,7 +165,9 @@ type BoxedClientLayer = BoxCloneSyncServiceLayer<
 /// Client reference type that can be either a typed service path or a boxed service.
 ///
 /// This enum replaces the previous nested `Either` type for better readability
-/// and debug output.
+/// and debug output. The typed variants are kept separate on purpose: they
+/// preserve static dispatch for the common no-hooks/no-custom-layers path, so
+/// the enum must not be collapsed into the boxed variant.
 pub(crate) enum ClientRef {
     /// Standard service path (no hooks, no custom layers).
     Standard(ClientService),
@@ -254,6 +262,8 @@ impl fmt::Debug for Client {
 #[must_use]
 pub struct ClientBuilder {
     config: CoreConfig,
+    /// Optional runtime used for connection tasks and connection setup.
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 impl fmt::Debug for ClientBuilder {
@@ -548,6 +558,7 @@ impl Client {
     /// Creates a [`ClientBuilder`] to configure a [`Client`].
     pub fn builder() -> ClientBuilder {
         ClientBuilder {
+            runtime_handle: None,
             config: CoreConfig {
                 headers: HeaderMap::new(),
                 orig_headers: OrigHeaderMap::new(),

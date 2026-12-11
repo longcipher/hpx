@@ -187,7 +187,7 @@ struct CachedConnectorKey {
 ///
 /// A store's address is not its identity. Every `CertStore::default()` is a
 /// fresh allocation holding the same webpki roots, so an address key never
-/// hits for it and every client adds a connector set that is never evicted.
+/// hits for it and every client would add a duplicate connector set.
 /// And a freed store's address can be reused by a store with other roots,
 /// which would then be served connectors that trust the old ones.
 ///
@@ -230,9 +230,26 @@ static CONNECTOR_CACHE: OnceLock<
     parking_lot::Mutex<HashMap<CachedConnectorKey, Arc<RustlsConnector>>>,
 > = OnceLock::new();
 
+/// Upper bound on cached connector sets.
+///
+/// Each entry retains its `RootCertStore`; without a bound, clients built with
+/// per-tenant CA bundles would keep every bundle alive for the process
+/// lifetime.
+const MAX_CACHED_CONNECTORS: usize = 64;
+
 fn connector_cache()
 -> &'static parking_lot::Mutex<HashMap<CachedConnectorKey, Arc<RustlsConnector>>> {
     CONNECTOR_CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn insert_connector(key: CachedConnectorKey, connector: Arc<RustlsConnector>) {
+    let mut cache = connector_cache().lock();
+    if cache.len() >= MAX_CACHED_CONNECTORS && !cache.contains_key(&key) {
+        if let Some(evicted) = cache.keys().next().cloned() {
+            cache.remove(&evicted);
+        }
+    }
+    cache.insert(key, connector);
 }
 
 impl TlsConnectorBuilder {
@@ -451,7 +468,7 @@ impl TlsConnectorBuilder {
                     return Ok(hit);
                 }
                 let fresh = build_one(alpn)?;
-                connector_cache().lock().insert(key, fresh.clone());
+                insert_connector(key, fresh.clone());
                 Ok(fresh)
             } else {
                 build_one(alpn)

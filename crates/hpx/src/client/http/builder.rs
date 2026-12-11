@@ -147,6 +147,18 @@ impl ClientBuilder {
         self
     }
 
+    /// Use an explicit Tokio runtime for connection tasks and connection
+    /// establishment.
+    ///
+    /// By default, `hpx` uses a lazily created process-wide runtime so a
+    /// connection pool can be shared across caller runtimes. Supplying a
+    /// handle keeps the client bound to the caller's runtime lifecycle
+    /// instead, which is preferable for embedded services and tests.
+    pub fn runtime_handle(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.runtime_handle = Some(handle);
+        self
+    }
+
     /// Returns a [`Client`] that uses this [`ClientBuilder`] configuration.
     ///
     /// # Errors
@@ -154,6 +166,7 @@ impl ClientBuilder {
     /// This method fails if a TLS backend cannot be initialized, or the resolver
     /// cannot load the system configuration.
     pub fn build(self) -> crate::Result<Client> {
+        let runtime_handle = self.runtime_handle.clone();
         let mut config = self.config;
 
         if let Some(raw) = config.pending_user_agent {
@@ -286,7 +299,12 @@ impl ClientBuilder {
                 .build(config.middleware.connector_layers)?;
 
             // Build client
-            let mut builder = HttpClient::builder(TokioExecutor::new());
+            let executor = match runtime_handle {
+                Some(handle) => TokioExecutor::from_handle(handle),
+                None => TokioExecutor::new(),
+            };
+            let mut builder =
+                HttpClient::builder(executor).connect_timeout(config.transport.connect_timeout);
 
             #[cfg(feature = "http1")]
             {
@@ -452,7 +470,8 @@ impl ClientBuilder {
                         )))
                         .layer(TimeoutLayer::new(config.protocol.timeout_options))
                         .layer(super::super::layer::hooks::HooksLayer::new(hooks))
-                        .service(service);
+                        .service(service)
+                        .map_err(error::map_timeout_to_request_error as fn(BoxError) -> BoxError);
 
                     ClientRef::Hooked(service)
                 } else {
@@ -461,7 +480,8 @@ impl ClientBuilder {
                             config.protocol.retry_policy,
                         )))
                         .layer(TimeoutLayer::new(config.protocol.timeout_options))
-                        .service(service);
+                        .service(service)
+                        .map_err(error::map_timeout_to_request_error as fn(BoxError) -> BoxError);
 
                     ClientRef::Standard(service)
                 }

@@ -159,6 +159,8 @@ async fn with_concurrency_limit_layer_timeout() {
         .connector_layer(ConcurrencyLimitLayer::new(1))
         .timeout(Duration::from_millis(200))
         .pool_max_idle_per_host(0) // disable connection reuse to force resource contention on the concurrency limit semaphore
+        .runtime_handle(tokio::runtime::Handle::current())
+        .retry(hpx::retry::Policy::never())
         .no_proxy()
         .build()
         .unwrap();

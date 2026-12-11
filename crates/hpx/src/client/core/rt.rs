@@ -13,7 +13,7 @@ mod tokio;
 
 pub(crate) use self::{
     timer::{ArcTimer, Sleep, Time, Timer},
-    tokio::{TokioExecutor, TokioTimer, on_hpx_runtime},
+    tokio::{TokioExecutor, TokioTimer, run_on},
 };
 
 /// An executor of futures.
@@ -22,4 +22,12 @@ pub(crate) use self::{
 pub trait Executor<Fut> {
     /// Place the future into the executor to be run.
     fn execute(&self, fut: Fut);
+
+    /// Runtime handle this executor is bound to, when it has one.
+    ///
+    /// Connection establishment uses this handle so a connection's I/O driver
+    /// and its connection tasks live on the same runtime.
+    fn handle(&self) -> Option<::tokio::runtime::Handle> {
+        None
+    }
 }

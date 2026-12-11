@@ -49,7 +49,7 @@ use crate::{
         core::{
             body::Incoming,
             conn::{self, TrySendError as ConnTrySendError},
-            rt::{ArcTimer, Executor, Timer, on_hpx_runtime},
+            rt::{ArcTimer, Executor, Timer, run_on},
         },
         layer::config::RequestOptions,
     },
@@ -310,6 +310,10 @@ struct Config {
     retry_canceled_requests: bool,
     set_host: bool,
     ver: Ver,
+    /// Client-level connection timeout. Also enforced around the pooled
+    /// connect future so the client stops waiting when a platform connect
+    /// blocks past the deadline and aborts the connect task.
+    connect_timeout: Option<Duration>,
 }
 
 /// Outcome of an HTTP/3 Alt-Svc upgrade attempt.
@@ -986,6 +990,7 @@ where
             _ => self.config.ver,
         };
         let is_ver_h2 = ver == Ver::Http2;
+        let connect_timeout = self.config.connect_timeout;
         let connector = Arc::clone(&self.connector);
         // Capture the optional `QuicConnector` for the Ver::Http3 branch.
         // When `None` (no connector wired in) and `ver == Ver::Http3`, the
@@ -1054,15 +1059,16 @@ where
                         >,
                     >;
             };
-            // Establish the connection on the hpx-owned connection runtime so
+            // Establish the connection on the executor-captured runtime so
             // the socket's I/O-driver registration (and any timers created
-            // during setup) bind to a continuously-driven runtime instead of
-            // the caller's. A connection established inside a caller runtime
+            // during setup) bind to the same runtime that drives the
+            // connection tasks. A connection established inside a caller runtime
             // that is only driven periodically (e.g. a background thread that
             // block_on's its own current-thread runtime every 60s) stalls on
             // the first read after that runtime goes idle: write readiness is
             // satisfiable locally, but read-ready events are dispatched only
             // by the dormant creating runtime's I/O driver.
+            let runtime = executor.handle();
             let establish = async move {
                 let io = Oneshot::new(C::clone(&connector), req)
                     .await
@@ -1212,9 +1218,27 @@ where
             };
 
             Box::pin(async move {
-                on_hpx_runtime(establish)
-                    .await
-                    .map_err(|join_err| Error::new(ErrorKind::Connect, join_err))?
+                let connect = async {
+                    match runtime {
+                        Some(handle) => run_on(handle, establish)
+                            .await
+                            .map_err(|join_err| Error::new(ErrorKind::Connect, join_err))?,
+                        None => establish.await,
+                    }
+                };
+                match connect_timeout {
+                    Some(timeout) => match tokio::time::timeout(timeout, connect).await {
+                        Ok(result) => result,
+                        Err(_) => Err(Error::new(
+                            ErrorKind::Connect,
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "connection timed out",
+                            ),
+                        )),
+                    },
+                    None => connect.await,
+                }
             })
                 as Pin<
                     Box<
@@ -1987,6 +2011,7 @@ impl Builder {
                 retry_canceled_requests: true,
                 set_host: true,
                 ver: Ver::Auto,
+                connect_timeout: None,
             },
             exec: exec.clone(),
 
@@ -2011,6 +2036,12 @@ impl Builder {
             pool_timer: None,
         }
     }
+    /// Set the client-level connection timeout.
+    pub(crate) const fn connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.config.connect_timeout = timeout;
+        self
+    }
+
     /// Set an optional timeout for idle sockets being kept-alive.
     /// A `Timer` is required for this to take effect. See `Builder::pool_timer`
     ///

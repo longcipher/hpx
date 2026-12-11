@@ -88,10 +88,13 @@ not the bottleneck. It is therefore not implemented.
   and connection pool all require `Send + Sync + 'static`. The `monoio` and
   `compio` connection types are `!Send` and thread-local, so they cannot be
   stored in a pool that is shared between runtimes.
-- `HPX_RUNTIME` (`crates/hpx/src/client/core/rt/tokio.rs`) is a `OnceLock`
-  holding a four-worker `tokio::runtime::Runtime`. It exists deliberately so
-  that one connection pool can be reused across several runtimes; a
-  thread-per-core model has no equivalent sharing story.
+- `TokioExecutor` (`crates/hpx/src/client/core/rt/tokio.rs`) captures a
+  `tokio::runtime::Handle` when the client is built and runs every connection
+  task and connection-establishment future on that handle. By default the
+  handle comes from a lazily created process-wide shared runtime, so one
+  connection pool stays usable across caller runtimes;
+  `ClientBuilder::runtime_handle` binds the client to a caller-owned runtime
+  instead.
 - Platform support is asymmetric: `monoio` is Linux/kqueue only, while
   `compio` has a macOS-capable `polling` driver. Dropping `tokio` would drop
   the platforms hpx supports today.

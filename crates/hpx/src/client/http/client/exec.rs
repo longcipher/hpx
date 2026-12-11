@@ -17,6 +17,10 @@ impl Exec {
     {
         Self(Arc::new(inner))
     }
+
+    pub(super) fn handle(&self) -> Option<tokio::runtime::Handle> {
+        self.0.handle()
+    }
 }
 
 impl<F> Executor<F> for Exec
@@ -25,5 +29,9 @@ where
 {
     fn execute(&self, fut: F) {
         self.0.execute(Box::pin(fut));
+    }
+
+    fn handle(&self) -> Option<tokio::runtime::Handle> {
+        self.0.handle()
     }
 }
