@@ -632,7 +632,7 @@ impl CdpSession {
         #[cfg(not(feature = "render"))]
         {
             let _ = (page, req);
-            return Err("Page.captureScreenshot requires the `render` feature".into());
+            Err("Page.captureScreenshot requires the `render` feature".into())
         }
         #[cfg(feature = "render")]
         {
@@ -702,7 +702,7 @@ impl CdpSession {
         #[cfg(not(feature = "pdf"))]
         {
             let _ = (page, req);
-            return Err("Page.printToPDF requires the `pdf` feature".into());
+            Err("Page.printToPDF requires the `pdf` feature".into())
         }
         #[cfg(feature = "pdf")]
         {

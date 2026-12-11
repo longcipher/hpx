@@ -54,11 +54,6 @@ use std::{sync::LazyLock, time::Duration};
 use hpx::Client;
 use tokio::sync::Semaphore;
 
-// TODO: remove once done converting to new support server?
-#[allow(unused)]
-pub static DEFAULT_USER_AGENT: &str =
-    concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-
 pub static TEST_SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(1));
 
 pub static CLIENT: LazyLock<Client> = LazyLock::new(|| {

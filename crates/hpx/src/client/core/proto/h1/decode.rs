@@ -5,21 +5,23 @@ use std::{
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http::{HeaderMap, HeaderName, HeaderValue};
+use http::{
+    HeaderMap, HeaderName, HeaderValue,
+    header::{CONTENT_LENGTH, TRAILER, TRANSFER_ENCODING},
+};
 use http_body::Frame;
 
 use self::Kind::{Chunked, Eof, Length};
-use super::{DecodedLength, io::MemRead, role::DEFAULT_MAX_HEADERS};
+use super::{DecodedLength, io::PollBytes, role::DEFAULT_MAX_HEADERS};
 
 /// Maximum amount of bytes allowed in chunked extensions.
 ///
 /// This limit is currentlty applied for the entire body, not per chunk.
 const CHUNKED_EXTENSIONS_LIMIT: u64 = 1024 * 16;
 
-/// Maximum number of bytes allowed for all trailer fields.
-///
-/// TODO: remove this when we land h1_max_header_size support
-const TRAILER_LIMIT: usize = 1024 * 16;
+/// Default maximum number of bytes allowed for all trailer fields when
+/// `h1_max_header_size` is not configured.
+const DEFAULT_TRAILER_LIMIT: usize = 1024 * 16;
 
 /// Decoders to handle different Transfer-Encodings.
 ///
@@ -150,7 +152,7 @@ impl Decoder {
         clippy::expect_used,
         reason = "trailers_buf.take() guarded by trailers_buf.is_some() check above"
     )]
-    pub(crate) fn decode<R: MemRead>(
+    pub(crate) fn decode<R: PollBytes>(
         &mut self,
         cx: &mut Context<'_>,
         body: &mut R,
@@ -187,7 +189,7 @@ impl Decoder {
                 ref h1_max_header_size,
             } => {
                 let h1_max_headers = h1_max_headers.unwrap_or(DEFAULT_MAX_HEADERS);
-                let h1_max_header_size = h1_max_header_size.unwrap_or(TRAILER_LIMIT);
+                let h1_max_header_size = h1_max_header_size.unwrap_or(DEFAULT_TRAILER_LIMIT);
                 loop {
                     let mut buf = None;
                     // advances the chunked state
@@ -242,8 +244,8 @@ impl Decoder {
                     Poll::Ready(Ok(Frame::data(Bytes::new())))
                 } else {
                     // 8192 chosen because its about 2 packets, there probably
-                    // won't be that much available, so don't have MemReaders
-                    // allocate buffers to big
+                    // won't be that much available, so don't have readers
+                    // allocate buffers too big
                     body.read_mem(cx, 8192).map_ok(|slice| {
                         *is_eof = slice.is_empty();
                         Frame::data(slice)
@@ -254,7 +256,7 @@ impl Decoder {
     }
 
     #[cfg(test)]
-    async fn decode_fut<R: MemRead>(&mut self, body: &mut R) -> Result<Frame<Bytes>, io::Error> {
+    async fn decode_fut<R: PollBytes>(&mut self, body: &mut R) -> Result<Frame<Bytes>, io::Error> {
         std::future::poll_fn(move |cx| self.decode(cx, body)).await
     }
 }
@@ -309,7 +311,7 @@ impl ChunkedState {
         Self::Start
     }
 
-    fn step<R: MemRead>(
+    fn step<R: PollBytes>(
         &self,
         cx: &mut Context<'_>,
         body: &mut R,
@@ -343,7 +345,7 @@ impl ChunkedState {
         }
     }
 
-    fn read_start<R: MemRead>(
+    fn read_start<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         size: &mut u64,
@@ -375,7 +377,7 @@ impl ChunkedState {
         Poll::Ready(Ok(Self::Size))
     }
 
-    fn read_size<R: MemRead>(
+    fn read_size<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         size: &mut u64,
@@ -408,7 +410,7 @@ impl ChunkedState {
         }
         Poll::Ready(Ok(Self::Size))
     }
-    fn read_size_lws<R: MemRead>(
+    fn read_size_lws<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
     ) -> Poll<Result<Self, io::Error>> {
@@ -424,7 +426,7 @@ impl ChunkedState {
             ))),
         }
     }
-    fn read_extension<R: MemRead>(
+    fn read_extension<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         extensions_cnt: &mut u64,
@@ -455,7 +457,7 @@ impl ChunkedState {
             } // no supported extensions
         }
     }
-    fn read_size_lf<R: MemRead>(
+    fn read_size_lf<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         size: u64,
@@ -477,7 +479,7 @@ impl ChunkedState {
         }
     }
 
-    fn read_body<R: MemRead>(
+    fn read_body<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         rem: &mut u64,
@@ -511,7 +513,7 @@ impl ChunkedState {
             Poll::Ready(Ok(Self::BodyCr))
         }
     }
-    fn read_body_cr<R: MemRead>(
+    fn read_body_cr<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
     ) -> Poll<Result<Self, io::Error>> {
@@ -523,7 +525,7 @@ impl ChunkedState {
             ))),
         }
     }
-    fn read_body_lf<R: MemRead>(
+    fn read_body_lf<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
     ) -> Poll<Result<Self, io::Error>> {
@@ -540,7 +542,7 @@ impl ChunkedState {
         clippy::expect_used,
         reason = "read_trailer only called in Trailer state where trailers_buf is Some"
     )]
-    fn read_trailer<R: MemRead>(
+    fn read_trailer<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         trailers_buf: &mut Option<BytesMut>,
@@ -565,7 +567,7 @@ impl ChunkedState {
         clippy::expect_used,
         reason = "read_trailer_lf only called in TrailerLf state where trailers_buf is Some"
     )]
-    fn read_trailer_lf<R: MemRead>(
+    fn read_trailer_lf<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         trailers_buf: &mut Option<BytesMut>,
@@ -599,7 +601,7 @@ impl ChunkedState {
         }
     }
 
-    fn read_end_cr<R: MemRead>(
+    fn read_end_cr<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         trailers_buf: &mut Option<BytesMut>,
@@ -630,7 +632,7 @@ impl ChunkedState {
             }
         }
     }
-    fn read_end_lf<R: MemRead>(
+    fn read_end_lf<R: PollBytes>(
         cx: &mut Context<'_>,
         rdr: &mut R,
         trailers_buf: &mut Option<BytesMut>,
@@ -652,7 +654,8 @@ impl ChunkedState {
     }
 }
 
-// TODO: disallow Transfer-Encoding, Content-Length, Trailer, etc in trailers ??
+// Trailers must not carry fields that control message framing. Routing and
+// authentication fields are intentionally not enforced here.
 fn decode_trailers(buf: &BytesMut, count: usize) -> Result<HeaderMap, io::Error> {
     let mut trailers = HeaderMap::new();
     let mut headers = vec![httparse::EMPTY_HEADER; count];
@@ -670,6 +673,13 @@ fn decode_trailers(buf: &BytesMut, count: usize) -> Result<HeaderMap, io::Error>
                         ));
                     }
                 };
+
+                if name == CONTENT_LENGTH || name == TRANSFER_ENCODING || name == TRAILER {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("forbidden trailer field: {name}"),
+                    ));
+                }
 
                 let value = match HeaderValue::from_bytes(header.value) {
                     Ok(value) => value,
@@ -715,7 +725,7 @@ mod tests {
 
     use super::*;
 
-    impl MemRead for &[u8] {
+    impl PollBytes for &[u8] {
         fn read_mem(&mut self, _: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>> {
             let n = std::cmp::min(len, self.len());
             if n > 0 {
@@ -729,7 +739,7 @@ mod tests {
         }
     }
 
-    impl MemRead for &mut (dyn AsyncRead + Unpin) {
+    impl PollBytes for &mut (dyn AsyncRead + Unpin) {
         fn read_mem(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>> {
             let mut v = vec![0; len];
             let mut buf = ReadBuf::new(&mut v);
@@ -738,7 +748,7 @@ mod tests {
         }
     }
 
-    impl MemRead for Bytes {
+    impl PollBytes for Bytes {
         fn read_mem(&mut self, _: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>> {
             let n = std::cmp::min(len, self.len());
             let ret = self.split_to(n);
@@ -768,7 +778,7 @@ mod tests {
                             trailers_buf: &mut None,
                             trailers_cnt: &mut trailers_cnt,
                             max_headers_cnt: DEFAULT_MAX_HEADERS,
-                            max_headers_bytes: TRAILER_LIMIT,
+                            max_headers_bytes: DEFAULT_TRAILER_LIMIT,
                         },
                     )
                 })
@@ -800,7 +810,7 @@ mod tests {
                             trailers_buf: &mut None,
                             trailers_cnt: &mut trailers_cnt,
                             max_headers_cnt: DEFAULT_MAX_HEADERS,
-                            max_headers_bytes: TRAILER_LIMIT,
+                            max_headers_bytes: DEFAULT_TRAILER_LIMIT,
                         },
                     )
                 })
@@ -1179,5 +1189,18 @@ mod tests {
             .await
             .expect_err("trailers over limit");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn trailers_reject_framing_fields() {
+        for field in ["content-length", "transfer-encoding", "trailer"] {
+            let buf = BytesMut::from(format!("{field}: value\r\n\r\n").as_bytes());
+            let err = decode_trailers(&buf, 1).expect_err("framing field");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{field}");
+        }
+
+        let buf = BytesMut::from(&b"x-checksum: abc\r\n\r\n"[..]);
+        let trailers = decode_trailers(&buf, 1).expect("valid trailer");
+        assert_eq!(trailers.get("x-checksum").unwrap(), "abc");
     }
 }

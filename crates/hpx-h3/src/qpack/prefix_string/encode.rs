@@ -21,13 +21,6 @@ struct HuffmanEncoder {
 }
 
 impl HuffmanEncoder {
-    fn new() -> HuffmanEncoder {
-        HuffmanEncoder {
-            buffer_pos: BitWindow::new(),
-            buffer: Vec::new(),
-        }
-    }
-
     fn ensure_free_space(&mut self, bit_count: u32) {
         let mut end_range = self.buffer_pos.clone();
         end_range.forwards(bit_count);
@@ -65,10 +58,24 @@ impl HuffmanEncoder {
 
         Ok(())
     }
+}
 
-    fn ends(self) -> Result<Vec<u8>, Error> {
-        Ok(self.buffer)
+/// Huffman-encode `value` into `buffer`, reusing its allocation.
+///
+/// `buffer` is cleared first and left holding the encoded bytes. Callers that
+/// already own a scratch buffer avoid the two allocations the read path used
+/// to make per string (`Vec::from(value)` plus the encoder's own `Vec`).
+pub(super) fn encode_into(value: &[u8], buffer: &mut Vec<u8>) -> Result<(), Error> {
+    let mut encoder = HuffmanEncoder {
+        buffer_pos: BitWindow::new(),
+        buffer: std::mem::take(buffer),
+    };
+    encoder.buffer.clear();
+    for &code in value {
+        encoder.put(code)?;
     }
+    *buffer = encoder.buffer;
+    Ok(())
 }
 
 /// Write bits from `value` to the `out` slice
@@ -384,11 +391,9 @@ pub trait HpackStringEncode {
 
 impl HpackStringEncode for Vec<u8> {
     fn hpack_encode(&self) -> Result<Vec<u8>, Error> {
-        let mut encoder = HuffmanEncoder::new();
-        for code in self {
-            encoder.put(*code)?;
-        }
-        encoder.ends()
+        let mut buffer = Vec::new();
+        encode_into(self, &mut buffer)?;
+        Ok(buffer)
     }
 }
 

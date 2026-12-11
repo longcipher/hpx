@@ -341,7 +341,9 @@ impl Http1Transaction for Client {
         }
 
         extend(dst, b"\r\n");
-        msg.head.headers.clear(); //TODO: remove when switching to drain()
+        // `encode_head` stores this map as `cached_headers`, so it must be
+        // empty after writing; the writer borrows rather than drains it.
+        msg.head.headers.clear();
 
         Ok(body)
     }
@@ -616,8 +618,8 @@ impl Client {
             trim_start(trim_end(s))
         }
 
-        // TODO(perf): we could do the moves in-place, but this is so uncommon
-        // that it shouldn't matter.
+        // Folded headers are rare; the temporary buffer keeps this path
+        // simple and is not worth an in-place move for the added complexity.
         let mut unfolded = trim_end(&buf[..first_nl]).to_vec();
         for line in buf[first_nl + 1..].split(|b| *b == b'\n') {
             unfolded.push(b' ');

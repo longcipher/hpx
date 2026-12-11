@@ -65,11 +65,9 @@ pub fn __test_connect_request(uri: http::Uri) -> crate::client::http::ConnectReq
 /// having to import `quinn` directly or re-derive every field themselves.
 ///
 /// When [`ClientBuilder::quic_config`](crate::ClientBuilder::quic_config) is
-/// called, the supplied `QuicConfig` is stored verbatim on the
+/// called, the supplied `QuicConfig` is stored on the
 /// [`ClientBuilder`](crate::ClientBuilder) and consumed by `QuicConnector` in
-/// `Client::build` (T1.7 scope). Until T1.7 lands, the override is stored
-/// but not yet applied to the connector; a `// TODO(T1.7)` marker in
-/// `Client::build` calls out the wiring point.
+/// `Client::build`.
 ///
 /// Reqwest parity: reqwest exposes `reqwest::QuicConfig` as a struct with
 /// per-field setters. hpx takes the simpler alias approach for Phase 1 (YAGNI);

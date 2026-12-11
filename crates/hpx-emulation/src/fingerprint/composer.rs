@@ -3,7 +3,6 @@
 //! `HeaderComposer` builds HTTP header maps with proper deduplication:
 //! custom headers take priority over fingerprint defaults.
 
-use ahash::AHashSet;
 use hpx::header::{HeaderMap, HeaderName, HeaderValue};
 
 /// Composes HTTP headers with priority-based deduplication.
@@ -72,26 +71,24 @@ impl HeaderComposer {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn compose(self) -> Result<HeaderMap, ComposeError> {
         let mut headers = HeaderMap::new();
-        let mut seen: AHashSet<String> = AHashSet::new();
 
-        // Custom headers first (higher priority)
+        // Custom headers first (higher priority). `HeaderName` normalizes and
+        // compares case-insensitively, so the map itself is the dedup set:
+        // this avoids a lowercase `String` and a hash-set entry per header.
         for (name, value) in self
             .custom_headers
             .iter()
             .chain(self.fingerprint_headers.iter())
         {
-            let lower_name = name.to_lowercase();
-            if seen.contains(&lower_name) {
-                continue;
-            }
             if value.is_empty() {
                 continue;
             }
-            seen.insert(lower_name);
-
             let header_name = name
                 .parse::<HeaderName>()
                 .map_err(|_| ComposeError::InvalidHeaderName(name.clone()))?;
+            if headers.contains_key(&header_name) {
+                continue;
+            }
             let header_value = value
                 .parse::<HeaderValue>()
                 .map_err(|_| ComposeError::InvalidHeaderValue(value.clone()))?;
@@ -187,5 +184,21 @@ mod tests {
             ComposeError::InvalidHeaderValue("bad value".to_string()).to_string(),
             "Invalid header value: bad value"
         );
+    }
+
+    #[test]
+    fn test_duplicate_within_one_list_keeps_the_first_value()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let composer = HeaderComposer::new()
+            .with_custom_headers(vec![("accept", "first"), ("Accept", "second")]);
+        let headers = composer.compose()?;
+        assert_eq!(headers.get("accept").ok_or("accept missing")?, "first");
+        Ok(())
+    }
+
+    #[test]
+    fn test_default_composer_composes_no_headers() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(HeaderComposer::default().compose()?.is_empty());
+        Ok(())
     }
 }

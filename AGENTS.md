@@ -60,8 +60,8 @@ temp file and run `cargo mutants --in-diff <diff-file>` for that file only, with
 
 - Never hand-type dependency versions. Add per-crate deps with `cargo add <crate> -p <crate>`. Shared deps go into root `[workspace.dependencies]` — numeric versions only, no features — and are referenced with `dep = { workspace = true }`.
 - The local crates in `[workspace.dependencies]` must keep literal `version` fields: Cargo cannot inherit `[workspace.package].version` there. On a version bump, update `[workspace.package]` and those lines together.
-- The toolchain is a dated nightly pinned in `rust-toolchain.toml`; CI installs that toolchain and the Justfile runs plain `cargo`, so local runs, CI and the CodSpeed baseline use the same compiler. Never add `+nightly`, which bypasses the pin. Bump the date on purpose, in its own change.
-- `.cargo/config.toml` sets `rustc-wrapper = "kache"` and `-Zpolonius=next`. Unset the compiler wrapper when invoking clippy manually (`RUSTC_WRAPPER=`), exactly as the Justfile does; CI also clears `RUSTC_WRAPPER` and `CARGO_BUILD_RUSTC_WRAPPER`.
+- The toolchain is stable Rust 1.100.1 pinned in `rust-toolchain.toml`; CI installs that toolchain and the Justfile runs plain `cargo`, so local runs, CI and the CodSpeed baseline use the same compiler. Never add `+nightly` or a floating override that bypasses the pin; the explicit `+1.100.x` MSRV/benchmark jobs are intentional, and the fuzz/Miri recipes are the only `+nightly` users. Bump the patch version on purpose, in its own change.
+- `.cargo/config.toml` sets `rustc-wrapper = "kache"` and the resolver/cooldown keys. Unset the compiler wrapper when invoking clippy manually (`RUSTC_WRAPPER=`), exactly as the Justfile does; CI also clears `RUSTC_WRAPPER` and `CARGO_BUILD_RUSTC_WRAPPER`.
 - On aarch64 macOS the config pins `clang` plus `ld64.lld`; do not switch the linker without re-measuring link times.
 - Workspace lints deny `unwrap_used`, `expect_used`, `panic`, `allow_attributes`, `todo`, `unimplemented`, `dbg_macro`, `print_stdout`, and `print_stderr`. The only escape hatch is `#[expect(lint, reason = "...")]`; the binaries use it for stdout output.
 - `wildcard_imports` is allowed only for the generated browser profile modules; every other module must name its imports.
@@ -74,7 +74,7 @@ temp file and run `cargo mutants --in-diff <diff-file>` for that file only, with
 - `.cargo/config.toml` sets resolver `incompatible-rust-versions = "fallback"` (MSRV-aligned resolution) and `registry.global-min-publish-age = "2 days"` (Rust 1.100 dependency cooldown); keep both. `just check-config-docs` asserts these keys are active rather than commented out.
 - `just no-test-deps` keeps `proptest`, `arbitrary` and `test-fuzz` out of the default dependency graph of the `hpx` crate.
 - `just check-feature-matrix` (`cargo hack --each-feature`) is a diagnostic, not a gate: `hpx --no-default-features` and `hpx-streams --features hotpath` still have pre-existing feature debt. `just check-feature-propagation` (`zepter`) is a blocking nightly gate for feature forwarding between workspace crates. `just check-publish-features` still reproduces `cargo publish --verify` exactly.
-- Nightly CI has an explicit MSRV 1.100 job that clears `RUSTFLAGS` (the default `-Zpolonius=next` is nightly-only) and the compiler wrapper.
+- Nightly CI has an explicit MSRV 1.100.1 job that clears `RUSTFLAGS` and the compiler wrapper before checking at the MSRV.
 
 ## Dependency choices
 

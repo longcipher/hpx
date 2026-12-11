@@ -18,8 +18,9 @@
 //!   `pub use crate::error::H3Error;`. The full 11-variant enum per §5.1.9 of
 //!   the design lives there; this module consumes it for
 //!   `QuicConnector::Service::Error`.
-//! - `AltSvcCache` is **omitted** for Phase 1 (YAGNI; Phase 2 = T2.2). A
-//!   `// TODO(T2.2): add alt_svc_cache` comment marks the future field.
+//! - `AltSvcCache` lives at the client layer (`client::http`) and is applied
+//!   before the QUIC connector is selected, so the connector itself remains
+//!   stateless with respect to Alt-Svc discovery.
 //! - Pool integration is T1.7 scope. TLS config builder is T1.5 scope. The h3
 //!   protocol layer (`proto/h3/client.rs`) is T1.9 scope.
 
@@ -200,7 +201,6 @@ pub struct QuicConnector {
     /// DNS resolver shared with the TCP connector (honours `resolve`
     /// overrides and the configured hickory/system resolver).
     dns_resolver: Option<Arc<dyn Resolve>>,
-    // TODO(T2.2): add alt_svc_cache: Arc<AltSvcCache> (Phase 2; omitted per YAGNI).
 }
 
 /// A SOCKS5 proxy that relays the QUIC traffic.

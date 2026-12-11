@@ -2,19 +2,23 @@ mod bitwin;
 mod decode;
 mod encode;
 
-use std::{convert::TryInto, fmt, num::TryFromIntError};
+use std::{cell::RefCell, convert::TryInto, fmt, num::TryFromIntError};
 
 use bytes::{Buf, BufMut};
 
+use self::encode::encode_into;
 pub use self::{
     bitwin::BitWindow,
     decode::{Error as HuffmanDecodingError, HpackStringDecode},
-    encode::{Error as HuffmanEncodingError, HpackStringEncode},
+    encode::Error as HuffmanEncodingError,
 };
-use crate::{
-    proto::coding::BufMutExt,
-    qpack::prefix_int::{self, Error as IntegerError},
-};
+use crate::qpack::prefix_int::{self, Error as IntegerError};
+
+thread_local! {
+    /// Reused Huffman output buffer; strings are encoded one at a time on a
+    /// thread, so one scratch allocation covers every header value.
+    static HUFFMAN_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -46,10 +50,13 @@ pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<Vec<u8>, Error> {
 
     let payload = buf.copy_to_bytes(len);
     let value = if flags & 1 == 0 {
-        payload.into_iter().collect()
+        payload.to_vec()
     } else {
-        let mut decoded = Vec::new();
-        for byte in payload.into_iter().collect::<Vec<u8>>().hpack_decode() {
+        // A Huffman symbol is at least 5 bits, so decoding expands at most to
+        // 8/5 of the payload. Pre-sizing avoids the two allocations the old
+        // path made (a Vec copy of the payload plus a growing output Vec).
+        let mut decoded = Vec::with_capacity(payload.len().saturating_mul(2));
+        for byte in payload.as_ref().hpack_decode() {
             decoded.push(byte?);
         }
         decoded
@@ -58,12 +65,13 @@ pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<Vec<u8>, Error> {
 }
 
 pub fn encode<B: BufMut>(size: u8, flags: u8, value: &[u8], buf: &mut B) -> Result<(), Error> {
-    let encoded = Vec::from(value).hpack_encode()?;
-    prefix_int::encode(size - 1, flags << 1 | 1, encoded.len().try_into()?, buf);
-    for byte in encoded {
-        buf.write(byte);
-    }
-    Ok(())
+    HUFFMAN_SCRATCH.with(|scratch| {
+        let mut encoded = scratch.borrow_mut();
+        encode_into(value, &mut encoded)?;
+        prefix_int::encode(size - 1, flags << 1 | 1, encoded.len().try_into()?, buf);
+        buf.put_slice(&encoded);
+        Ok(())
+    })
 }
 
 impl From<HuffmanEncodingError> for Error {
@@ -160,5 +168,34 @@ mod tests {
         let buf = vec![0b0100_0011, b'b', b'a'];
         let mut read = Cursor::new(&buf);
         assert_matches!(decode(6, &mut read), Err(Error::UnexpectedEnd));
+    }
+
+    #[test]
+    fn encode_reuses_its_scratch_buffer_without_leaking() {
+        let mut first = Vec::new();
+        encode(6, 0, b"first", &mut first).unwrap();
+        let mut second = Vec::new();
+        encode(6, 0, b"second", &mut second).unwrap();
+
+        let mut first_read = Cursor::new(&first);
+        assert_eq!(decode(6, &mut first_read).unwrap(), b"first");
+        let mut second_read = Cursor::new(&second);
+        assert_eq!(decode(6, &mut second_read).unwrap(), b"second");
+    }
+
+    #[test]
+    fn error_display_and_conversions_cover_their_variants() {
+        assert_eq!(Error::UnexpectedEnd.to_string(), "unexpected end");
+        assert_eq!(
+            Error::from(IntegerError::Overflow).to_string(),
+            "could not parse integer: value overflow"
+        );
+        assert_eq!(
+            Error::from(u8::try_from(300u16).unwrap_err()).to_string(),
+            "number in buffer wrong size"
+        );
+
+        let decoding = Error::HuffmanDecoding(HuffmanDecodingError::MissingBits(BitWindow::new()));
+        assert!(decoding.to_string().starts_with("Huffman decode failed:"));
     }
 }

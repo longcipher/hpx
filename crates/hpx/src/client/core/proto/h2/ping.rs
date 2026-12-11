@@ -380,7 +380,9 @@ impl Ponger {
             }
         }
 
-        // XXX: this doesn't register a waker...?
+        // The waker is registered by the keep-alive timer (`ensure_armed` /
+        // `maybe_timeout`) or by `poll_pong`; returning Pending here does not
+        // lose it.
         Poll::Pending
     }
 

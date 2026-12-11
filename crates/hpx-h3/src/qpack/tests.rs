@@ -1,7 +1,8 @@
 use std::io::Cursor;
 
 use crate::qpack::{
-    Decoded, DecoderError, HeaderField, decoder::Decoder, dynamic::DynamicTable, encoder::Encoder,
+    Decoded, DecoderError, EncoderError, Error, HeaderField, decoder::Decoder,
+    dynamic::DynamicTable, encoder::Encoder, parse_error::ParseError, prefix_int, prefix_string,
 };
 
 pub mod helpers {
@@ -238,4 +239,31 @@ fn dynamic_table_round_trip_waits_for_encoder_instructions() {
     let mut input = &block[..];
     let decoded = decoder.decode_header(&mut input).unwrap();
     assert_eq!(decoded.fields, fields);
+}
+
+#[test]
+fn error_display_wraps_encoder_and_decoder_errors() {
+    assert_eq!(
+        Error::Encoder(EncoderError::UnknownDecoderInstruction(7)).to_string(),
+        "Encoder got unkown decoder instruction: 7"
+    );
+    assert_eq!(
+        Error::Decoder(DecoderError::UnexpectedEnd).to_string(),
+        "Decoder unexpected end"
+    );
+}
+
+#[test]
+fn parse_error_converts_prefix_errors() {
+    let integer: ParseError = prefix_int::Error::Overflow.into();
+    assert!(matches!(
+        integer,
+        ParseError::Integer(prefix_int::Error::Overflow)
+    ));
+
+    let string: ParseError = prefix_string::Error::UnexpectedEnd.into();
+    assert!(matches!(
+        string,
+        ParseError::String(prefix_string::Error::UnexpectedEnd)
+    ));
 }

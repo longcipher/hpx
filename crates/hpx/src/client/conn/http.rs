@@ -848,9 +848,9 @@ fn connect(
     config: &Config,
     connect_timeout: Option<Duration>,
 ) -> Result<impl Future<Output = Result<TcpStream, ConnectError>>, ConnectError> {
-    // TODO(eliza): if Tokio's `TcpSocket` gains support for setting the
-    // keepalive timeout, it would be nice to use that instead of socket2,
-    // and avoid the unsafe `into_raw_fd`/`from_raw_fd` dance...
+    // Tokio's `TcpSocket` does not expose the keepalive timeout, and socket2
+    // is already required for low-latency tuning, so the socket is created
+    // here and handed to Tokio. Revisit if Tokio adds the setter.
     use socket2::{Domain, Protocol, Socket, Type};
 
     let domain = Domain::for_address(*addr);

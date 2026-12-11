@@ -59,6 +59,8 @@ mod progress;
 mod proxy_test;
 mod ws;
 
+use std::time::Duration;
+
 use clap::{CommandFactory, Parser};
 use cli::Cli;
 
@@ -236,7 +238,12 @@ async fn handle_dl_command(
     storage_path: Option<std::path::PathBuf>,
     max_concurrent: Option<usize>,
 ) -> eyre::Result<()> {
-    let mut builder = hpx_dl::DownloadEngine::builder().retry_max_attempts(global_retry);
+    let mut builder = hpx_dl::DownloadEngine::builder()
+        .retry_max_attempts(global_retry)
+        // A CLI invocation is normally one download, so the 50 ms idle
+        // coalescing window is latency rather than batching. Five ms still
+        // batches back-to-back add() calls but removes the visible stall.
+        .scheduler_coalesce_delay(Duration::from_millis(5));
     if let Some(path) = storage_path {
         builder = builder.storage_path(path);
     }

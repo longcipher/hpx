@@ -149,6 +149,26 @@ impl Error {
         matches!(self.inner.kind, Kind::Body)
     }
 
+    /// Returns true if the error is an I/O error.
+    pub(crate) fn is_io(&self) -> bool {
+        matches!(self.inner.kind, Kind::Io)
+    }
+
+    /// Returns true if the error is a body write error.
+    pub(crate) fn is_body_write(&self) -> bool {
+        matches!(self.inner.kind, Kind::BodyWrite)
+    }
+
+    /// Returns true if the error is a graceful-shutdown error.
+    pub(crate) fn is_shutdown(&self) -> bool {
+        matches!(self.inner.kind, Kind::Shutdown)
+    }
+
+    /// Returns true if the error is an HTTP/2 protocol error.
+    pub(crate) fn is_http2(&self) -> bool {
+        matches!(self.inner.kind, Kind::Http2)
+    }
+
     /// Returns true if the body write was aborted.
     pub fn is_body_write_aborted(&self) -> bool {
         matches!(self.inner.kind, Kind::User(User::BodyWriteAborted))
@@ -566,5 +586,20 @@ mod tests {
 
         let timed = Error::new_body(TimedOut);
         assert!(timed.is_timeout());
+    }
+
+    #[test]
+    fn public_error_preserves_transport_kinds() {
+        let io = crate::Error::from(Error::new_io(std::io::Error::other("io")));
+        assert!(io.is_io());
+        assert!(!io.is_request(), "I/O errors keep Kind::Io");
+
+        let body_write = crate::Error::from(Error::new_body_write("write"));
+        assert!(body_write.is_body_write());
+        assert!(!body_write.is_request());
+
+        let shutdown = crate::Error::from(Error::new_shutdown(std::io::Error::other("shutdown")));
+        assert!(shutdown.is_shutdown());
+        assert!(!shutdown.is_request());
     }
 }

@@ -513,7 +513,10 @@ impl WriteHalf {
 
                     self.close_state = Some(CloseState::Closing);
                 }
-                // TODO: we should probably wait for the read half close frame response
+                // The read half owns the peer's close frame; the write half
+                // only closes its side. Waiting here would require shared
+                // state between split halves, which this sans-io split design
+                // deliberately avoids.
                 Some(CloseState::Closing) => {
                     if stream.poll_close_unpin(cx).is_pending() {
                         self.close_state = Some(CloseState::Closing);

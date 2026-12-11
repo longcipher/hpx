@@ -91,11 +91,21 @@ where
                 ));
             }
             if buf.len() >= self.cursor.current_obj_len {
-                let obj_bytes = buf.copy_to_bytes(self.cursor.current_obj_len);
+                // Decode straight from the frame buffer and advance it. A
+                // `copy_to_bytes` split would hand the allocation to the
+                // decode and force the next `reserve` to reallocate; prost
+                // only needs a `Buf`, and the decoded message is owned.
                 let result: Result<Option<T>, StreamBodyError> =
-                    prost::Message::decode(obj_bytes).map(Some).map_err(|err| {
-                        StreamBodyError::new(StreamBodyKind::CodecError, Some(Box::new(err)), None)
-                    });
+                    prost::Message::decode(&buf[..self.cursor.current_obj_len])
+                        .map(Some)
+                        .map_err(|err| {
+                            StreamBodyError::new(
+                                StreamBodyKind::CodecError,
+                                Some(Box::new(err)),
+                                None,
+                            )
+                        });
+                buf.advance(self.cursor.current_obj_len);
                 self.cursor.current_obj_len = 0;
                 self.cursor.have_len = false;
                 return result;
@@ -626,6 +636,32 @@ mod tests {
         let mut buf = BytesMut::from(&[0x80u8][..]);
         assert!(matches!(codec.decode(&mut buf), Ok(None)));
         assert!(codec.decode_eof(&mut buf).is_err());
+    }
+
+    #[test]
+    fn decode_waits_for_a_split_multibyte_length_prefix() {
+        let msg = TestMsg {
+            name: "x".repeat(200),
+            value: 7,
+        };
+        let data = encode_len_prefixed(&msg);
+        let mut codec = ProtobufLenPrefixCodec::<TestMsg>::new_with_max_length(4096);
+        let mut buf = BytesMut::from(&data[..1]);
+        assert!(matches!(codec.decode(&mut buf), Ok(None)));
+        assert_eq!(buf.len(), 1, "an incomplete varint must stay in the buffer");
+
+        buf.extend_from_slice(&data[1..]);
+        assert_eq!(codec.decode(&mut buf).unwrap(), Some(msg));
+    }
+
+    #[test]
+    fn decode_eof_errors_on_a_truncated_body() {
+        let mut codec = ProtobufLenPrefixCodec::<TestMsg>::new_with_max_length(1024);
+        // The prefix says five body bytes, but only two are present.
+        let mut buf = BytesMut::from(&[0x05u8, 0x01, 0x02][..]);
+        assert!(matches!(codec.decode(&mut buf), Ok(None)));
+        let error = codec.decode_eof(&mut buf).expect_err("truncated body");
+        assert_eq!(error.kind(), StreamBodyKind::CodecError);
     }
 
     #[test]

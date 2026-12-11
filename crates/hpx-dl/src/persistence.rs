@@ -121,6 +121,7 @@ impl PersistenceHandle {
             .map_err(|_| DownloadError::Storage("persistence worker stopped".to_string()))?
     }
 
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub(crate) async fn upsert_async(
         self: Arc<Self>,
         record: DownloadRecord,

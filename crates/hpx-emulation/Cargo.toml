@@ -35,7 +35,7 @@ hotpath = ["dep:hotpath"]
 ahash = { workspace = true }
 arc-swap = { workspace = true }
 bon = { workspace = true, optional = true }
-hotpath = { workspace = true, optional = true }
+hotpath = { workspace = true, features = ["hotpath"], optional = true }
 hpx = { workspace = true }
 rand = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }

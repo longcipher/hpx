@@ -165,7 +165,9 @@ impl Matcher {
             return Some(Intercepted::Unix(unix.clone()));
         }
 
-        // TODO(perf): don't need to check `no` if below doesn't match...
+        // Check the exclusion list before PAC/custom rules: evaluating a PAC
+        // script for an excluded host would both cost JS work and let
+        // stateful scripts observe requests they must not see.
         if self.no.contains(dst.host()?) {
             return None;
         }

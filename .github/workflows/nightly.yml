@@ -64,10 +64,10 @@ jobs:
         run: just check-feature-propagation
 
   msrv:
-    name: MSRV (1.100)
+    name: MSRV (1.100.1)
     runs-on: ubuntu-latest
     env:
-      # `-Zpolonius=next` from .cargo/config.toml is nightly-only.
+      # Check with the same stable MSRV as rust-toolchain.toml.
       RUSTFLAGS: ""
       RUSTC_WRAPPER: ""
       CARGO_BUILD_RUSTC_WRAPPER: ""
@@ -77,7 +77,7 @@ jobs:
           persist-credentials: false
 
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
 
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
@@ -87,7 +87,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libfreetype-dev libfontconfig1-dev
 
       - name: Check at MSRV
-        run: cargo +1.100.0 check --workspace --all-targets --locked
+        run: cargo +1.100.1 check --workspace --all-targets --locked
 
   fuzz:
     name: Fuzz Targets (smoke)
@@ -103,8 +103,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the pinned toolchain
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
+      - name: Install the nightly fuzz toolchain
+        run: rustup toolchain install nightly --profile minimal
 
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
@@ -144,7 +144,7 @@ jobs:
           persist-credentials: false
 
       - name: Install the pinned toolchain
-        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal --component rustfmt,clippy
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
 
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:

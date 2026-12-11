@@ -728,6 +728,9 @@ where
         // `Proxy-Authorization` header. Only a connection that carries proxy
         // credentials can answer the challenge, so the copy of the request
         // (its headers and extensions) is made for those connections only.
+        // Boxed because the replay copy is only needed for a proxy-auth
+        // challenge; keeping it inline in the request future would charge
+        // every request for the cold path's storage.
         let replay = pooled
             .conn_info
             .proxy_credentials()
@@ -739,7 +742,7 @@ where
                 *replay.version_mut() = req.version();
                 *replay.headers_mut() = req.headers().clone();
                 *replay.extensions_mut() = req.extensions().clone();
-                replay
+                Box::new(replay)
             });
 
         let mut res = match pooled.try_send_request(req).await {
@@ -792,7 +795,7 @@ where
                             .headers_mut()
                             .insert(http::header::PROXY_AUTHORIZATION, authorization);
 
-                        match pooled.try_send_request(replay).await {
+                        match pooled.try_send_request(*replay).await {
                             Ok(retried) => {
                                 res = retried;
                             }

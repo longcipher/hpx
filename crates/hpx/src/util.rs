@@ -101,3 +101,52 @@ impl fmt::Display for Escape<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn basic_auth_encodes_and_marks_the_credentials_sensitive() {
+        let value = basic_auth("user", Some("pass"));
+        assert!(value.is_sensitive());
+        assert_eq!(value.to_str().unwrap(), "Basic dXNlcjpwYXNz");
+    }
+
+    #[test]
+    fn basic_auth_without_a_password_encodes_the_empty_password() {
+        assert_eq!(
+            basic_auth("user", None::<&str>).to_str().unwrap(),
+            "Basic dXNlcjo="
+        );
+    }
+
+    #[test]
+    fn replace_headers_overwrites_existing_and_appends_multiple_values() {
+        let mut destination = HeaderMap::new();
+        destination.insert("x-one", HeaderValue::from_static("old"));
+
+        let mut source = HeaderMap::new();
+        source.insert("x-one", HeaderValue::from_static("new"));
+        source.append("x-multi", HeaderValue::from_static("a"));
+        source.append("x-multi", HeaderValue::from_static("b"));
+
+        replace_headers(&mut destination, source);
+
+        assert_eq!(destination.get("x-one").unwrap(), "new");
+        let values: Vec<_> = destination
+            .get_all("x-multi")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(values, ["a", "b"]);
+    }
+
+    #[test]
+    fn escape_formats_special_bytes() {
+        let escaped = Escape::new(b"a\n\r\t\\\"\0\x7f\x01 ").to_string();
+        assert_eq!(escaped, "a\\n\\r\\t\\\\\\\"\\0\\x7f\\x01 ");
+        assert_eq!(format!("{:?}", Escape::new(b"hi")), "b\"hi\"");
+    }
+}

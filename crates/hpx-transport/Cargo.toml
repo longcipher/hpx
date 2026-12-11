@@ -10,7 +10,7 @@ authors.workspace = true
 license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-include = ["Cargo.toml", "src/**/*.rs", "README.md", "LICENSE"]
+include = ["Cargo.toml", "src/**/*.rs", "examples/**/*.rs", "README.md", "LICENSE"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -26,6 +26,10 @@ auth = []
 book = []
 # All capabilities.
 full = ["rate-limit", "auth", "book"]
+
+[[example]]
+name = "quota_bench"
+required-features = ["rate-limit"]
 
 [lints]
 workspace = true

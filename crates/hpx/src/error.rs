@@ -81,7 +81,6 @@ impl Error {
     pub(crate) fn websocket<E: Into<BoxError>>(e: E) -> Self {
         Self::new(Kind::WebSocket, Some(e))
     }
-
     pub(crate) fn status_code(uri: Uri, status: StatusCode, reason: Option<ReasonPhrase>) -> Self {
         Self::new(Kind::Status(status, reason), None::<Self>).with_uri(uri)
     }
@@ -98,22 +97,18 @@ impl Error {
         Self::new(Kind::ChannelClosed, Some(e))
     }
 
-    #[expect(dead_code)] // TODO: wire up when transport layer integration completes
     pub(crate) fn io<E: Into<BoxError>>(e: E) -> Self {
         Self::new(Kind::Io, Some(e))
     }
 
-    #[expect(dead_code)] // TODO: wire up when body streaming integration completes
     pub(crate) fn body_write<E: Into<BoxError>>(e: E) -> Self {
         Self::new(Kind::BodyWrite, Some(e))
     }
 
-    #[expect(dead_code)] // TODO: wire up when graceful shutdown integration completes
     pub(crate) fn shutdown<E: Into<BoxError>>(e: E) -> Self {
         Self::new(Kind::Shutdown, Some(e))
     }
 
-    #[expect(dead_code)] // TODO: wire up when HTTP/2 error integration completes
     pub(crate) fn http2<E: Into<BoxError>>(e: E) -> Self {
         Self::new(Kind::Http2, Some(e))
     }
@@ -196,6 +191,10 @@ impl Error {
     }
 
     /// Returns true if the error is related to the request
+    ///
+    /// Transport failures keep their specific kinds (`is_io`,
+    /// `is_body_write`, `is_shutdown`, `is_http2`) and are not reported as
+    /// request errors.
     pub fn is_request(&self) -> bool {
         matches!(self.inner.kind, Kind::Request)
     }
@@ -431,6 +430,10 @@ impl StdError for Error {
 }
 
 impl From<crate::client::CoreError> for Error {
+    // Preserve the concrete transport kind instead of flattening every
+    // non-cancellation/core-close/timeout failure into `Kind::Request`;
+    // `is_request` and `Display` then reflect I/O, body-write, shutdown, and
+    // HTTP/2 failures.
     fn from(e: crate::client::CoreError) -> Self {
         if e.is_canceled() {
             Self::canceled(e)
@@ -438,6 +441,14 @@ impl From<crate::client::CoreError> for Error {
             Self::channel_closed(e)
         } else if e.is_timeout() {
             Self::request(TimedOut)
+        } else if e.is_io() {
+            Self::io(e)
+        } else if e.is_body_write() {
+            Self::body_write(e)
+        } else if e.is_shutdown() {
+            Self::shutdown(e)
+        } else if e.is_http2() {
+            Self::http2(e)
         } else {
             Self::request(e)
         }

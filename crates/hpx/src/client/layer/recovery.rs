@@ -279,3 +279,92 @@ where
         .boxed()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+
+    struct StubHook;
+
+    impl OnStatusHook for StubHook {
+        fn on_status(
+            &self,
+            _context: StatusRecoveryContext,
+        ) -> BoxFuture<'static, Result<Option<Request<Body>>, Error>> {
+            async { Ok(None) }.boxed()
+        }
+    }
+
+    #[test]
+    fn builder_registers_hooks_and_body_limit() {
+        let recoveries = Recoveries::builder()
+            .on_status(StatusCode::SERVICE_UNAVAILABLE, Arc::new(StubHook))
+            .max_body_bytes(123)
+            .build();
+
+        assert!(!recoveries.is_empty());
+        assert_eq!(recoveries.max_body_bytes(), 123);
+        assert!(
+            recoveries
+                .hook_for(StatusCode::SERVICE_UNAVAILABLE)
+                .is_some()
+        );
+        assert!(recoveries.hook_for(StatusCode::OK).is_none());
+    }
+
+    #[test]
+    fn later_hook_for_the_same_status_wins() {
+        let second = Arc::new(StubHook);
+        let recoveries = Recoveries::builder()
+            .on_status(StatusCode::OK, Arc::new(StubHook))
+            .on_status(StatusCode::OK, Arc::clone(&second))
+            .build();
+
+        let selected = recoveries.hook_for(StatusCode::OK).expect("hook");
+        let second: Arc<dyn OnStatusHook> = second;
+        assert!(Arc::ptr_eq(&selected, &second));
+    }
+
+    #[test]
+    fn context_exposes_the_buffered_response_and_replay_request() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-test", http::HeaderValue::from_static("1"));
+        let body = Bytes::from_static(b"body");
+        let context = StatusRecoveryContext::new(
+            StatusCode::BAD_GATEWAY,
+            headers.clone(),
+            body.clone(),
+            None,
+        );
+
+        assert_eq!(context.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(context.headers(), &headers);
+        assert_eq!(context.body(), &body);
+        assert!(
+            format!("{context:?}").contains("status: 502"),
+            "debug output should include the status"
+        );
+        assert!(context.into_original_request().is_none());
+
+        let request = Request::builder()
+            .uri("http://example.com")
+            .body(Body::empty())
+            .expect("request");
+        let context = StatusRecoveryContext::new(
+            StatusCode::OK,
+            HeaderMap::new(),
+            Bytes::new(),
+            Some(request),
+        );
+        assert!(context.into_original_request().is_some());
+    }
+
+    #[test]
+    fn recoveries_debug_reports_hook_count_and_limit() {
+        let debug = format!("{:?}", Recoveries::new());
+        assert!(debug.contains("hooks_count: 0"), "{debug}");
+        assert!(debug.contains("max_body_bytes"), "{debug}");
+    }
+}

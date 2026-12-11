@@ -14,6 +14,20 @@ status-level = "fail"
 filter = "package(hpx-emulation) & test(/emulation/)"
 retries = { backoff = "exponential", count = 3, delay = "2s", jitter = true }
 
+# badssl.com periodically resets TLS handshakes (SYSCALL/ECONNRESET during
+# ServerHello), which is external to the client under test.
+[[profile.default.overrides]]
+filter = "package(hpx) & test(/badssl|self_signed|alps_new_endpoint/)"
+retries = { backoff = "exponential", count = 4, delay = "2s", jitter = true }
+
+# Connection-pool, TLS-info and Unix-socket proxy tests round-trip to
+# example.com. Name resolution and TLS session resumption can take tens of
+# seconds on a slow network, so the default 30s slow timeout reports a
+# regression that is not in the client.
+[[profile.default.overrides]]
+filter = "package(hpx) & test(/connection_pool_cache|test_tls_info|test_proxy_unix_socket/)"
+slow-timeout = { period = "120s", terminate-after = 1 }
+
 [[profile.default.overrides]]
 filter = "test(/memory_benchmark|reload_html_100_times_no_leak|create_and_drop_100_pages_no_leak/)"
 slow-timeout = { period = "300s", terminate-after = 1 }

@@ -1,4 +1,4 @@
-# Ensure rustup-managed nightly cargo is used (system /usr/bin cargo is stable)
+# Ensure rustup-managed cargo from the pinned stable toolchain is used
 export PATH := home_directory() / ".cargo/bin" + ":" + env("PATH", "")
 
 # Default recipe to display help
@@ -65,8 +65,8 @@ check-config-docs:
       errors=$((errors + 1))
     fi
   done
-  if ! grep -Eq '^[[:space:]]*rustflags[[:space:]]*=.*polonius' .cargo/config.toml; then
-    echo "MISSING: .cargo/config.toml does not activate polonius" >&2
+  if grep -Eq '^[[:space:]]*rustflags[[:space:]]*=.*-Z' .cargo/config.toml; then
+    echo "UNEXPECTED: .cargo/config.toml contains a nightly-only -Z flag" >&2
     errors=$((errors + 1))
   fi
   if [ "$errors" -gt 0 ]; then
@@ -98,6 +98,13 @@ check-feature-matrix:
 # Check that features propagate consistently across workspace crates
 check-feature-propagation:
   zepter run check
+
+# Clippy with the feature sets real consumers select. The workspace-wide run
+# unifies features across all members, which hides lints in cfg-disabled code
+# (for example hpx-browser without `render`/`pdf`/`a11y`, as hpx-cli builds it).
+check-feature-lints:
+  RUSTC_WRAPPER= cargo clippy -p hpx-cli --all-targets -- -D warnings
+  RUSTC_WRAPPER= cargo clippy -p hpx-dl --no-default-features --features http,test --all-targets -- -D warnings
 
 # Run the prek commit hooks on every tracked file (requires prek)
 # Run every hook at both stages (pre-commit checks + pre-push suite)
@@ -148,15 +155,10 @@ build-docs:
     RUSTDOCFLAGS="-D warnings -A rustdoc::private_intra_doc_links" cargo doc --workspace --no-deps --document-private-items --all-features
   fi
 
-# Run tests with coverage
+# Run tests with coverage (matches the coverage job)
 test-coverage:
-  #!/usr/bin/env bash
-  set -euo pipefail
-  if [ "$(uname)" = "Darwin" ]; then
-    cargo tarpaulin --workspace --timeout 300
-  else
-    cargo tarpaulin --all-features --workspace --timeout 300
-  fi
+  cargo llvm-cov nextest --workspace --all-features --summary-only
+  cargo llvm-cov report --summary-only
 
 # Mutation testing is intentionally absent from the default loop and from CI.
 #
@@ -382,7 +384,7 @@ check-cn:
   fi
 
 # Full CI check
-ci: lint test-all build-docs check-publish-features
+ci: lint test-all build-docs check-publish-features check-feature-lints
 
 # ============================================================
 # Maintenance & Tools
@@ -429,7 +431,7 @@ test-nextest:
 
 # Run miri on unsafe code
 miri:
-  cargo miri test --all-features
+  cargo +nightly miri test --all-features
 
 # Update all dependencies
 update-deps:
@@ -479,11 +481,11 @@ fuzz-build:
     [ -d "$dir" ] || continue
     # cargo-fuzz refuses to run when the corpus or artifact directory is
     # missing, so create them up front.
-    for target in $(cargo fuzz list --fuzz-dir "$dir"); do
+    for target in $(cargo +nightly fuzz list --fuzz-dir "$dir"); do
       mkdir -p "$dir/corpus/$target" "$dir/artifacts/$target"
     done
     echo "==> building $dir"
-    cargo fuzz build --target "$triple" --fuzz-dir "$dir"
+    cargo +nightly fuzz build --target "$triple" --fuzz-dir "$dir"
   done
 
 # List every fuzz target across the workspace
@@ -494,7 +496,7 @@ fuzz-list:
     [ -d "$dir" ] || continue
     crate=$(basename "$(dirname "$dir")")
     echo "==> $crate"
-    cargo fuzz list --fuzz-dir "$dir"
+    cargo +nightly fuzz list --fuzz-dir "$dir"
   done
 
 # The compiled binary is invoked directly rather than through `cargo fuzz run`:
@@ -518,7 +520,7 @@ fuzz-smoke fuzz-time="20":
   for dir in crates/*/fuzz; do
     [ -d "$dir" ] || continue
     crate=$(basename "$(dirname "$dir")")
-    for target in $(cargo fuzz list --fuzz-dir "$dir" 2>/dev/null); do
+    for target in $(cargo +nightly fuzz list --fuzz-dir "$dir" 2>/dev/null); do
       binary=""
       for candidate in \
         "$dir/target/$triple/release/$target" \
@@ -558,7 +560,7 @@ fuzz-smoke fuzz-time="20":
 fuzz-one crate target seconds="60":
   #!/usr/bin/env bash
   set -euo pipefail
-  cargo fuzz build --fuzz-dir "crates/{{crate}}/fuzz"
+  cargo +nightly fuzz build --fuzz-dir "crates/{{crate}}/fuzz"
   triple=$(rustc -vV | sed -n 's/^host: //p')
   binary=""
   for candidate in \

@@ -37,7 +37,6 @@ pub(super) enum ClientConnectError {
     CheckoutIsClosed(pool::Error),
 }
 
-#[expect(clippy::large_enum_variant)]
 pub(super) enum TrySendError<B> {
     Retryable {
         error: Error,

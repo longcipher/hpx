@@ -226,7 +226,9 @@ impl<T, U> Drop for Callback<T, U> {
 
 #[cold]
 fn dispatch_gone() -> Error {
-    // FIXME(nox): What errors do we want here?
+    // User code panicked or the runtime dropped the dispatch task. The
+    // `DispatchGone` user error keeps this distinguishable from transport
+    // failures instead of masquerading as a generic I/O error.
     Error::new_user_dispatch_gone().with(if std::thread::panicking() {
         "user code panicked"
     } else {

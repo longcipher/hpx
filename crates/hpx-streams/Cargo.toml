@@ -8,7 +8,7 @@ repository.workspace = true
 authors.workspace = true
 license.workspace = true
 edition.workspace = true
-include = ["Cargo.toml", "src/**/*.rs", "README.md", "LICENSE"]
+include = ["Cargo.toml", "src/**/*.rs", "examples/**/*.rs", "README.md", "LICENSE"]
 rust-version.workspace = true
 
 [package.metadata.docs.rs]
@@ -25,6 +25,7 @@ arrow = ["dep:arrow", "dep:bytes", "dep:tokio-util", "dep:hpx", "hpx/stream"]
 borrowed-json = ["dep:simd-json"]
 csv = [
     "dep:csv",
+    "dep:csv-core",
     "dep:serde",
     "dep:bytes",
     "dep:tokio-util",
@@ -33,6 +34,8 @@ csv = [
 ]
 default = []
 hotpath = ["dep:hotpath"]
+# Enable hotpath per-function allocation profiling (implies `hotpath`).
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 json = [
     "dep:serde",
     "dep:serde_json",
@@ -54,8 +57,9 @@ simd-json = ["json", "dep:simd-json"]
 arrow = { workspace = true, optional = true, features = ["ipc", "arrow-ipc"] }
 bytes = { workspace = true, optional = true }
 csv = { workspace = true, optional = true }
+csv-core = { workspace = true, optional = true }
 futures = { workspace = true }
-hotpath = { workspace = true, optional = true }
+hotpath = { workspace = true, features = ["hotpath"], optional = true }
 hpx = { workspace = true, optional = true, features = ["stream"] }
 prost = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
@@ -73,12 +77,17 @@ bytes = { workspace = true }
 csv = { workspace = true }
 futures = { workspace = true }
 hpx = { workspace = true, features = ["stream"] }
+http = { workspace = true }
 proptest = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[[example]]
+name = "hotpath_codecs"
+required-features = ["json", "csv", "protobuf"]
 
 [lints]
 workspace = true

@@ -412,6 +412,53 @@ mod tests {
     }
 
     #[test]
+    fn evaluates_the_standard_helper_functions() {
+        let rule = PacRule::new(
+            r#"
+            function FindProxyForURL(url, host) {
+                if (isPlainHostName(host)) return "DIRECT";
+                if (localHostOrDomain(host, "example.com")) return "PROXY local:8080";
+                if (isInNet(host, "10.0.0.0", "255.0.0.0")) return "PROXY net:8080";
+                if (shExpMatch(url, "https://*.org/*")) return "SOCKS socks:1080";
+                return "DIRECT";
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(rule.select(&"http://intranet/".parse().unwrap()), None);
+        assert_eq!(
+            rule.select(&"http://www.example.com/".parse().unwrap()),
+            Some("http://local:8080/".parse().unwrap())
+        );
+        assert_eq!(
+            rule.select(&"http://10.1.2.3/".parse().unwrap()),
+            Some("http://net:8080/".parse().unwrap())
+        );
+        assert_eq!(
+            rule.select(&"https://www.example.org/a".parse().unwrap()),
+            Some("socks5://socks:1080/".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn explicit_proxy_scheme_is_preserved() {
+        let rule = PacRule::new(
+            r#"
+            function FindProxyForURL(url, host) {
+                return "PROXY https://proxy.local:8080";
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rule.select(&"http://explicit.local/".parse().unwrap()),
+            Some("https://proxy.local:8080/".parse().unwrap())
+        );
+    }
+
+    #[test]
     fn reports_a_script_without_the_entry_point() {
         let rule = PacRule::new("var x = 1;").unwrap();
         assert_eq!(rule.select(&"http://example.com/".parse().unwrap()), None);

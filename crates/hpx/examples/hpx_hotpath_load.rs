@@ -37,6 +37,12 @@
 //! `HPX_WS_ROUND_TRIPS`); the defaults run for only ~0.35 s, which is too short
 //! to average out scheduling noise. Raising `HPX_HTTP_PER_TASK` to ~25k makes
 //! each run several seconds long.
+//!
+//! Set `HPX_RUNTIME_HANDLE=1` to bind the client's connection tasks to the
+//! caller's Tokio runtime (`ClientBuilder::runtime_handle`) instead of the
+//! process-wide fallback runtime. The default client pays a cross-runtime
+//! hand-off per request; this switch makes the same workload run on a single
+//! runtime so the two scheduling modes can be compared directly.
 
 #![expect(
     clippy::print_stdout,
@@ -231,6 +237,11 @@ async fn main() -> Result<(), hpx::Error> {
     let mut builder = Client::builder();
     if std::env::var("NO_LAYER").is_err() {
         builder = builder.layer(HotpathLayer::new());
+    }
+    // The default client drives connection tasks on the process-wide fallback
+    // runtime; bind them to this runtime to measure the single-runtime path.
+    if std::env::var("HPX_RUNTIME_HANDLE").is_ok() {
+        builder = builder.runtime_handle(tokio::runtime::Handle::current());
     }
     let client = std::sync::Arc::new(builder.build()?);
 

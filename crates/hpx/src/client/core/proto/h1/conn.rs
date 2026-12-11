@@ -280,7 +280,9 @@ where
                 self.io.read_buf().len()
             );
             match self.on_parse_error(e) {
-                Ok(()) => Poll::Pending, // XXX: wat?
+                // `on_parse_error` queued an error response on the write
+                // side; stay pending until the dispatcher flushes it.
+                Ok(()) => Poll::Pending,
                 Err(e) => Poll::Ready(Some(Err(e))),
             }
         } else {

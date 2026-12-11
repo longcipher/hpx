@@ -1,22 +1,20 @@
 [build]
-# Pin rustc to the rustup nightly proxy so the correct toolchain is always
-# used regardless of PATH ordering (the IDE may prepend /usr/bin which
-# contains the system stable rustc).
+# Pin rustc to the rustup proxy so the correct toolchain is always used
+# regardless of PATH ordering (the IDE may prepend /usr/bin which contains the
+# system stable rustc).
 # rustc = "$HOME/.cargo/bin/rustc"
 
 # Use the local kache wrapper for normal builds. Clippy clears RUSTC_WRAPPER
-# because kache bypasses the rustup proxy and breaks the pinned nightly.
+# because kache bypasses the rustup proxy and breaks the pinned toolchain.
 rustc-wrapper = "kache"
 
-# Enable Polonius next-generation borrow checker for all crates.
-# `polonius=next` is the newer, more compatible Polonius implementation that
-# does not ICE on third-party code (e.g. hashbrown 0.17.x).
-rustflags = ["-Zpolonius=next"]
+# No nightly-only `-Z` flags: the workspace is pinned to stable 1.100.1 in
+# rust-toolchain.toml. Keep the build warning policy here.
 warnings = "deny"
 
 [target.aarch64-apple-darwin]
 linker = "clang"
-rustflags = ["-Zpolonius=next", "-C", "link-arg=-fuse-ld=/opt/homebrew/bin/ld64.lld", "-A", "linker_messages"]
+rustflags = ["-C", "link-arg=-fuse-ld=/opt/homebrew/bin/ld64.lld", "-A", "linker_messages"]
 
 [resolver]
 incompatible-rust-versions = "fallback"

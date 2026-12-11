@@ -53,9 +53,12 @@ pub struct Cmd {
 
 fn build_request(headers: &[String]) -> eyre::Result<HttpRequestBuilder> {
     let mut builder = HttpRequest::builder();
-    for header in headers.iter().map(|item| item.split_once(':')) {
-        // TODO: handle split error
-        let Some((key, value)) = header else { continue };
+    for item in headers {
+        let Some((key, value)) = item.split_once(':') else {
+            return Err(eyre::eyre!(
+                "invalid header (expected name:value): {item}"
+            ));
+        };
         let key = key.trim();
         let value = value.trim_start(); // maybe the user wants to add some space after, idk
         builder = builder.header(key, value);

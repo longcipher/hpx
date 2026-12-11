@@ -674,6 +674,7 @@ impl SegmentDownloader {
     /// # Errors
     ///
     /// Same as [`SegmentDownloader::download`].
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub async fn download_with_resume(
         &self,
         resume_state: ResumeState,

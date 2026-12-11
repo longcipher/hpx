@@ -50,6 +50,26 @@ jobs:
       - name: Check
         run: just check
 
+  supply-chain:
+    name: Supply chain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+
+      - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
+        with:
+          tool: cargo-deny
+
+      # deny.toml enables all features in the advisory graph and checks
+      # advisories, licenses, bans, and sources.
+      - name: Check advisories, licenses, bans and sources
+        run: cargo deny check
+
   wpt:
     name: Web Platform Tests (manual)
     if: github.event_name == 'workflow_dispatch'
@@ -161,7 +181,7 @@ jobs:
   ci-success:
     name: CI Success
     if: always()
-    needs: [check]
+    needs: [check, supply-chain]
     runs-on: ubuntu-latest
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0

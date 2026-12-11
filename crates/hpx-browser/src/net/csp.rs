@@ -819,6 +819,104 @@ mod tests {
     }
 
     #[test]
+    fn nonce_matches_and_strict_dynamic_ignores_host_sources() {
+        let set = Policy::parse_meta_content("script-src 'nonce-abc' 'strict-dynamic' https:");
+        let origin = url("https://example.com/");
+        let script = url("https://cdn.example.net/app.js");
+
+        assert!(
+            set.allows(&ctx(
+                Directive::ScriptSrcElem,
+                &script,
+                &origin,
+                Some("abc"),
+                true
+            ))
+            .allowed
+        );
+        assert!(
+            !set.allows(&ctx(
+                Directive::ScriptSrcElem,
+                &script,
+                &origin,
+                Some("wrong"),
+                true
+            ))
+            .allowed,
+            "strict-dynamic must ignore the scheme source"
+        );
+        assert!(
+            !set.allows(&ctx(Directive::ScriptSrcElem, &script, &origin, None, true))
+                .allowed
+        );
+    }
+
+    #[test]
+    fn host_source_requires_matching_scheme_and_port() {
+        let set = Policy::parse_meta_content("img-src https://images.example.com:8443");
+        let origin = url("https://example.com/");
+        let matching = url("https://images.example.com:8443/a.png");
+        let wrong_port = url("https://images.example.com/a.png");
+        let wrong_scheme = url("http://images.example.com:8443/a.png");
+
+        assert!(
+            set.allows(&ctx(Directive::ImgSrc, &matching, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !set.allows(&ctx(Directive::ImgSrc, &wrong_port, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !set.allows(&ctx(Directive::ImgSrc, &wrong_scheme, &origin, None, false))
+                .allowed
+        );
+    }
+
+    #[test]
+    fn report_only_policies_never_block_and_documents_combine_sources() {
+        let enforced =
+            PolicySet::from_document(Some("img-src 'self'"), Some("img-src 'none'"), None);
+        let origin = url("https://example.com/");
+        let own = url("https://example.com/a.png");
+        let other = url("https://other.example.net/a.png");
+
+        assert!(
+            enforced
+                .allows(&ctx(Directive::ImgSrc, &own, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !enforced
+                .allows(&ctx(Directive::ImgSrc, &other, &origin, None, false))
+                .allowed
+        );
+
+        // The enforced header and the meta policy intersect: the enforced
+        // header permits every HTTPS origin, while the meta policy narrows
+        // that to the document origin.
+        let combined =
+            PolicySet::from_document(Some("img-src https:"), None, Some("img-src 'self'"));
+        let cdn = url("https://cdn.example.com/a.png");
+        let insecure = url("http://cdn.example.com/a.png");
+        assert!(
+            combined
+                .allows(&ctx(Directive::ImgSrc, &own, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !combined
+                .allows(&ctx(Directive::ImgSrc, &cdn, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !combined
+                .allows(&ctx(Directive::ImgSrc, &insecure, &origin, None, false))
+                .allowed
+        );
+    }
+
+    #[test]
     fn self_matches_same_origin() {
         let set = Policy::parse_meta_content("script-src 'self'");
         let origin = url("https://example.com/");

@@ -66,7 +66,7 @@ dom_smoothie = { version = "0.17.0", optional = true }
 encoding_rs = { workspace = true }
 fontdb = { workspace = true, optional = true }
 futures-util = { workspace = true }
-hotpath = { workspace = true, optional = true }
+hotpath = { workspace = true, features = ["hotpath"], optional = true }
 hpx = { workspace = true }
 hpx-emulation = { workspace = true }
 hpx-yawc = { workspace = true, optional = true }
@@ -110,6 +110,9 @@ lopdf = { workspace = true }
 proptest = { workspace = true }
 sha1 = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[[example]]
+name = "hotpath_parse"
 
 [[bench]]
 name = "page_throughput"

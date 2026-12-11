@@ -212,3 +212,141 @@ pub(super) fn add_chunked(mut entry: http::header::OccupiedEntry<'_, HeaderValue
 
     entry.insert(HeaderValue::from_static(CHUNKED));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_tokens_are_case_insensitive_and_comma_separated() {
+        assert!(connection_keep_alive(&HeaderValue::from_static(
+            "Keep-Alive"
+        )));
+        assert!(connection_keep_alive(&HeaderValue::from_static(
+            "foo, keep-alive"
+        )));
+        assert!(!connection_close(&HeaderValue::from_static("keep-alive")));
+        assert!(connection_close(&HeaderValue::from_static("close")));
+        assert!(!connection_has(
+            &HeaderValue::from_static("closer"),
+            "close"
+        ));
+    }
+
+    #[test]
+    fn strip_connection_headers_removes_named_tokens_and_illegal_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_static("x-custom, close"));
+        headers.insert("x-custom", HeaderValue::from_static("1"));
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        headers.insert(TE, HeaderValue::from_static("trailers"));
+
+        strip_connection_headers(&mut headers, true);
+
+        assert!(!headers.contains_key(CONNECTION));
+        assert!(!headers.contains_key("x-custom"));
+        assert!(!headers.contains_key(TRANSFER_ENCODING));
+        assert_eq!(headers.get(TE).unwrap(), "trailers");
+    }
+
+    #[test]
+    fn strip_connection_headers_rejects_non_trailers_te_on_requests() {
+        let mut headers = HeaderMap::new();
+        headers.insert(TE, HeaderValue::from_static("gzip"));
+        strip_connection_headers(&mut headers, true);
+        assert!(!headers.contains_key(TE));
+    }
+
+    #[test]
+    fn strip_connection_headers_removes_te_from_responses() {
+        let mut headers = HeaderMap::new();
+        headers.insert(TE, HeaderValue::from_static("trailers"));
+        strip_connection_headers(&mut headers, false);
+        assert!(!headers.contains_key(TE));
+    }
+
+    #[test]
+    fn content_length_accepts_matching_duplicates_and_rejects_conflicts() {
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("42"));
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("42, 42"));
+        assert_eq!(content_length_parse_all(&headers), Some(42));
+
+        let mut conflicting = HeaderMap::new();
+        conflicting.append(CONTENT_LENGTH, HeaderValue::from_static("42"));
+        conflicting.append(CONTENT_LENGTH, HeaderValue::from_static("43"));
+        assert_eq!(content_length_parse_all(&conflicting), None);
+    }
+
+    #[test]
+    fn content_length_rejects_overflow_non_digits_and_non_utf8() {
+        let mut too_large = HeaderMap::new();
+        too_large.append(
+            CONTENT_LENGTH,
+            HeaderValue::from_static("18446744073709551616"),
+        );
+        assert_eq!(content_length_parse_all(&too_large), None);
+
+        let mut non_digits = HeaderMap::new();
+        non_digits.append(CONTENT_LENGTH, HeaderValue::from_static("12x"));
+        assert_eq!(content_length_parse_all(&non_digits), None);
+
+        let mut opaque = HeaderMap::new();
+        opaque.append(
+            CONTENT_LENGTH,
+            HeaderValue::from_bytes(&[0xff]).expect("opaque header value"),
+        );
+        assert_eq!(content_length_parse_all(&opaque), None);
+
+        assert_eq!(from_digits(b""), None);
+        assert_eq!(from_digits(b"00042"), Some(42));
+    }
+
+    #[test]
+    fn payload_semantics_and_content_length_defaults() {
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::DELETE,
+            Method::CONNECT,
+            Method::OPTIONS,
+        ] {
+            assert!(!method_has_defined_payload_semantics(&method));
+        }
+        assert!(method_has_defined_payload_semantics(&Method::POST));
+
+        let mut headers = HeaderMap::new();
+        set_content_length_if_missing(&mut headers, 42);
+        set_content_length_if_missing(&mut headers, 7);
+        assert_eq!(headers.get(CONTENT_LENGTH).unwrap(), "42");
+    }
+
+    #[test]
+    fn chunked_detection_uses_the_last_encoding_and_rejects_duplicates() {
+        assert!(is_chunked_(&HeaderValue::from_static("gzip, chunked")));
+        assert!(!is_chunked_(&HeaderValue::from_static("chunked, gzip")));
+
+        let mut headers = HeaderMap::new();
+        headers.append(
+            TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked, chunked"),
+        );
+        assert!(has_duplicate_chunked_transfer_encoding(&headers));
+        assert!(transfer_encoding_is_chunked(&headers));
+
+        let mut single = HeaderMap::new();
+        single.append(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert!(!has_duplicate_chunked_transfer_encoding(&single));
+    }
+
+    #[test]
+    fn add_chunked_appends_to_the_last_encoding() {
+        let mut headers = HeaderMap::new();
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("gzip"));
+        match headers.entry(TRANSFER_ENCODING) {
+            http::header::Entry::Occupied(entry) => add_chunked(entry),
+            http::header::Entry::Vacant(_) => panic!("the entry must be occupied"),
+        }
+        assert_eq!(headers.get(TRANSFER_ENCODING).unwrap(), "gzip, chunked");
+    }
+}

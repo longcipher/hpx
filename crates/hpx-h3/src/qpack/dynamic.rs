@@ -80,8 +80,11 @@ impl<'a> DynamicTableEncoder<'a> {
     }
 
     pub(super) fn commit(&mut self, largest_ref: usize) {
+        // Hand the reference map to the table instead of cloning it: the map
+        // is per header block, and the clone dominated `Encoder::encode`
+        // allocations.
         self.table
-            .track_block(self.stream_id, self.block_refs.clone());
+            .track_block(self.stream_id, std::mem::take(&mut self.block_refs));
         self.table.register_blocked(largest_ref);
         self.commited = true;
     }
@@ -261,13 +264,11 @@ impl DynamicTable {
     }
 
     pub fn encoder(&mut self, stream_id: u64) -> DynamicTableEncoder<'_> {
-        for (idx, field) in self.fields.iter().enumerate() {
-            self.name_map
-                .insert(field.name.clone(), self.vas.index(idx).unwrap());
-            self.field_map
-                .insert(field.clone(), self.vas.index(idx).unwrap());
-        }
-
+        // `put` (decoder-side inserts) and `DynamicTableEncoder::insert`
+        // maintain `name_map`/`field_map` incrementally, and `evict` removes
+        // stale entries. Rebuilding both maps from `fields` here would clone
+        // every table entry on every header block, which dominated QPACK
+        // encoding in profiling.
         DynamicTableEncoder {
             base: self.vas.largest_ref(),
             table: self,
@@ -676,7 +677,9 @@ mod tests {
 
     fn insert_fields(table: &mut DynamicTable, fields: Vec<HeaderField>) {
         for field in fields {
-            table.insert(field).unwrap();
+            // `put` is the production path that keeps `name_map`/`field_map`
+            // in sync; direct `insert` is only for the size/eviction tests.
+            table.put(field).unwrap();
         }
     }
 
@@ -892,7 +895,7 @@ mod tests {
     fn insert_static() {
         let mut table = build_table();
         let field = HeaderField::new(":method", "Value-A");
-        table.insert(field.clone()).unwrap();
+        table.put(field.clone()).unwrap();
 
         assert_eq!(StaticTable::find_name(&field.name), Some(15));
         let mut encoder = table.encoder(STREAM_ID);
@@ -976,7 +979,7 @@ mod tests {
     fn encoder_can_evict_unreferenced() {
         let mut table = build_table();
         table.set_max_size(63).unwrap();
-        table.insert(HeaderField::new("foo", "bar")).unwrap();
+        table.put(HeaderField::new("foo", "bar")).unwrap();
 
         assert_eq!(table.fields.len(), 1);
         assert_eq!(
@@ -1052,7 +1055,7 @@ mod tests {
     #[test]
     fn encoder_insertion_with_ref_tracks_both() {
         let mut table = build_table();
-        table.insert(HeaderField::new("foo", "bar")).unwrap();
+        table.put(HeaderField::new("foo", "bar")).unwrap();
         table.track_blocks = HashMap::new();
 
         let stream_id = 42;
@@ -1075,7 +1078,7 @@ mod tests {
     #[test]
     fn encoder_ref_count_are_incremented() {
         let mut table = build_table();
-        table.insert(HeaderField::new("foo", "bar")).unwrap();
+        table.put(HeaderField::new("foo", "bar")).unwrap();
         table.track_blocks = HashMap::new();
         table.track_ref(1);
 
@@ -1101,7 +1104,7 @@ mod tests {
     fn encoder_does_not_evict_referenced() {
         let mut table = build_table();
         table.set_max_size(95).unwrap();
-        table.insert(HeaderField::new("foo", "bar")).unwrap();
+        table.put(HeaderField::new("foo", "bar")).unwrap();
 
         let stream_id = 42;
         let mut encoder = table.encoder(stream_id);

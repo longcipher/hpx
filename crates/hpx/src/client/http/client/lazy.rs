@@ -20,7 +20,6 @@ where
     }
 }
 
-// FIXME: allow() required due to `impl Trait` leaking types to this lint
 pin_project! {
     pub(crate) struct Lazy<F, R> {
         #[pin]

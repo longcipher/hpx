@@ -44,7 +44,7 @@ faster-hex = { workspace = true }
 fastrand = { workspace = true, optional = true }
 futures-util = { workspace = true }
 governor = { workspace = true }
-hotpath = { workspace = true, optional = true }
+hotpath = { workspace = true, features = ["hotpath"], optional = true }
 hpx = { workspace = true, optional = true, features = ["stream"] }
 md-5 = { workspace = true }
 parking_lot = { workspace = true, optional = true }
@@ -85,6 +85,10 @@ tokio = { workspace = true, features = [
     "net",
     "test-util",
 ] }
+
+[[example]]
+name = "engine_bench"
+required-features = ["http", "test"]
 
 [lints]
 workspace = true

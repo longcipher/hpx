@@ -16,9 +16,8 @@ env:
   # not available on CI runners.
   CARGO_BUILD_RUSTC_WRAPPER: ""
   RUSTC_WRAPPER: ""
-  # This workflow deliberately pins the workspace MSRV (stable 1.100.0) instead
-  # of rust-toolchain.toml's dated nightly: hotpath baselines need an exact
-  # stable compiler. The config's nightly-only Polonius flag is therefore off.
+  # This workflow deliberately pins the workspace MSRV (stable 1.100.1) so
+  # hotpath baselines use an exact stable compiler.
   RUSTFLAGS: ""
 
 jobs:
@@ -32,7 +31,7 @@ jobs:
       id-token: write # the upload authenticates with the job's OIDC token
     env:
       HOTPATH_BENCHMARK: hpx_hotpath_load
-      HOTPATH_USER_METADATA: runner=Linux-X64,toolchain=1.100.0,profile=release
+      HOTPATH_USER_METADATA: runner=Linux-X64,toolchain=1.100.1,profile=release
       HOTPATH_OUTPUT_FORMAT: json
       # The harness defaults to 20k requests, which its own docs call too short
       # to average out scheduling noise. 8 x 25k runs for a few seconds and
@@ -43,7 +42,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Run benchmark and upload report
         env:
@@ -51,7 +50,7 @@ jobs:
           HOTPATH_UPLOAD_RESPONSE_PATH: ${{ github.workspace }}/upload.json
           HOTPATH_OUTPUT_PATH: ${{ runner.temp }}/report.json
         run: |
-          cargo +1.100.0 run -q --release -p hpx --example hpx_hotpath_load \
+          cargo +1.100.1 run -q --release -p hpx --example hpx_hotpath_load \
             --features hotpath-alloc,hotpath-cloud,ws
           test -s "$HOTPATH_UPLOAD_RESPONSE_PATH"
 
@@ -64,7 +63,7 @@ jobs:
       contents: read
     env:
       HOTPATH_BENCHMARK: hpx_hotpath_load
-      HOTPATH_USER_METADATA: runner=Linux-X64,toolchain=1.100.0,profile=release
+      HOTPATH_USER_METADATA: runner=Linux-X64,toolchain=1.100.1,profile=release
       HOTPATH_OUTPUT_FORMAT: json
       HPX_HTTP_PER_TASK: "25000"
     steps:
@@ -74,13 +73,13 @@ jobs:
           # The pull request's head commit, not the default merge commit.
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Install MSRV toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - name: Run benchmark and write report
         env:
           HOTPATH_OUTPUT_PATH: ${{ github.workspace }}/report.json
         run: |
-          cargo +1.100.0 run -q --release -p hpx --example hpx_hotpath_load \
+          cargo +1.100.1 run -q --release -p hpx --example hpx_hotpath_load \
             --features hotpath-alloc,hotpath-cloud,ws
           test -s "$HOTPATH_OUTPUT_PATH"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

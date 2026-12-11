@@ -38,6 +38,8 @@
 ### Changed
 
 - `hpx-yawc` now declares and ships the MPL-2.0 license of its upstream fork instead of the workspace Apache-2.0.
+- `hpx::Error` now preserves the concrete transport kind (`is_io`, `is_body_write`, `is_shutdown`, `is_http2`) for core failures instead of flattening them into a request error; `is_request()` is `false` for those errors and the display text changes accordingly.
+- HTTP/1 chunked trailers carrying `Content-Length`, `Transfer-Encoding`, or `Trailer` are rejected as invalid framing instead of being surfaced to the caller.
 
 ### Fixed
 

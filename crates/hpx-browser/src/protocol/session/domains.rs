@@ -646,6 +646,13 @@ impl CdpSession {
     }
 
     /// Handle the `Accessibility` domain.
+    #[cfg_attr(
+        not(feature = "a11y"),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "the page is only mutated when the a11y feature is enabled"
+        )
+    )]
     pub(super) fn handle_accessibility_domain(
         page: &mut Page,
         req: &CdpRequest,

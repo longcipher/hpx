@@ -196,3 +196,118 @@ impl std::fmt::Display for StreamError {
 }
 
 impl std::error::Error for StreamError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local_error(code: Code) -> ConnectionError {
+        ConnectionError::Local {
+            error: LocalError::Application {
+                code,
+                reason: "done".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn connection_error_detects_h3_no_error() {
+        assert!(local_error(Code::H3_NO_ERROR).is_h3_no_error());
+        assert!(!local_error(Code::H3_INTERNAL_ERROR).is_h3_no_error());
+        assert!(!ConnectionError::Timeout.is_h3_no_error());
+        assert!(
+            ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose {
+                error_code: Code::H3_NO_ERROR.value(),
+            })
+            .is_h3_no_error()
+        );
+        assert!(
+            !ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose {
+                error_code: Code::H3_INTERNAL_ERROR.value(),
+            })
+            .is_h3_no_error()
+        );
+    }
+
+    #[test]
+    fn connection_error_display_covers_every_variant() {
+        assert!(
+            local_error(Code::H3_INTERNAL_ERROR)
+                .to_string()
+                .starts_with("Local error:")
+        );
+        assert_eq!(
+            ConnectionError::Remote(ConnectionErrorIncoming::ApplicationClose {
+                error_code: Code::H3_INTERNAL_ERROR.value(),
+            })
+            .to_string(),
+            "Remote error: ApplicationClose: H3_INTERNAL_ERROR"
+        );
+        assert_eq!(ConnectionError::Timeout.to_string(), "Timeout");
+    }
+
+    #[test]
+    fn stream_error_detects_h3_no_error() {
+        assert!(
+            StreamError::StreamError {
+                code: Code::H3_NO_ERROR,
+                reason: "done".to_string(),
+            }
+            .is_h3_no_error()
+        );
+        assert!(
+            StreamError::RemoteTerminate {
+                code: Code::H3_NO_ERROR,
+            }
+            .is_h3_no_error()
+        );
+        assert!(!StreamError::ConnectionError(ConnectionError::Timeout).is_h3_no_error());
+        assert!(StreamError::ConnectionError(local_error(Code::H3_NO_ERROR)).is_h3_no_error());
+        assert!(
+            !StreamError::HeaderTooBig {
+                actual_size: 10,
+                max_size: 5,
+            }
+            .is_h3_no_error()
+        );
+    }
+
+    #[test]
+    fn stream_error_display_covers_every_variant() {
+        assert_eq!(
+            StreamError::StreamError {
+                code: Code::H3_NO_ERROR,
+                reason: "done".to_string(),
+            }
+            .to_string(),
+            "Stream error: H3_NO_ERROR - done"
+        );
+        assert_eq!(
+            StreamError::RemoteTerminate {
+                code: Code::H3_NO_ERROR,
+            }
+            .to_string(),
+            "Remote reset: H3_NO_ERROR"
+        );
+        assert_eq!(
+            StreamError::ConnectionError(ConnectionError::Timeout).to_string(),
+            "Connection error: Timeout"
+        );
+        assert_eq!(
+            StreamError::HeaderTooBig {
+                actual_size: 10,
+                max_size: 5,
+            }
+            .to_string(),
+            "Header too big: actual size: 10, max size: 5"
+        );
+        assert_eq!(
+            StreamError::RemoteClosing.to_string(),
+            "Remote is closing the connection"
+        );
+        assert_eq!(
+            StreamError::Undefined(Box::new(std::io::Error::other("boom"))).to_string(),
+            "Undefined error: boom"
+        );
+    }
+}

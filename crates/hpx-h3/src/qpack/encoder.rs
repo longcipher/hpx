@@ -47,6 +47,12 @@ impl std::fmt::Display for EncoderError {
 
 pub struct Encoder {
     table: DynamicTable,
+    /// Scratch buffer for the field representations of one header block.
+    ///
+    /// Reused across `encode` calls; the block is assembled here first because
+    /// the header prefix (which depends on the references collected while
+    /// encoding the fields) must precede the fields on the wire.
+    block_buf: Vec<u8>,
 }
 
 impl Encoder {
@@ -79,7 +85,8 @@ impl Encoder {
     {
         let mut required_ref = 0;
         let mut mem_size = 0u64;
-        let mut block_buf = Vec::new();
+        let mut block_buf = std::mem::take(&mut self.block_buf);
+        block_buf.clear();
         let mut encoder = self.table.encoder(stream_id);
 
         for field in fields {
@@ -102,6 +109,7 @@ impl Encoder {
         block.put(block_buf.as_slice());
 
         encoder.commit(required_ref);
+        self.block_buf = block_buf;
 
         Ok((required_ref, mem_size))
     }
@@ -204,6 +212,7 @@ impl Default for Encoder {
     fn default() -> Self {
         Self {
             table: DynamicTable::new(),
+            block_buf: Vec::new(),
         }
     }
 }
@@ -211,7 +220,10 @@ impl Default for Encoder {
 #[cfg(test)]
 impl From<DynamicTable> for Encoder {
     fn from(table: DynamicTable) -> Encoder {
-        Encoder { table }
+        Encoder {
+            table,
+            block_buf: Vec::new(),
+        }
     }
 }
 
@@ -640,6 +652,7 @@ mod tests {
 
         let mut encoder = Encoder {
             table: build_table(),
+            block_buf: Vec::new(),
         };
 
         let mut cur = Cursor::new(&buf);

@@ -115,4 +115,45 @@ mod tests {
 
         assert_eq!(len, DecodedLength::CHUNKED);
     }
+
+    #[test]
+    fn checked_new_accepts_the_maximum_and_rejects_larger() {
+        assert_eq!(
+            DecodedLength::checked_new(MAX_LEN).unwrap().danger_len(),
+            MAX_LEN
+        );
+        assert!(matches!(
+            DecodedLength::checked_new(MAX_LEN + 1),
+            Err(Parse::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn from_option_maps_unknown_and_overflowing_lengths() {
+        assert_eq!(DecodedLength::from(None), DecodedLength::CHUNKED);
+        assert_eq!(DecodedLength::from(Some(u64::MAX)), DecodedLength::CHUNKED);
+        assert_eq!(DecodedLength::from(Some(0)), DecodedLength::ZERO);
+        assert_eq!(DecodedLength::from(Some(5)).danger_len(), 5);
+    }
+
+    #[test]
+    fn accessors_and_display_cover_sentinels() {
+        assert_eq!(DecodedLength::CHUNKED.into_opt(), None);
+        assert_eq!(DecodedLength::CLOSE_DELIMITED.into_opt(), None);
+        assert_eq!(DecodedLength::new(5).into_opt(), Some(5));
+        assert!(DecodedLength::new(5).is_exact());
+        assert!(!DecodedLength::CHUNKED.is_exact());
+
+        assert_eq!(
+            DecodedLength::new(5).to_string(),
+            "content-length (5 bytes)"
+        );
+        assert_eq!(DecodedLength::ZERO.to_string(), "empty");
+        assert_eq!(DecodedLength::CHUNKED.to_string(), "chunked encoding");
+        assert_eq!(
+            DecodedLength::CLOSE_DELIMITED.to_string(),
+            "close-delimited"
+        );
+        assert_eq!(format!("{:?}", DecodedLength::CHUNKED), "CHUNKED");
+    }
 }

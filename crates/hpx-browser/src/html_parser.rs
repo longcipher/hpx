@@ -1,7 +1,27 @@
+use std::sync::{Arc, LazyLock};
+
 use blitz_dom::{BaseDocument, DocumentConfig, StyleThreading};
 use blitz_html::{HtmlDocument, HtmlProvider};
+use parley::{FontContext, fontique::Blob};
 
 use crate::dom::Dom;
+
+/// Process-wide font collection reused by every parsed document.
+///
+/// `DocumentConfig::default()` leaves `font_ctx` empty, so `blitz-dom`
+/// constructs a fresh `FontContext` for every document. That constructor
+/// discovers the system fonts, which measured at ~66 ms per `parse_html`
+/// call and dominated parsing even for a 67-byte document. The collection
+/// is built once here (including the bullet font `blitz-dom` normally
+/// registers) and cloned per document; `Collection` is not shared, so a
+/// document's font registrations stay local to its clone.
+static FONT_CONTEXT: LazyLock<FontContext> = LazyLock::new(|| {
+    let mut font_ctx = FontContext::default();
+    font_ctx
+        .collection
+        .register_fonts(Blob::new(Arc::new(blitz_dom::BULLET_FONT) as _), None);
+    font_ctx
+});
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
 pub fn parse_html(html: &str) -> Dom {
@@ -12,7 +32,8 @@ pub fn parse_html(html: &str) -> Dom {
     let config = DocumentConfig {
         style_threading: StyleThreading::Sequential,
         base_url: Some("http://localhost".to_string()),
-        html_parser_provider: Some(std::sync::Arc::new(HtmlProvider)),
+        html_parser_provider: Some(Arc::new(HtmlProvider)),
+        font_ctx: Some(FONT_CONTEXT.clone()),
         ..Default::default()
     };
     let html_doc = HtmlDocument::from_html(html, config);
@@ -120,5 +141,26 @@ mod tests {
         dom.append_child(p, text);
 
         assert_eq!(dom.children(div).len(), 2);
+    }
+
+    /// The process-wide font collection is initialized lazily and cloned per
+    /// document; concurrent parses must neither race the initialization nor
+    /// share per-document font registrations.
+    #[test]
+    fn parse_html_is_safe_across_threads() {
+        let html = "<html><body><p>Hello</p></body></html>";
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..8 {
+                        let dom = parse_html(html);
+                        let document = dom.child_elements(dom.document())[0];
+                        let body = find_child_by_tag(&dom, document, "body");
+                        let paragraph = find_child_by_tag(&dom, body, "p");
+                        assert_eq!(dom.text_content(paragraph), "Hello");
+                    }
+                });
+            }
+        });
     }
 }

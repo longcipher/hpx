@@ -355,4 +355,78 @@ mod tests {
             "expected X25519MLKEM768 in display, got: {s}"
         );
     }
+
+    #[test]
+    fn diff_reports_every_changed_fingerprint_field() {
+        let base = make_test_fp("133");
+
+        let mut named = base.clone();
+        named.name = "firefox";
+        assert!(matches!(
+            diff_fingerprints(&base, &named).as_slice(),
+            [FingerprintDiff::NameChanged { .. }]
+        ));
+
+        let mut changed = base.clone();
+        changed.tls.cipher_suites = vec![CipherSuite::Tls13Aes128GcmSha256];
+        changed.tls.signature_algorithms = vec![SignatureAlgorithm::EcdsaSecp256r1Sha256];
+        changed.tls.permute_extensions = true;
+        changed.tls.pre_shared_key = true;
+        changed.tls.alps_use_new_codepoint = true;
+        changed.http2.initial_window_size = 1;
+        changed.http2.max_concurrent_streams = Some(1);
+        changed.http2.enable_push = Some(true);
+        changed.headers = vec![("x-test", "1")];
+
+        let diffs = diff_fingerprints(&base, &changed);
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::CipherSuitesChanged { .. }))
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::SignatureAlgorithmsChanged { .. }))
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::PermuteExtensionsChanged { .. }))
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::PreSharedKeyChanged { .. }))
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::AlpsNewCodepointChanged { .. }))
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::H2InitialWindowSizeChanged { .. }))
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::H2MaxConcurrentStreamsChanged { .. }))
+        );
+        assert!(
+            diffs
+                .iter()
+                .any(|d| matches!(d, FingerprintDiff::H2EnablePushChanged { .. }))
+        );
+        assert!(matches!(
+            diffs.last(),
+            Some(FingerprintDiff::HeadersChanged)
+        ));
+
+        // Every display arm must produce a non-empty line for reports.
+        for diff in &diffs {
+            assert!(!diff.to_string().is_empty());
+        }
+    }
 }

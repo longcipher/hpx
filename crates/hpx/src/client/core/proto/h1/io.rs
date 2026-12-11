@@ -53,6 +53,18 @@ where
     }
 }
 
+/// Whether the read buffer must be grown before the next read.
+///
+/// `next` is the adaptive read-size target, not a hard requirement: reading a
+/// little less still amortizes the syscall. Growing only near-empty keeps a
+/// buffer that is shared with the previous response's header/body slices
+/// usable for many more responses instead of abandoning it on the first read
+/// where slightly less than `next` bytes are free.
+#[inline]
+fn should_grow_read_buf(free: usize, next: usize) -> bool {
+    free < (next / 2).max(1)
+}
+
 impl<T, B> Buffered<T, B>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -237,7 +249,12 @@ where
     pub(crate) fn poll_read_from_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         self.read_blocked = false;
         let next = self.read_buf_strategy.next();
-        if self.read_buf_remaining_mut() < next {
+        // `next` is a read-size target, not a hard requirement: reading a
+        // little less still amortizes the syscall. Only grow when the free
+        // space is down to half the target, so a buffer shared with the
+        // previous response's header/body slices is not abandoned while it
+        // still has thousands of usable bytes left.
+        if should_grow_read_buf(self.read_buf_remaining_mut(), next) {
             self.read_buf.reserve(next);
         }
 
@@ -313,9 +330,8 @@ where
                     let len = self.write_buf.chunks_vectored(&mut iovs);
                     ready!(Pin::new(&mut self.io).poll_write_vectored(cx, &iovs[..len]))?
                 };
-                // TODO(eliza): we have to do this manually because
-                // `poll_write_buf` doesn't exist in Tokio 0.3 yet...when
-                // `poll_write_buf` comes back, the manual advance will need to leave!
+                // Tokio has no `poll_write_buf` equivalent, so advance the
+                // buffer after each vectored write manually.
                 self.write_buf.advance(n);
                 debug!("flushed {} bytes", n);
                 if self.write_buf.remaining() == 0 {
@@ -364,12 +380,11 @@ where
 // The `B` is a `Buf`, we never project a pin to it
 impl<T: Unpin, B> Unpin for Buffered<T, B> {}
 
-// TODO: This trait is old... at least rename to PollBytes or something...
-pub(crate) trait MemRead {
+pub(crate) trait PollBytes {
     fn read_mem(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<io::Result<Bytes>>;
 }
 
-impl<T, B> MemRead for Buffered<T, B>
+impl<T, B> PollBytes for Buffered<T, B>
 where
     T: AsyncRead + AsyncWrite + Unpin,
     B: Buf,
@@ -726,6 +741,23 @@ mod tests {
             buffered.read_buf,
             b"HTTP/1.1 200 OK\r\nServer: crate::core:\r\n"[..]
         );
+    }
+
+    #[test]
+    fn read_buf_reuses_free_space_up_to_half_the_target() {
+        assert!(
+            !should_grow_read_buf(7900, 8192),
+            "7.9 KiB of free space must be usable"
+        );
+        assert!(!should_grow_read_buf(4096, 8192));
+        assert!(should_grow_read_buf(4095, 8192));
+        assert!(should_grow_read_buf(0, 8192));
+    }
+
+    #[test]
+    fn read_buf_grows_for_a_single_byte_target() {
+        assert!(should_grow_read_buf(0, 1));
+        assert!(!should_grow_read_buf(1, 1));
     }
 
     #[test]

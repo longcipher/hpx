@@ -23,7 +23,6 @@ impl ReasonPhrase {
 
     /// Converts a static byte slice to a reason phrase.
     pub const fn from_static(reason: &'static [u8]) -> Self {
-        // TODO: this can be made const once MSRV is >= 1.57.0
         assert!(
             find_invalid_byte(reason).is_none(),
             "invalid byte in static reason phrase"
@@ -217,5 +216,11 @@ mod tests {
     #[test]
     fn cr_invalid_err() {
         assert!(ReasonPhrase::try_from(CR_PHRASE).is_err());
+    }
+
+    #[test]
+    fn from_static_is_usable_in_const_context() {
+        const PHRASE: ReasonPhrase = ReasonPhrase::from_static(b"OK");
+        assert_eq!(PHRASE.as_bytes(), b"OK");
     }
 }
