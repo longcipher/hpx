@@ -27,7 +27,7 @@ impl ProfileArg {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Clone, Debug, Parser)]
 #[command(
     name = "hpxless",
     about = "CDP-compatible browser server for Puppeteer/Playwright"

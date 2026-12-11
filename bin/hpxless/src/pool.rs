@@ -14,6 +14,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
@@ -67,16 +68,37 @@ struct WorkerSlot {
     /// on this cumulative count, matching the CLI wording.
     served: Arc<AtomicUsize>,
     started: Instant,
+    /// Cached RSS sample; `ps` is sampled at most every [`RSS_SAMPLE_INTERVAL`].
+    rss_mb: Option<u64>,
+    last_rss_sample: Option<Instant>,
 }
 
+impl Drop for WorkerSlot {
+    fn drop(&mut self) {
+        // A slot can be dropped outside WorkerPool::drop (for example from a
+        // replacement channel when the pool is shutting down). Always reap the
+        // worker process so a detached slot cannot leak a child.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Minimum interval between RSS samples for one worker.
+const RSS_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+
 struct RetiredWorker {
-    child: Child,
+    slot: WorkerSlot,
     deadline: Instant,
 }
 
 struct WorkerPool {
     slots: Vec<WorkerSlot>,
     retired: Vec<RetiredWorker>,
+    /// In-flight background replacements, keyed by slot index.
+    replacements: Vec<(usize, Receiver<Result<WorkerSlot, String>>)>,
+    /// Set when the pool is dropped; replacement threads must not orphan a
+    /// freshly spawned worker.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     next_port: u16,
     exe: PathBuf,
     policy: WorkerPolicy,
@@ -103,64 +125,131 @@ impl WorkerPool {
         Ok(Self {
             slots,
             retired: Vec::new(),
+            replacements: Vec::new(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             next_port: cli.port + 1 + workers,
             exe,
             policy: WorkerPolicy::from_cli(cli),
         })
     }
 
-    fn metrics(&self, index: usize) -> SlotMetrics {
-        let slot = &self.slots[index];
+    fn metrics(&mut self, index: usize) -> SlotMetrics {
+        let slot = &mut self.slots[index];
+        if self.policy.max_rss_mb.is_some() {
+            let now = Instant::now();
+            let should_sample = slot
+                .last_rss_sample
+                .is_none_or(|last| now.duration_since(last) >= RSS_SAMPLE_INTERVAL);
+            if should_sample {
+                slot.rss_mb = resident_rss_mb(slot.child.id());
+                slot.last_rss_sample = Some(now);
+            }
+        }
         SlotMetrics {
             connections: slot.served.load(Ordering::Relaxed),
             age: slot.started.elapsed(),
-            rss_mb: self
-                .policy
-                .max_rss_mb
-                .and_then(|_| resident_rss_mb(slot.child.id())),
+            rss_mb: self.policy.max_rss_mb.and(slot.rss_mb),
         }
     }
 
-    fn recycle_if_needed(&mut self, cli: &Cli, index: usize) -> bool {
+    /// Start a replacement worker without blocking the accept loop.
+    ///
+    /// The old worker keeps serving until the background thread has spawned
+    /// and health-checked the replacement; [`Self::poll_replacements`] then
+    /// swaps it in and retires the old process.
+    fn recycle_if_needed(&mut self, cli: &Cli, index: usize) {
+        if self.replacements.iter().any(|(i, _)| *i == index) {
+            return;
+        }
         let metrics = self.metrics(index);
         if !self.policy.should_recycle(&metrics) {
-            return false;
+            return;
         }
         let replacement_port = self.next_port;
-        if replacement_port == u16::MAX {
+        if replacement_port == u16::MAX || replacement_port == 0 {
             tracing::warn!("worker recycle skipped: no port available");
-            return false;
+            return;
         }
-        let replacement = match spawn_slot(&self.exe, cli, replacement_port) {
-            Ok(slot) => slot,
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    port = replacement_port,
-                    "worker replacement failed; keeping the old worker"
-                );
-                return false;
-            }
-        };
         self.next_port = replacement_port + 1;
 
-        let old = std::mem::replace(&mut self.slots[index], replacement);
-        tracing::info!(
-            old_port = old.addr.port(),
-            new_port = replacement_port,
-            connections = metrics.connections,
-            age_secs = metrics.age.as_secs(),
-            rss_mb = metrics.rss_mb,
-            "recycled CDP worker"
-        );
-        self.retired.push(RetiredWorker {
-            child: old.child,
-            deadline: Instant::now() + self.policy.drain_timeout,
-        });
-        true
+        let exe = self.exe.clone();
+        let cli = cli.clone();
+        let stopping = Arc::clone(&self.stopping);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name(format!("hpxless-recycle-{index}"))
+            .spawn(move || {
+                if stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = spawn_slot(&exe, &cli, replacement_port).map_err(|e| e.to_string());
+                if stopping.load(Ordering::Acquire) {
+                    if let Ok(mut slot) = result {
+                        let _ = slot.child.kill();
+                        let _ = slot.child.wait();
+                    }
+                    return;
+                }
+                let _ = tx.send(result);
+            });
+        match spawn {
+            Ok(_) => {
+                self.replacements.push((index, rx));
+                tracing::info!(
+                    port = replacement_port,
+                    connections = metrics.connections,
+                    age_secs = metrics.age.as_secs(),
+                    "starting background CDP worker replacement"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to start worker replacement thread");
+            }
+        }
+    }
+
+    /// Apply any replacements that finished since the last poll.
+    fn poll_replacements(&mut self) {
+        let mut index = 0;
+        while index < self.replacements.len() {
+            let slot_index = self.replacements[index].0;
+            match self.replacements[index].1.try_recv() {
+                Ok(Ok(replacement)) => {
+                    let metrics = self.metrics(slot_index);
+                    let new_port = replacement.addr.port();
+                    let old = std::mem::replace(&mut self.slots[slot_index], replacement);
+                    tracing::info!(
+                        old_port = old.addr.port(),
+                        new_port,
+                        connections = metrics.connections,
+                        age_secs = metrics.age.as_secs(),
+                        rss_mb = metrics.rss_mb,
+                        "recycled CDP worker"
+                    );
+                    self.retired.push(RetiredWorker {
+                        slot: old,
+                        deadline: Instant::now() + self.policy.drain_timeout,
+                    });
+                    self.replacements.remove(index);
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        error,
+                        slot = slot_index,
+                        "worker replacement failed; keeping the old worker"
+                    );
+                    self.replacements.remove(index);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => index += 1,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.replacements.remove(index);
+                }
+            }
+        }
     }
 
     fn pick(&mut self, cli: &Cli, next: &AtomicUsize, pinned: bool) -> Option<SlotHandle> {
+        self.poll_replacements();
         let count = self.slots.len();
         for _ in 0..count {
             let index = if pinned {
@@ -168,7 +257,7 @@ impl WorkerPool {
             } else {
                 next.fetch_add(1, Ordering::Relaxed) % count
             };
-            let _ = self.recycle_if_needed(cli, index);
+            self.recycle_if_needed(cli, index);
             let slot = &self.slots[index];
             let connections = slot.served.load(Ordering::Relaxed);
             if self
@@ -186,17 +275,17 @@ impl WorkerPool {
     fn reap_retired(&mut self) {
         let now = Instant::now();
         self.retired.retain_mut(|worker| {
-            let exited = worker.child.try_wait().ok().flatten().is_some();
+            let exited = worker.slot.child.try_wait().ok().flatten().is_some();
             if exited {
                 return false;
             }
             if now >= worker.deadline {
                 tracing::info!(
-                    pid = worker.child.id(),
+                    pid = worker.slot.child.id(),
                     "retired CDP worker drain deadline elapsed; killing it"
                 );
-                let _ = worker.child.kill();
-                let _ = worker.child.wait();
+                let _ = worker.slot.child.kill();
+                let _ = worker.slot.child.wait();
                 return false;
             }
             true
@@ -206,13 +295,14 @@ impl WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
         for slot in &mut self.slots {
             let _ = slot.child.kill();
             let _ = slot.child.wait();
         }
         for worker in &mut self.retired {
-            let _ = worker.child.kill();
-            let _ = worker.child.wait();
+            let _ = worker.slot.child.kill();
+            let _ = worker.slot.child.wait();
         }
     }
 }
@@ -232,6 +322,8 @@ fn spawn_slot(exe: &std::path::Path, cli: &Cli, port: u16) -> eyre::Result<Worke
         child,
         served: Arc::new(AtomicUsize::new(0)),
         started: Instant::now(),
+        rss_mb: None,
+        last_rss_sample: None,
     })
 }
 
@@ -468,6 +560,8 @@ mod extra_tests {
             child,
             served: Arc::new(AtomicUsize::new(served)),
             started: Instant::now(),
+            rss_mb: None,
+            last_rss_sample: None,
         }
     }
 
@@ -604,6 +698,8 @@ mod extra_tests {
         };
         let mut pool = WorkerPool {
             slots: vec![fake_slot(10001, 0), fake_slot(10002, 0)],
+            replacements: Vec::new(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retired: Vec::new(),
             next_port: 10003,
             exe: PathBuf::new(),
@@ -620,6 +716,8 @@ mod extra_tests {
         // Pinned picks always target slot 0 and respect its own cap.
         let mut pinned_pool = WorkerPool {
             slots: vec![fake_slot(10011, 0), fake_slot(10012, 0)],
+            replacements: Vec::new(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retired: Vec::new(),
             next_port: 10013,
             exe: PathBuf::new(),
@@ -646,13 +744,15 @@ mod extra_tests {
     fn retired_workers_are_reaped() {
         let mut pool = WorkerPool {
             slots: Vec::new(),
+            replacements: Vec::new(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retired: vec![
                 RetiredWorker {
-                    child: Command::new("sleep").arg("30").spawn().expect("child"),
+                    slot: fake_slot(10020, 0),
                     deadline: Instant::now() - Duration::from_secs(1),
                 },
                 RetiredWorker {
-                    child: Command::new("sleep").arg("30").spawn().expect("child"),
+                    slot: fake_slot(10021, 0),
                     deadline: Instant::now() + Duration::from_secs(30),
                 },
             ],
@@ -676,22 +776,28 @@ mod extra_tests {
 
         let mut pool = WorkerPool {
             slots: vec![fake_slot(10031, 1)],
+            replacements: Vec::new(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retired: Vec::new(),
             next_port: u16::MAX,
             exe: PathBuf::new(),
             policy: WorkerPolicy::from_cli(&cli),
         };
-        assert!(!pool.recycle_if_needed(&cli, 0));
+        pool.recycle_if_needed(&cli, 0);
+        assert!(pool.replacements.is_empty());
         assert!(pool.retired.is_empty());
 
         let mut pool = WorkerPool {
             slots: vec![fake_slot(10032, 1)],
+            replacements: Vec::new(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retired: Vec::new(),
             next_port: 10033,
             exe: PathBuf::from("/nonexistent/hpxless"),
             policy,
         };
-        assert!(!pool.recycle_if_needed(&cli, 0));
+        pool.recycle_if_needed(&cli, 0);
+        assert_eq!(pool.replacements.len(), 1);
         assert!(pool.retired.is_empty());
 
         let metrics = pool.metrics(0);
@@ -703,8 +809,10 @@ mod extra_tests {
     #[test]
     fn metrics_collect_rss_when_the_policy_enables_it() {
         let cli = cli(&["--worker-max-rss", "1024"]);
-        let pool = WorkerPool {
+        let mut pool = WorkerPool {
             slots: vec![fake_slot(10041, 4)],
+            replacements: Vec::new(),
+            stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retired: Vec::new(),
             next_port: 10042,
             exe: PathBuf::new(),

@@ -144,10 +144,9 @@ fn main() -> eyre::Result<()> {
             server.shutdown();
             // Give in-flight sessions a bounded window to complete before we drop.
             let drain = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                // Yield so the server thread can observe the shutdown flag and
-                // finish draining; there is no explicit "all sessions closed"
-                // signal yet, so we rely on the bounded timeout.
-                tokio::task::yield_now().await;
+                while server.active_connections() > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
             })
             .await;
             if drain.is_err() {
