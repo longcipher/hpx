@@ -260,6 +260,7 @@ impl EngineBuilder {
             active_tasks: Mutex::new(StdHashMap::new()),
             scheduler_running: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
             concurrency: Arc::new(Semaphore::new(config.max_concurrent_downloads.max(1))),
             global_limiter: config.global_speed_limit.map(SpeedLimiter::depleted),
             persistence,
@@ -397,6 +398,9 @@ struct EngineInner {
     /// [`TaskGuard`] from re-triggering the scheduler (and spawning new work)
     /// while the engine is tearing down.
     shutting_down: AtomicBool,
+    /// Ensures `shutdown()` runs exactly once, whether it is triggered
+    /// explicitly or by `Drop`.
+    shutdown_started: AtomicBool,
     concurrency: Arc<Semaphore>,
     global_limiter: Option<SpeedLimiter>,
     persistence: Arc<PersistenceHandle>,
@@ -1288,9 +1292,41 @@ impl DownloadEngine {
     }
 }
 
+impl DownloadEngine {
+    /// Flush all download state and stop the engine.
+    ///
+    /// Prefer this over dropping the engine: it waits for persistence to
+    /// finish without blocking the caller's async runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the blocking shutdown task cannot be joined.
+    pub async fn shutdown(self) -> Result<(), DownloadError> {
+        let inner = Arc::clone(&self.inner);
+        if !inner.shutdown_started.swap(true, Ordering::AcqRel) {
+            tokio::task::spawn_blocking(move || inner.shutdown())
+                .await
+                .map_err(|error| DownloadError::TaskJoin(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for DownloadEngine {
     fn drop(&mut self) {
-        self.inner.shutdown();
+        // `shutdown()` performs synchronous persistence and joins the storage
+        // worker. Never run that on a caller's async worker; move it to a
+        // dedicated thread. Callers that need a completion guarantee should
+        // await `DownloadEngine::shutdown()` instead.
+        let inner = Arc::clone(&self.inner);
+        if inner.shutdown_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || inner.shutdown());
+        } else {
+            inner.shutdown();
+        }
     }
 }
 
