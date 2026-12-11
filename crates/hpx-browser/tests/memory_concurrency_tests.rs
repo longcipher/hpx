@@ -46,6 +46,15 @@
     unfulfilled_lint_expectations
 )]
 use hpx_browser::{page::Page, resource_loader::ResourceType};
+use tokio::sync::{Mutex, MutexGuard};
+
+/// RSS is process-wide, so tests that sample it must not overlap with each
+/// other or with other allocation-heavy tests in this binary.
+static TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
+async fn serialize_tests() -> MutexGuard<'static, ()> {
+    TEST_LOCK.lock().await
+}
 
 /// Current resident set size of this process.
 ///
@@ -101,6 +110,7 @@ fn current_rss_bytes() -> u64 {
 
 #[tokio::test]
 async fn create_and_drop_100_pages_no_leak() {
+    let _guard = serialize_tests().await;
     let rss_before = current_rss_bytes();
 
     for i in 0..100 {
@@ -126,6 +136,7 @@ async fn create_and_drop_100_pages_no_leak() {
 #[cfg(feature = "v8")]
 #[tokio::test]
 async fn reload_html_reuses_v8_runtime() {
+    let _guard = serialize_tests().await;
     let mut page = Page::from_html("<html><body>first</body></html>", false)
         .await
         .unwrap();
@@ -141,6 +152,7 @@ async fn reload_html_reuses_v8_runtime() {
 #[cfg(feature = "v8")]
 #[tokio::test]
 async fn reload_html_100_times_no_leak() {
+    let _guard = serialize_tests().await;
     let mut page = Page::from_html("<html><body>init</body></html>", false)
         .await
         .unwrap();
@@ -175,6 +187,7 @@ async fn reload_html_100_times_no_leak() {
 
 #[tokio::test]
 async fn ten_concurrent_pages() {
+    let _guard = serialize_tests().await;
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -203,6 +216,7 @@ async fn ten_concurrent_pages() {
 /// Run with: `cargo test -p hpx-browser --test memory_concurrency_tests -- memory_benchmark --nocapture`
 #[tokio::test]
 async fn memory_benchmark() {
+    let _guard = serialize_tests().await;
     let html = include_str!("../benches/test_page.html");
     let rss_before = current_rss_bytes();
 
@@ -232,6 +246,7 @@ async fn memory_benchmark() {
 
 #[tokio::test]
 async fn block_types_persist_across_reload() {
+    let _guard = serialize_tests().await;
     let mut page = Page::from_html("<html><body></body></html>", false)
         .await
         .unwrap();
