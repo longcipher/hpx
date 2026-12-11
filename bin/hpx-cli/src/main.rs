@@ -81,13 +81,8 @@ fn main() -> eyre::Result<()> {
     }
 
     // Reject globally-declared flags that are parsed but not yet wired into
-    // any code path, so users are not silently misled by --help.
-    if cli.follow {
-        eyre::bail!("--follow/-L is not yet implemented");
-    }
-    if cli.redirects.is_some() {
-        eyre::bail!("--redirects is not yet implemented");
-    }
+    // any code path, so users are not silently misled by --help. These flags
+    // are hidden from `--help` for the same reason.
     if cli.obey_robots {
         eyre::bail!("--obey-robots is not yet implemented");
     }
@@ -139,9 +134,7 @@ fn main() -> eyre::Result<()> {
             quiet,
             block,
         }) => {
-            if !block.is_empty() {
-                eyre::bail!("--block is not yet implemented");
-            }
+            let block_types = browser::parse_block_types(&block)?;
             let config = browser::FetchConfig {
                 url,
                 dump,
@@ -153,6 +146,7 @@ fn main() -> eyre::Result<()> {
                 output,
                 quiet,
                 allow_private_network: cli.allow_private_network,
+                block_types,
             };
             return runtime.block_on(browser::handle_fetch(config));
         }
@@ -182,6 +176,7 @@ fn main() -> eyre::Result<()> {
             workers,
             allow_file_access,
             storage_dir,
+            command_timeout,
             quiet,
         }) => {
             if allow_file_access {
@@ -196,6 +191,8 @@ fn main() -> eyre::Result<()> {
                 stealth,
                 workers,
                 quiet,
+                allow_private_network: cli.allow_private_network,
+                command_timeout: std::time::Duration::from_secs(command_timeout),
             };
             return runtime.block_on(browser::handle_serve(config));
         }
@@ -373,6 +370,8 @@ async fn handle_dl_command(
             }
         }
     }
+
+    engine.shutdown().await?;
 
     Ok(())
 }

@@ -44,6 +44,18 @@ pub(crate) async fn execute(cli: &Cli) -> Result<()> {
 fn configure_client(cli: &Cli) -> Result<Client> {
     let mut client_builder = Client::builder();
 
+    // Redirects
+    if let Some(max) = cli.redirects {
+        client_builder = client_builder.redirect(hpx::redirect::Policy::limited(max));
+    } else if cli.follow {
+        client_builder = client_builder.redirect(hpx::redirect::Policy::limited(10));
+    }
+
+    // Retries
+    if cli.retry > 0 {
+        client_builder = client_builder.max_retries_per_request(cli.retry);
+    }
+
     // Proxy
     if let Some(ref proxy_url) = cli.proxy {
         // The hpx error can carry the raw URI (credentials included) in its

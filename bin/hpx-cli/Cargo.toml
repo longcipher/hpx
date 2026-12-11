@@ -30,7 +30,7 @@ hpx = { workspace = true, features = [
     "form",
     "multipart",
 ] }
-hpx-browser = { workspace = true, features = ["cdp"] }
+hpx-browser = { workspace = true, features = ["cdp", "v8"] }
 hpx-dl = { workspace = true }
 hpx-emulation = { workspace = true, features = ["http3"] }
 hpx-yawc = { workspace = true, features = ["proxy"] }

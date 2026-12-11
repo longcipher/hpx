@@ -1,11 +1,12 @@
 use std::{
+    collections::HashSet,
     io::Write,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 use eyre::Context;
-use hpx_browser::page::Page;
+use hpx_browser::{page::Page, resource_loader::ResourceType};
 use tokio::sync::Semaphore;
 
 use crate::cli::DumpFormat;
@@ -21,6 +22,7 @@ pub(crate) struct FetchConfig {
     pub output: Option<PathBuf>,
     pub quiet: bool,
     pub allow_private_network: bool,
+    pub block_types: HashSet<ResourceType>,
 }
 
 pub(crate) struct ScrapeConfig {
@@ -39,6 +41,22 @@ pub(crate) struct ServeConfig {
     pub stealth: bool,
     pub workers: u16,
     pub quiet: bool,
+    pub allow_private_network: bool,
+    pub command_timeout: std::time::Duration,
+}
+
+/// Parse `--block` resource names into the browser resource filter.
+pub(crate) fn parse_block_types(values: &[String]) -> eyre::Result<HashSet<ResourceType>> {
+    let mut types = HashSet::new();
+    for value in values {
+        let Some(resource_type) = ResourceType::from_name(value) else {
+            eyre::bail!(
+                "unknown resource type '{value}' (expected one of: stylesheet, script, image, font, media)"
+            );
+        };
+        types.insert(resource_type);
+    }
+    Ok(types)
 }
 
 pub(crate) async fn handle_fetch(config: FetchConfig) -> eyre::Result<()> {
@@ -53,6 +71,7 @@ pub(crate) async fn handle_fetch(config: FetchConfig) -> eyre::Result<()> {
         output,
         quiet,
         allow_private_network,
+        block_types,
     } = config;
 
     if !quiet {
@@ -86,15 +105,17 @@ pub(crate) async fn handle_fetch(config: FetchConfig) -> eyre::Result<()> {
         return Ok(());
     }
 
-    // --selector/--eval require v8 feature, which is not enabled in this build.
-    if selector.is_some() {
-        eyre::bail!("--selector requires v8 feature, which is not enabled in this build");
+    match wait_until.as_str() {
+        // `Page::navigate` already runs subresources and scripts and waits for
+        // the load event; `domcontentloaded` is earlier in the same path.
+        "load" | "domcontentloaded" => {}
+        "networkidle" | "networkidle0" | "networkidle2" => eyre::bail!(
+            "--wait-until '{wait_until}' is not implemented; use --wait and --selector instead"
+        ),
+        other => eyre::bail!(
+            "unsupported --wait-until value '{other}' (expected load or domcontentloaded)"
+        ),
     }
-    if eval.is_some() {
-        eyre::bail!("--eval requires v8 feature, which is not enabled in this build");
-    }
-    // ponytail: wait_until is not yet wired to Page::navigate. Ignored.
-    let _ = wait_until;
 
     // Page is !Send, so spawn a dedicated std::thread with its own runtime.
     let url_clone = url.clone();
@@ -115,42 +136,62 @@ pub(crate) async fn handle_fetch(config: FetchConfig) -> eyre::Result<()> {
         let result = rt.block_on(async move {
             let mut page = Page::new();
             page.set_allow_private_network(allow_private_network);
+            page.set_subresource_block_types(block_types);
             page.navigate(&url_clone)
                 .await
                 .wrap_err("navigation failed")?;
 
             if wait > 0 {
                 tokio::time::sleep(Duration::from_secs(wait)).await;
+                // Timers and promise callbacks scheduled by page scripts only
+                // run while the JS event loop is polled; a plain sleep would
+                // leave all of that work pending.
+                page.pump_javascript().await;
             }
 
-            let content = match dump {
-                DumpFormat::Html => page.content().to_string(),
-                DumpFormat::Text => page
-                    .text_content()
-                    .await
-                    .wrap_err("text extraction failed")?,
-                DumpFormat::Links => {
-                    let html = page.content();
-                    let links = extract_links(html);
-                    format_links_tsv(&links)
+            if let Some(selector) = selector {
+                let deadline = Instant::now() + Duration::from_secs(timeout);
+                while !page.has_element(&selector) {
+                    if Instant::now() >= deadline {
+                        return Err(eyre::eyre!(
+                            "selector '{selector}' did not appear within {timeout}s"
+                        ));
+                    }
+                    page.pump_javascript().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                DumpFormat::Assets => {
-                    let html = page.content();
-                    let assets = extract_assets(html);
-                    format_assets_ndjson(&assets)
-                }
-                DumpFormat::Markdown => {
-                    // ponytail: markdown conversion pending Task 4.4
-                    return Err(eyre::eyre!("--dump markdown is not yet implemented"));
-                }
-                DumpFormat::Cookies => {
-                    // ponytail: cookie extraction pending storage integration
-                    return Err(eyre::eyre!("--dump cookies is not yet implemented"));
-                }
-                DumpFormat::Original => {
-                    return Err(eyre::eyre!(
-                        "internal error: Original format handled above"
-                    ));
+            }
+
+            let content = if let Some(expression) = eval {
+                page.evaluate(&expression)
+                    .wrap_err("evaluating --eval expression")?
+            } else {
+                match dump {
+                    DumpFormat::Html => page.content().to_string(),
+                    DumpFormat::Text => page
+                        .text_content()
+                        .await
+                        .wrap_err("text extraction failed")?,
+                    DumpFormat::Links => {
+                        let html = page.content();
+                        let links = extract_links(html);
+                        format_links_tsv(&links)
+                    }
+                    DumpFormat::Assets => {
+                        let html = page.content();
+                        let assets = extract_assets(html);
+                        format_assets_ndjson(&assets)
+                    }
+                    DumpFormat::Markdown => page.to_markdown(),
+                    DumpFormat::Cookies => {
+                        let cookies = page.all_cookies().await;
+                        serde_json::to_string_pretty(&cookies)?
+                    }
+                    DumpFormat::Original => {
+                        return Err(eyre::eyre!(
+                            "internal error: Original format handled above"
+                        ));
+                    }
                 }
             };
 
@@ -341,10 +382,13 @@ async fn scrape_single_url(
                 .wrap_err("text extraction failed")
                 .ok();
 
-            let eval_result = if let Some(ref expr) = eval_owned {
-                page.evaluate(expr).ok()
+            let (eval_result, eval_error) = if let Some(ref expr) = eval_owned {
+                match page.evaluate(expr) {
+                    Ok(value) => (Some(value), None),
+                    Err(error) => (None, Some(error.to_string())),
+                }
             } else {
-                None
+                (None, None)
             };
 
             Ok::<_, eyre::Report>(ScrapeResult {
@@ -354,7 +398,7 @@ async fn scrape_single_url(
                 text,
                 eval: eval_result,
                 time_ms: t0.elapsed().as_millis() as u64,
-                error: None,
+                error: eval_error,
             })
         });
 
@@ -389,14 +433,23 @@ pub(crate) async fn handle_serve(config: ServeConfig) -> eyre::Result<()> {
         stealth,
         workers,
         quiet,
+        allow_private_network,
+        command_timeout,
     } = config;
 
     let html = "<html><body></body></html>";
+    let bind_host: std::net::IpAddr = host
+        .parse()
+        .wrap_err_with(|| format!("invalid --host address: {host}"))?;
 
-    if !host.parse::<std::net::IpAddr>()?.is_loopback() {
+    if !bind_host.is_loopback() {
         eprintln!(
             "WARNING: CDP WebSocket bound to {host}:{port} — accessible to external networks. Full browser control is exposed."
         );
+    }
+
+    if workers == 0 {
+        eyre::bail!("--workers must be at least 1");
     }
 
     // Overflow check: port + workers must not exceed u16 range.
@@ -405,9 +458,21 @@ pub(crate) async fn handle_serve(config: ServeConfig) -> eyre::Result<()> {
         eyre::bail!("port {port} + workers {workers} exceeds u16 range (max 65535)");
     }
 
-    if workers <= 1 {
-        let server = hpx_browser::protocol::server::CdpServer::start(html, port, stealth, None)
-            .map_err(|e| eyre::eyre!("failed to start CDP server: {}", e))?;
+    let options = hpx_browser::protocol::ServerOptions {
+        allow_private_network,
+        command_timeout,
+        ..Default::default()
+    };
+    let limits = hpx_browser::protocol::ServerLimits {
+        bind_host,
+        ..Default::default()
+    };
+
+    if workers == 1 {
+        let server = hpx_browser::protocol::server::CdpServer::start_with_options_and_limits(
+            html, port, stealth, None, options, limits,
+        )
+        .map_err(|e| eyre::eyre!("failed to start CDP server: {}", e))?;
 
         if !quiet {
             println!("hpx serve v{}", env!("CARGO_PKG_VERSION"));
@@ -417,12 +482,21 @@ pub(crate) async fn handle_serve(config: ServeConfig) -> eyre::Result<()> {
         tokio::signal::ctrl_c().await?;
         drop(server);
     } else {
-        // ponytail: TCP load balancer not yet implemented; each worker has its own port. Add when round-robin routing is needed.
+        // Each worker listens on its own port. A round-robin parent proxy is
+        // provided by the dedicated `hpxless --workers N` binary; `hpx serve`
+        // keeps the in-process workers separate so CDP clients can pick one.
         let mut servers = Vec::with_capacity(workers as usize);
         for i in 0..workers {
             let p = port + i;
-            let server = hpx_browser::protocol::server::CdpServer::start(html, p, stealth, None)
-                .map_err(|e| eyre::eyre!("failed to start CDP server on port {}: {}", p, e))?;
+            let server = hpx_browser::protocol::server::CdpServer::start_with_options_and_limits(
+                html,
+                p,
+                stealth,
+                None,
+                options.clone(),
+                limits.clone(),
+            )
+            .map_err(|e| eyre::eyre!("failed to start CDP server on port {}: {}", p, e))?;
             if !quiet {
                 println!(
                     "hpx serve v{} — worker {} CDP WebSocket URL: {}",

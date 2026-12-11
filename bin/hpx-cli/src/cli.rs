@@ -82,7 +82,7 @@ pub(crate) enum Commands {
         /// Timeout in seconds.
         #[arg(long, default_value_t = 30)]
         timeout: u64,
-        /// Wait until load event condition.
+        /// Wait until load condition (`load` or `domcontentloaded`).
         #[arg(long, default_value = "load")]
         wait_until: String,
         /// Evaluate JavaScript expression.
@@ -132,11 +132,14 @@ pub(crate) enum Commands {
         /// Number of worker processes.
         #[arg(long, default_value_t = 1)]
         workers: u16,
+        /// Per-CDP-command timeout in seconds.
+        #[arg(long, default_value_t = 30)]
+        command_timeout: u64,
         /// Allow file:// URL access.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         allow_file_access: bool,
         /// Cookie storage directory.
-        #[arg(long)]
+        #[arg(long, hide = true)]
         storage_dir: Option<std::path::PathBuf>,
         /// Suppress log output.
         #[arg(long)]
@@ -354,7 +357,7 @@ pub(crate) struct Cli {
     pub help: bool,
 
     /// Respect robots.txt rules when fetching.
-    #[arg(long, global = true, env = "HPX_OBEY_ROBOTS")]
+    #[arg(long, global = true, env = "HPX_OBEY_ROBOTS", hide = true)]
     pub obey_robots: bool,
 
     /// Allow requests to private/internal IP addresses (disabled by default for security).
@@ -362,11 +365,11 @@ pub(crate) struct Cli {
     pub allow_private_network: bool,
 
     /// Raw flags to pass to V8 engine.
-    #[arg(long, global = true, env = "HPX_V8_FLAGS")]
+    #[arg(long, global = true, env = "HPX_V8_FLAGS", hide = true)]
     pub v8_flags: Option<String>,
 
     /// Directory for persistent browser storage (cookies, etc.).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide = true)]
     pub storage_dir: Option<std::path::PathBuf>,
 
     /// Override timezone for the process.
