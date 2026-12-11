@@ -1,5 +1,10 @@
 # hpx Concurrency Refactor — Performance-First Design
 
+> **Historical design record.** The `WsClient`/`run_ready_loop_internal` code
+> this document analyzes no longer exists: the WebSocket transport moved to
+> `crates/yawc`, and the current `hpx` client only performs the HTTP upgrade.
+> Keep this document for the reasoning, not as a map of the current tree.
+>
 > Replace correctness bugs and unnecessary contention with a **single-owner WebSocket state machine**, zero-spawn request paths, RAII subscriptions, and targeted lock optimizations. This design does **not** mandate an external actor framework; it favors a minimal, single-task model (proven in the reference implementation) with typed commands and explicit lifecycle events.
 
 ---

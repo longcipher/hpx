@@ -2,13 +2,14 @@
 
 > Repositioning hpx-transport from a "duplicate wrapper of hpx" to a "specialized toolkit for building Exchange SDKs"
 
-**Status: historical design record.**
+**Status: historical design record (superseded).**
 
-The `hpx-transport` crate this document describes was removed from the
-workspace (its WebSocket client and server live in `crates/yawc`, its HTTP
-functionality in `crates/hpx`). The file paths and command lines below refer to
-that crate and therefore do not apply to the current tree; they are kept as the
-design rationale behind the current architecture.
+This document describes an earlier `hpx-transport` that wrapped `hpx`. That
+crate was removed, then reintroduced with a different scope: the current
+`crates/hpx-transport` is a transport-agnostic exchange-governance layer
+(quota pools, dynamic auth, order-book resync) with no sockets, TLS or JSON.
+The file paths and command lines below refer to the removed wrapper and do not
+apply to the current tree; they are kept as design rationale only.
 
 ## 1. Background and Issues
 

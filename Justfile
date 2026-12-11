@@ -345,7 +345,7 @@ publish: check-publish-features
   echo "Publishing workspace crates v$VERSION..."
   echo ""
   # Dependency order: hpx-yawc, hpx-h3, hpx-http2 → hpx → {hpx-browser, hpx-dl, hpx-emulation, hpx-streams, hpx-transport} → {hpxless, hpx-cli}
-  CRATES="hpx-yawc hpx-h3 hpx-http2 hpx hpx-browser hpx-dl hpx-emulation hpx-streams hpx-transport hpxless hpx-cli"
+  CRATES="hpx-yawc hpx-h3 hpx-http2 hpx hpx-browser hpx-dl hpx-emulation hpx-streams hpx-transport hpx-mcp hpxless hpx-cli"
   for crate in $CRATES; do
   	# Check if already published at this version
   	if cargo search "$crate" --limit 1 2>/dev/null | grep -q "^$crate = \"$VERSION\""; then

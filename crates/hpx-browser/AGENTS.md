@@ -8,6 +8,11 @@ Additive rules for the browser engine. The workspace `AGENTS.md` in the reposito
 - Browser fingerprint profiles come from `hpx-emulation`. Never hard-code JA3/JA4 or TLS profile values in call sites here.
 - The generated profile modules under `src/emulation` may use glob imports; every other module must name its imports.
 
+## Layout
+
+- `protocol/session.rs` owns per-connection CDP state and dispatches commands by domain; each domain's command table lives in `protocol/session/domains.rs`.
+- `page.rs` owns the `Page` struct and its network/CSP core; navigation, JavaScript, content extraction, rendering, interaction and subresource loading live under `page/`.
+
 ## Event loops and async
 
 - Every wait is bounded and observes shutdown. A spawned task enters the caller's span for the whole closure, not only as the parent of a debug child.
