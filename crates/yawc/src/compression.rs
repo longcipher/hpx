@@ -362,7 +362,8 @@ impl Deflate {
         let output = &mut self.output;
         let compressor = &mut self.compress;
 
-        let dst = chunk(output);
+        let start = chunk(output);
+        let dst = &mut output[start..];
 
         let before_out = compressor.total_out();
         let before_in = compressor.total_in();
@@ -372,10 +373,7 @@ impl Deflate {
 
         let written = (compressor.total_out() - before_out) as usize;
         let consumed = (compressor.total_in() - before_in) as usize;
-
-        // SAFETY: `written` counts bytes flate2 just stored into the spare
-        // capacity exposed by `chunk`, so `len + written <= capacity`.
-        unsafe { output.advance_mut(written) };
+        output.truncate(start + written);
 
         match status {
             Ok(Status::Ok) => Ok(consumed),
@@ -392,7 +390,8 @@ impl Deflate {
         let compressor = &mut self.compress;
 
         loop {
-            let dst = chunk(output);
+            let start = chunk(output);
+            let dst = &mut output[start..];
             let before_out = compressor.total_out();
 
             let status = compressor
@@ -400,9 +399,7 @@ impl Deflate {
                 .map_err(deflate_error)?;
 
             let written = (compressor.total_out() - before_out) as usize;
-            // SAFETY: `written` counts bytes flate2 just stored into the spare
-            // capacity exposed by `chunk`, so `len + written <= capacity`.
-            unsafe { output.advance_mut(written) };
+            output.truncate(start + written);
 
             // FlushCompress::Sync writes the end of the stream, indicating the stream is finished
             if output.ends_with(&[0x0, 0x0, 0xff, 0xff]) {
@@ -447,24 +444,18 @@ fn inflate_error(err: DecompressError) -> io::Error {
     )
 }
 
-/// Returns a mutable slice to the next available chunk of memory in the BytesMut buffer.
+/// Reserves a 1024-byte zero-initialized chunk and returns its start offset.
 ///
-/// This function ensures that there's always at least 1024 bytes available in the returning byte slice.
-fn chunk(output: &mut BytesMut) -> &mut [u8] {
-    // always ensure there's 1024 bytes available
-    if output.capacity() - output.len() < 1024 {
+/// The chunk is exposed as a real `&mut [u8]`, so no uninitialized reference is
+/// ever constructed. Callers truncate back to `start + written` after flate2
+/// reports how many bytes it produced.
+fn chunk(output: &mut BytesMut) -> usize {
+    let start = output.len();
+    if output.capacity() - start < 1024 {
         output.reserve(1024);
     }
-
-    let spare = output.spare_capacity_mut();
-    // SAFETY: `spare` covers `output`'s uninitialized spare capacity, and
-    // `MaybeUninit<u8>` is layout-compatible with `u8`, so the pointer cast is
-    // sound. The slice is handed to flate2 purely as a write-only destination:
-    // flate2 overwrites the first `written` bytes (measured via `total_out`
-    // deltas at each call site) before anything is read, and every caller
-    // advances the buffer by exactly `written` via `advance_mut`, so
-    // uninitialized bytes are never observed. No zero-fill is needed.
-    unsafe { &mut *(spare as *mut [std::mem::MaybeUninit<u8>] as *mut [u8]) }
+    output.resize(start + 1024, 0);
+    start
 }
 
 /// A decompressor for handling WebSocket payload decompression.
@@ -727,7 +718,8 @@ impl Inflate {
         let max_output = self.max_output;
 
         while !input.is_empty() {
-            let dst = chunk(output);
+            let start = chunk(output);
+            let dst = &mut output[start..];
 
             let before_out = decompressor.total_out();
             let before_in = decompressor.total_in();
@@ -736,10 +728,7 @@ impl Inflate {
 
             let read = (decompressor.total_out() - before_out) as usize;
             let consumed = (decompressor.total_in() - before_in) as usize;
-
-            // SAFETY: `read` counts bytes flate2 just stored into the spare
-            // capacity exposed by `chunk`, so `len + read <= capacity`.
-            unsafe { output.advance_mut(read) };
+            output.truncate(start + read);
 
             input = &input[consumed..];
 
@@ -785,7 +774,8 @@ impl Inflate {
         let output = &mut self.output;
         let decompressor = &mut self.decompress;
 
-        let dst = chunk(output);
+        let start = chunk(output);
+        let dst = &mut output[start..];
         let before_out = decompressor.total_out();
 
         decompressor
@@ -793,12 +783,11 @@ impl Inflate {
             .map_err(inflate_error)?;
 
         let written = (decompressor.total_out() - before_out) as usize;
-        // SAFETY: `written` counts bytes flate2 just stored into the spare
-        // capacity exposed by `chunk`, so `len + written <= capacity`.
-        unsafe { output.advance_mut(written) };
+        output.truncate(start + written);
 
         loop {
-            let dst = chunk(output);
+            let start = chunk(output);
+            let dst = &mut output[start..];
 
             let before_out = decompressor.total_out();
             decompressor
@@ -806,15 +795,12 @@ impl Inflate {
                 .map_err(inflate_error)?;
 
             if before_out == decompressor.total_out() {
+                output.truncate(start);
                 break Ok(output.split().freeze());
             }
 
             let written = (decompressor.total_out() - before_out) as usize;
-            // SAFETY: `written` counts bytes flate2 just stored into the spare
-            // capacity exposed by `chunk`, so `len + written <= capacity`.
-            unsafe {
-                output.advance_mut(written);
-            }
+            output.truncate(start + written);
         }
     }
 }
