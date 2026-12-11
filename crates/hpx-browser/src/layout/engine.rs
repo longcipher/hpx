@@ -47,12 +47,12 @@ impl LayoutEngine {
             return DOMRect::default();
         };
         let layout = node.final_layout();
-        let (abs_x, abs_y) = self.absolute_position(inner, node_id.to_blitz());
+        let (abs_x, abs_y) = Self::absolute_position(inner, node_id.to_blitz());
         DOMRect::new(
-            abs_x as f64,
-            abs_y as f64,
-            layout.size.width as f64,
-            layout.size.height as f64,
+            f64::from(abs_x),
+            f64::from(abs_y),
+            f64::from(layout.size.width),
+            f64::from(layout.size.height),
         )
     }
 
@@ -69,29 +69,25 @@ impl LayoutEngine {
 
     pub fn get_offset_width(&mut self, dom: &mut Dom, node_id: NodeId) -> f64 {
         self.ensure_computed(dom);
-        self.node_size(dom, node_id).0
+        Self::node_size(dom, node_id).0
     }
 
     pub fn get_offset_height(&mut self, dom: &mut Dom, node_id: NodeId) -> f64 {
         self.ensure_computed(dom);
-        self.node_size(dom, node_id).1
+        Self::node_size(dom, node_id).1
     }
 
     pub fn get_offset_top(&mut self, dom: &mut Dom, node_id: NodeId) -> f64 {
         self.ensure_computed(dom);
-        self.node_position(dom, node_id).1
+        Self::node_position(dom, node_id).1
     }
 
     pub fn get_offset_left(&mut self, dom: &mut Dom, node_id: NodeId) -> f64 {
         self.ensure_computed(dom);
-        self.node_position(dom, node_id).0
+        Self::node_position(dom, node_id).0
     }
 
-    fn absolute_position(
-        &self,
-        inner: &blitz_dom::BaseDocument,
-        node_id: BlitzNodeId,
-    ) -> (f32, f32) {
+    fn absolute_position(inner: &blitz_dom::BaseDocument, node_id: BlitzNodeId) -> (f32, f32) {
         let mut x = 0.0f32;
         let mut y = 0.0f32;
         let mut current_id = node_id;
@@ -107,22 +103,22 @@ impl LayoutEngine {
         (x, y)
     }
 
-    fn node_size(&self, dom: &Dom, node_id: NodeId) -> (f64, f64) {
+    fn node_size(dom: &Dom, node_id: NodeId) -> (f64, f64) {
         let inner = dom.inner();
         let Some(node) = inner.get_node(node_id.to_blitz()) else {
             return (0.0, 0.0);
         };
         let layout = node.final_layout();
-        (layout.size.width as f64, layout.size.height as f64)
+        (f64::from(layout.size.width), f64::from(layout.size.height))
     }
 
-    fn node_position(&self, dom: &Dom, node_id: NodeId) -> (f64, f64) {
+    fn node_position(dom: &Dom, node_id: NodeId) -> (f64, f64) {
         let inner = dom.inner();
         let Some(node) = inner.get_node(node_id.to_blitz()) else {
             return (0.0, 0.0);
         };
         let layout = node.final_layout();
-        (layout.location.x as f64, layout.location.y as f64)
+        (f64::from(layout.location.x), f64::from(layout.location.y))
     }
 }
 
@@ -180,26 +176,6 @@ mod tests {
         assert!(!engine.dirty);
         engine.mark_dirty();
         assert!(engine.dirty);
-    }
-
-    fn find_child_by_tag(dom: &Dom, parent: NodeId, tag: &str) -> Option<NodeId> {
-        dom.child_elements(parent).into_iter().find(|&id| {
-            dom.get(id)
-                .and_then(|n| n.as_element().cloned())
-                .is_some_and(|e| e.name.local == tag)
-        })
-    }
-
-    fn find_child_by_class(dom: &Dom, parent: NodeId, class_part: &str) -> Option<NodeId> {
-        dom.child_elements(parent).into_iter().find(|&id| {
-            dom.get(id)
-                .and_then(|n| n.as_element().cloned())
-                .is_some_and(|e| {
-                    e.attrs
-                        .iter()
-                        .any(|a| a.name.local == "class" && a.value.contains(class_part))
-                })
-        })
     }
 
     #[test]

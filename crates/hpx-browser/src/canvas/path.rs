@@ -1,5 +1,11 @@
 //! Path2D command queue that converts to `skia_safe::Path`.
 
+#![expect(
+    clippy::suboptimal_flops,
+    clippy::while_float,
+    reason = "path geometry mirrors the Canvas 2D reference implementation"
+)]
+
 use skia_safe::{Path as SkPath, PathBuilder as SkPathBuilder, Rect as SkRect};
 
 /// Accumulated path commands, convertible to a Skia path.
@@ -167,19 +173,19 @@ fn append_arc(
 
     let start_deg = start.to_degrees();
     let mut sweep = end - start;
-    if !ccw {
-        while sweep < 0.0 {
-            sweep += tau;
-        }
-        if sweep > tau {
-            sweep = tau;
-        }
-    } else {
+    if ccw {
         while sweep > 0.0 {
             sweep -= tau;
         }
         if sweep < -tau {
             sweep = -tau;
+        }
+    } else {
+        while sweep < 0.0 {
+            sweep += tau;
+        }
+        if sweep > tau {
+            sweep = tau;
         }
     }
     let sweep_deg = sweep.to_degrees();
@@ -205,19 +211,19 @@ fn append_ellipse(
     let half_pi = std::f32::consts::FRAC_PI_2;
 
     let mut sweep = end - start;
-    if !ccw {
-        while sweep < 0.0 {
-            sweep += tau;
-        }
-        if sweep > tau {
-            sweep = tau;
-        }
-    } else {
+    if ccw {
         while sweep > 0.0 {
             sweep -= tau;
         }
         if sweep < -tau {
             sweep = -tau;
+        }
+    } else {
+        while sweep < 0.0 {
+            sweep += tau;
+        }
+        if sweep > tau {
+            sweep = tau;
         }
     }
 

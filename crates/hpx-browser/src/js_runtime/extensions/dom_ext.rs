@@ -1,3 +1,8 @@
+#![expect(
+    clippy::needless_pass_by_ref_mut,
+    reason = "V8 op2 callback signatures require mutable state handles"
+)]
+
 use deno_core::{OpState, op2};
 
 use crate::{
@@ -114,8 +119,7 @@ pub(crate) fn op_dom_get_parent(state: &mut OpState, node_id: f64) -> f64 {
         .dom
         .get(id)
         .and_then(|n| n.parent)
-        .map(|p| p.to_f64())
-        .unwrap_or(-1.0)
+        .map_or(-1.0, |p| p.to_f64())
 }
 
 #[op2]
@@ -149,8 +153,7 @@ pub(crate) fn op_dom_get_first_child(state: &mut OpState, node_id: f64) -> f64 {
         .dom
         .get(NodeId::from_f64(node_id))
         .and_then(|n| n.first_child)
-        .map(|id| id.to_f64())
-        .unwrap_or(-1.0)
+        .map_or(-1.0, |id| id.to_f64())
 }
 
 #[op2(fast)]
@@ -160,8 +163,7 @@ pub(crate) fn op_dom_get_last_child(state: &mut OpState, node_id: f64) -> f64 {
         .dom
         .get(NodeId::from_f64(node_id))
         .and_then(|n| n.last_child)
-        .map(|id| id.to_f64())
-        .unwrap_or(-1.0)
+        .map_or(-1.0, |id| id.to_f64())
 }
 
 #[op2(fast)]
@@ -171,8 +173,7 @@ pub(crate) fn op_dom_get_next_sibling(state: &mut OpState, node_id: f64) -> f64 
         .dom
         .get(NodeId::from_f64(node_id))
         .and_then(|n| n.next_sibling)
-        .map(|id| id.to_f64())
-        .unwrap_or(-1.0)
+        .map_or(-1.0, |id| id.to_f64())
 }
 
 #[op2(fast)]
@@ -182,8 +183,7 @@ pub(crate) fn op_dom_get_prev_sibling(state: &mut OpState, node_id: f64) -> f64 
         .dom
         .get(NodeId::from_f64(node_id))
         .and_then(|n| n.prev_sibling)
-        .map(|id| id.to_f64())
-        .unwrap_or(-1.0)
+        .map_or(-1.0, |id| id.to_f64())
 }
 
 // --- Query ops ---
@@ -191,11 +191,7 @@ pub(crate) fn op_dom_get_prev_sibling(state: &mut OpState, node_id: f64) -> f64 
 #[op2(fast)]
 pub(crate) fn op_dom_get_element_by_id(state: &mut OpState, #[string] id: &str) -> f64 {
     let state = state.borrow::<DomState>();
-    state
-        .dom
-        .get_element_by_id(id)
-        .map(|n| n.to_f64())
-        .unwrap_or(-1.0)
+    state.dom.get_element_by_id(id).map_or(-1.0, |n| n.to_f64())
 }
 
 #[op2]
@@ -366,18 +362,16 @@ pub(crate) fn op_dom_get_base_url(state: &mut OpState) -> String {
     state
         .base_url
         .as_ref()
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| "about:blank".to_string())
+        .map_or_else(|| "about:blank".to_string(), |u| u.to_string())
 }
 
 // --- Storage ops ---
 
 fn storage_bucket(state: &DomState, area: &str) -> String {
-    let origin = state
-        .base_url
-        .as_ref()
-        .map(|url| url.origin().ascii_serialization())
-        .unwrap_or_else(|| "null".to_string());
+    let origin = state.base_url.as_ref().map_or_else(
+        || "null".to_string(),
+        |url| url.origin().ascii_serialization(),
+    );
     format!("{origin}|{area}")
 }
 
@@ -438,8 +432,7 @@ pub(crate) fn op_dom_storage_keys(state: &mut OpState, #[string] area: String) -
     state
         .storage
         .get(&bucket)
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|map| map.keys().cloned().collect())
 }
 
 deno_core::extension!(

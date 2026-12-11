@@ -2,6 +2,12 @@
 //!
 //! Renders an oscillator → DynamicsCompressor → destination pipeline.
 
+#![expect(
+    clippy::float_cmp,
+    clippy::suboptimal_flops,
+    reason = "DSP formulas mirror the Web Audio reference implementation and compare configuration fields exactly"
+)]
+
 /// Audio fingerprint result.
 #[derive(Debug, Clone)]
 pub struct AudioFingerprint {
@@ -225,9 +231,7 @@ impl DynamicsCompressorKernel {
         self.compressor_gain = 1.0;
         self.metering_gain = 1.0;
         for buf in &mut self.pre_delay_buffers {
-            for s in &mut *buf {
-                *s = 0.0;
-            }
+            buf.fill(0.0);
         }
         self.pre_delay_read_index = 0;
         self.pre_delay_write_index = DEFAULT_PRE_DELAY_FRAMES;
@@ -242,9 +246,7 @@ impl DynamicsCompressorKernel {
         if self.last_pre_delay_frames != pre_delay_frames {
             self.last_pre_delay_frames = pre_delay_frames;
             for buf in &mut self.pre_delay_buffers {
-                for s in &mut *buf {
-                    *s = 0.0;
-                }
+                buf.fill(0.0);
             }
             self.pre_delay_read_index = 0;
             self.pre_delay_write_index = pre_delay_frames;
@@ -401,8 +403,7 @@ impl DynamicsCompressorKernel {
             let mut compression_diff_db =
                 linear_to_decibels(self.compressor_gain / scaled_desired_gain);
 
-            let envelope_rate;
-            if is_releasing {
+            let envelope_rate = if is_releasing {
                 self.max_attack_compression_diff_db = -1.0;
 
                 if compression_diff_db.is_nan() {
@@ -423,7 +424,7 @@ impl DynamicsCompressorKernel {
                 let release_frames_adaptive = ka + kb * x + kc * x2 + kd * x3 + ke * x4;
 
                 let db_per_frame = K_SPACING_DB / release_frames_adaptive;
-                envelope_rate = decibels_to_linear(db_per_frame);
+                decibels_to_linear(db_per_frame)
             } else {
                 if compression_diff_db.is_nan() {
                     compression_diff_db = 1.0;
@@ -441,8 +442,8 @@ impl DynamicsCompressorKernel {
                 let eff_atten_diff_db = self.max_attack_compression_diff_db.max(0.5);
 
                 let x = 0.25 / eff_atten_diff_db;
-                envelope_rate = 1.0 - x.powf(1.0 / attack_frames);
-            }
+                1.0 - x.powf(1.0 / attack_frames)
+            };
 
             let mut pre_delay_read_index = self.pre_delay_read_index;
             let mut pre_delay_write_index = self.pre_delay_write_index;

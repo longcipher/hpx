@@ -46,10 +46,10 @@ impl ParsedFont {
                 "bold" | "bolder" => parsed.weight = 700,
                 "lighter" => parsed.weight = 300,
                 _ => {
-                    if let Ok(w) = lower.parse::<u16>() {
-                        if (100..=900).contains(&w) {
-                            parsed.weight = w;
-                        }
+                    if let Ok(w) = lower.parse::<u16>()
+                        && (100..=900).contains(&w)
+                    {
+                        parsed.weight = w;
                     }
                 }
             }

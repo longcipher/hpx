@@ -203,7 +203,7 @@ pub(crate) fn apple_m3_webgl1_surface() -> WebGL1Surface {
 pub(crate) fn apple_m3_params() -> Vec<(u32, serde_json::Value)> {
     use serde_json::json;
     let mut params = common_params_desktop();
-    for (pname, value) in params.iter_mut() {
+    for (pname, value) in &mut params {
         match *pname {
             0x0D3A => *value = json!([16384, 16384]),
             0x846D => *value = json!([1.0, 511.0]),

@@ -14,20 +14,18 @@ fn dom_to_markdown(dom: &Dom, node_id: NodeId, depth: usize) -> String {
     };
 
     match &node.data {
-        NodeData::Text(text) => return text.clone(),
+        NodeData::Text(text) => text.clone(),
         NodeData::Comment(_)
         | NodeData::DocumentType { .. }
-        | NodeData::ProcessingInstruction { .. } => {
-            return String::new();
-        }
+        | NodeData::ProcessingInstruction { .. } => String::new(),
         NodeData::Document | NodeData::DocumentFragment | NodeData::ShadowRoot { .. } => {
-            return children_md(dom, node_id, depth);
+            children_md(dom, node_id, depth)
         }
         NodeData::Element(el) => {
             let tag = el.name.local.as_str();
             let children = children_md(dom, node_id, depth);
 
-            return match tag {
+            match tag {
                 "h1" => format!("# {}\n\n", children.trim()),
                 "h2" => format!("## {}\n\n", children.trim()),
                 "h3" => format!("### {}\n\n", children.trim()),
@@ -45,8 +43,7 @@ fn dom_to_markdown(dom: &Dom, node_id: NodeId, depth: usize) -> String {
                         .attrs
                         .iter()
                         .find(|a| a.name.local == "href")
-                        .map(|a| a.value.as_str())
-                        .unwrap_or("");
+                        .map_or("", |a| a.value.as_str());
                     format!("[{}]({})", children.trim(), href)
                 }
                 "img" => {
@@ -54,14 +51,12 @@ fn dom_to_markdown(dom: &Dom, node_id: NodeId, depth: usize) -> String {
                         .attrs
                         .iter()
                         .find(|a| a.name.local == "src")
-                        .map(|a| a.value.as_str())
-                        .unwrap_or("");
+                        .map_or("", |a| a.value.as_str());
                     let alt = el
                         .attrs
                         .iter()
                         .find(|a| a.name.local == "alt")
-                        .map(|a| a.value.as_str())
-                        .unwrap_or("");
+                        .map_or("", |a| a.value.as_str());
                     format!("![{}]({})", alt, src)
                 }
                 "ul" => list_md(dom, node_id, false, depth),
@@ -83,7 +78,7 @@ fn dom_to_markdown(dom: &Dom, node_id: NodeId, depth: usize) -> String {
                 "table" => table_md(dom, node_id),
                 "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" => children, /* handled by table_md */
                 _ => children,
-            };
+            }
         }
     }
 }
@@ -103,9 +98,8 @@ fn extract_text(dom: &Dom, node_id: NodeId) -> String {
         Some(n) => n,
         None => return String::new(),
     };
-    match &node.data {
-        NodeData::Text(t) => return t.clone(),
-        _ => {}
+    if let NodeData::Text(t) = &node.data {
+        return t.clone();
     }
     let mut out = String::new();
     let mut current = node.first_child;
@@ -121,20 +115,19 @@ fn list_md(dom: &Dom, list_id: NodeId, ordered: bool, depth: usize) -> String {
     let mut idx: usize = 1;
     let mut current = dom.get(list_id).and_then(|n| n.first_child);
     while let Some(id) = current {
-        if let Some(node) = dom.get(id) {
-            if let NodeData::Element(el) = &node.data {
-                if el.name.local == "li" {
-                    let content = children_md(dom, id, depth + 1);
-                    let prefix = if ordered {
-                        format!("{}. ", idx)
-                    } else {
-                        "- ".to_string()
-                    };
-                    out.push_str(&format!("{}{}\n", prefix, content.trim()));
-                    if ordered {
-                        idx += 1;
-                    }
-                }
+        if let Some(node) = dom.get(id)
+            && let NodeData::Element(el) = &node.data
+            && el.name.local == "li"
+        {
+            let content = children_md(dom, id, depth + 1);
+            let prefix = if ordered {
+                format!("{}. ", idx)
+            } else {
+                "- ".to_string()
+            };
+            out.push_str(&format!("{}{}\n", prefix, content.trim()));
+            if ordered {
+                idx += 1;
             }
         }
         current = dom.get(id).and_then(|n| n.next_sibling);
@@ -174,23 +167,22 @@ fn collect_table_rows(dom: &Dom, node_id: NodeId, rows: &mut Vec<Vec<String>>) {
         Some(n) => n,
         None => return,
     };
-    if let NodeData::Element(el) = &node.data {
-        if el.name.local == "tr" {
-            let mut cells = Vec::new();
-            let mut child = node.first_child;
-            while let Some(id) = child {
-                if let Some(cnode) = dom.get(id) {
-                    if let NodeData::Element(cel) = &cnode.data {
-                        if cel.name.local == "td" || cel.name.local == "th" {
-                            cells.push(extract_text(dom, id).trim().to_string());
-                        }
-                    }
-                }
-                child = cnode_next(dom, id);
+    if let NodeData::Element(el) = &node.data
+        && el.name.local == "tr"
+    {
+        let mut cells = Vec::new();
+        let mut child = node.first_child;
+        while let Some(id) = child {
+            if let Some(cnode) = dom.get(id)
+                && let NodeData::Element(cel) = &cnode.data
+                && (cel.name.local == "td" || cel.name.local == "th")
+            {
+                cells.push(extract_text(dom, id).trim().to_string());
             }
-            rows.push(cells);
-            return;
+            child = cnode_next(dom, id);
         }
+        rows.push(cells);
+        return;
     }
     // recurse into children
     let mut child = node.first_child;

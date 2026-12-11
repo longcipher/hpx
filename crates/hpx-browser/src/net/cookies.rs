@@ -415,8 +415,7 @@ fn is_public_suffix(domain: &str) -> bool {
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Parse cookie `Expires=` HTTP-date into a unix timestamp.
@@ -430,12 +429,12 @@ fn parse_http_date(s: &str) -> Option<u64> {
         "%a %b %e %H:%M:%S %Y",
     ];
     for f in FORMATS {
-        if let Ok(dt) = jiff::civil::DateTime::strptime(f, s) {
-            if let Ok(zoned) = dt.to_zoned_datetime(jiff::tz::TimeZone::UTC) {
-                let secs = zoned.timestamp().as_second();
-                if secs >= 0 {
-                    return Some(secs as u64);
-                }
+        if let Ok(dt) = jiff::civil::DateTime::strptime(f, s)
+            && let Ok(zoned) = dt.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        {
+            let secs = zoned.timestamp().as_second();
+            if secs >= 0 {
+                return Some(secs as u64);
             }
         }
     }
@@ -468,10 +467,10 @@ fn parse_set_cookie(header: &str, request_domain: &str, default_path: &str) -> O
 
     for attr in parts {
         let attr = attr.trim();
-        let (attr_name, attr_value) = attr
-            .split_once('=')
-            .map(|(n, v)| (n.trim().to_lowercase(), Some(v.trim())))
-            .unwrap_or_else(|| (attr.to_lowercase(), None));
+        let (attr_name, attr_value) = attr.split_once('=').map_or_else(
+            || (attr.to_lowercase(), None),
+            |(n, v)| (n.trim().to_lowercase(), Some(v.trim())),
+        );
 
         match attr_name.as_str() {
             "path" => {
@@ -511,10 +510,8 @@ fn parse_set_cookie(header: &str, request_domain: &str, default_path: &str) -> O
             }
             "secure" => secure = true,
             "httponly" => http_only = true,
-            "samesite" => {
-                if attr_value.is_some_and(|value| value.eq_ignore_ascii_case("none")) {
-                    same_site_none = true;
-                }
+            "samesite" if attr_value.is_some_and(|value| value.eq_ignore_ascii_case("none")) => {
+                same_site_none = true;
             }
             _ => {}
         }

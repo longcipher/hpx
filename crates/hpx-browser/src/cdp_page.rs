@@ -189,10 +189,10 @@ impl CdpPage {
                         None => break,
                     }
 
-                    if let Some(since) = idle_since {
-                        if since.elapsed() >= idle_threshold {
-                            break;
-                        }
+                    if let Some(since) = idle_since
+                        && since.elapsed() >= idle_threshold
+                    {
+                        break;
                     }
                 }
             }

@@ -1,5 +1,10 @@
 //! CPU-based Canvas 2D rendering context backed by Skia via `skia-safe`.
 
+#![expect(
+    clippy::suboptimal_flops,
+    reason = "color-matrix math mirrors the Canvas 2D specification"
+)]
+
 #[expect(
     deprecated,
     reason = "skia-safe gradient shader API is deprecated but still functional"
@@ -26,19 +31,19 @@ pub struct Color {
 }
 
 impl Color {
-    pub const BLACK: Color = Color {
+    pub const BLACK: Self = Self {
         r: 0,
         g: 0,
         b: 0,
         a: 255,
     };
-    pub const WHITE: Color = Color {
+    pub const WHITE: Self = Self {
         r: 255,
         g: 255,
         b: 255,
         a: 255,
     };
-    pub const TRANSPARENT: Color = Color {
+    pub const TRANSPARENT: Self = Self {
         r: 0,
         g: 0,
         b: 0,
@@ -50,16 +55,16 @@ impl Color {
     }
 
     pub fn red(self) -> f32 {
-        self.r as f32 / 255.0
+        f32::from(self.r) / 255.0
     }
     pub fn green(self) -> f32 {
-        self.g as f32 / 255.0
+        f32::from(self.g) / 255.0
     }
     pub fn blue(self) -> f32 {
-        self.b as f32 / 255.0
+        f32::from(self.b) / 255.0
     }
     pub fn alpha(self) -> f32 {
-        self.a as f32 / 255.0
+        f32::from(self.a) / 255.0
     }
 
     fn to_color4f(self) -> Color4f {
@@ -101,7 +106,7 @@ impl Gradient {
     )]
     fn to_shader(&self) -> Option<skia_safe::Shader> {
         match self {
-            Gradient::Linear {
+            Self::Linear {
                 x0,
                 y0,
                 x1,
@@ -121,7 +126,7 @@ impl Gradient {
                     None,
                 )
             }
-            Gradient::Radial {
+            Self::Radial {
                 x0,
                 y0,
                 r0,
@@ -146,7 +151,7 @@ impl Gradient {
                     None,
                 )
             }
-            Gradient::Conic {
+            Self::Conic {
                 cx,
                 cy,
                 start_angle,
@@ -528,14 +533,13 @@ pub struct Canvas2D {
     width: u32,
     height: u32,
     os_name: String,
-    seed: u64,
     state: CanvasState,
     state_stack: Vec<CanvasState>,
     path: Path2D,
 }
 
 impl Canvas2D {
-    pub fn new(width: u32, height: u32, os_name: String, seed: u64) -> Option<Self> {
+    pub fn new(width: u32, height: u32, os_name: String, _seed: u64) -> Option<Self> {
         if width == 0 || height == 0 {
             return None;
         }
@@ -545,7 +549,6 @@ impl Canvas2D {
             width,
             height,
             os_name,
-            seed,
             state: CanvasState::default(),
             state_stack: Vec::new(),
             path: Path2D::new(),
@@ -684,6 +687,10 @@ impl Canvas2D {
         self.state.transform.pre_scale((sx, sy), None);
     }
 
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "matrix arguments use the CSS transform names a–f"
+    )]
     pub fn set_transform(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) {
         let mut m = Matrix::new_identity();
         m.set_9(&[a, c, e, b, d, f, 0.0, 0.0, 1.0]);
@@ -809,6 +816,10 @@ impl Canvas2D {
 
     // --- Pixel ops ---
 
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "pixel operations use x/y/w/h coordinates"
+    )]
     pub fn get_image_data(&self, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(4));
         for row in y..y.saturating_add(h).min(self.height) {
@@ -826,9 +837,9 @@ impl Canvas2D {
                 let b = self.pixels[offset + 2];
                 let a = self.pixels[offset + 3];
                 if a > 0 {
-                    out.push(((r as u16 * 255 + a as u16 / 2) / a as u16) as u8);
-                    out.push(((g as u16 * 255 + a as u16 / 2) / a as u16) as u8);
-                    out.push(((b as u16 * 255 + a as u16 / 2) / a as u16) as u8);
+                    out.push(((u16::from(r) * 255 + u16::from(a) / 2) / u16::from(a)) as u8);
+                    out.push(((u16::from(g) * 255 + u16::from(a) / 2) / u16::from(a)) as u8);
+                    out.push(((u16::from(b) * 255 + u16::from(a) / 2) / u16::from(a)) as u8);
                     out.push(a);
                 } else {
                     out.extend_from_slice(&[0, 0, 0, 0]);
@@ -838,6 +849,10 @@ impl Canvas2D {
         out
     }
 
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "pixel operations use x/y/w/h coordinates"
+    )]
     pub fn put_image_data(&mut self, data: &[u8], x: u32, y: u32, w: u32, h: u32) {
         let stride = self.width as usize * 4;
         for row in 0..h.min(self.height.saturating_sub(y)) {
@@ -858,9 +873,9 @@ impl Canvas2D {
                 let g = data[src_offset + 1];
                 let b = data[src_offset + 2];
                 let a = data[src_offset + 3];
-                self.pixels[dst_offset] = ((r as u16 * a as u16) / 255) as u8;
-                self.pixels[dst_offset + 1] = ((g as u16 * a as u16) / 255) as u8;
-                self.pixels[dst_offset + 2] = ((b as u16 * a as u16) / 255) as u8;
+                self.pixels[dst_offset] = ((u16::from(r) * u16::from(a)) / 255) as u8;
+                self.pixels[dst_offset + 1] = ((u16::from(g) * u16::from(a)) / 255) as u8;
+                self.pixels[dst_offset + 2] = ((u16::from(b) * u16::from(a)) / 255) as u8;
                 self.pixels[dst_offset + 3] = a;
             }
         }
@@ -993,7 +1008,7 @@ impl Canvas2D {
     }
 
     pub fn has_content(&self) -> bool {
-        self.pixels.chunks_exact(4).any(|px| px[3] > 0)
+        self.pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0)
     }
 
     // --- Internal ---
@@ -1064,8 +1079,7 @@ impl Canvas2D {
             || self.state.shadow_offset_y != 0.0)
             && self.state.shadow_color.a > 0;
 
-        let mut img_filter = None;
-        if shadow_active {
+        let mut img_filter = if shadow_active {
             let sigma = self.state.shadow_blur / 2.0;
             let shadow_col = skia_safe::Color::from_argb(
                 self.state.shadow_color.a,
@@ -1073,15 +1087,17 @@ impl Canvas2D {
                 self.state.shadow_color.g,
                 self.state.shadow_color.b,
             );
-            img_filter = image_filters::drop_shadow(
+            image_filters::drop_shadow(
                 (self.state.shadow_offset_x, self.state.shadow_offset_y),
                 (sigma, sigma),
                 shadow_col,
                 None,
                 None,
                 None,
-            );
-        }
+            )
+        } else {
+            None
+        };
 
         if !self.state.filter_chain.is_empty() {
             img_filter = compose_filter_chain(&self.state.filter_chain, img_filter);
@@ -1098,8 +1114,8 @@ impl Canvas2D {
 impl FillStyle {
     fn color(&self) -> Color {
         match self {
-            FillStyle::Solid(c) => *c,
-            FillStyle::Gradient(_) | FillStyle::Pattern(_) => Color::BLACK,
+            Self::Solid(c) => *c,
+            Self::Gradient(_) | Self::Pattern(_) => Color::BLACK,
         }
     }
 }
@@ -1122,6 +1138,10 @@ fn parse_css_color(s: &str) -> Option<Color> {
     }
 }
 
+#[expect(
+    clippy::many_single_char_names,
+    reason = "hex color channels use r/g/b/a"
+)]
 fn parse_hex_color(s: &str) -> Option<Color> {
     let hex = &s[1..];
     match hex.len() {
@@ -1148,6 +1168,7 @@ fn parse_hex_color(s: &str) -> Option<Color> {
     }
 }
 
+#[expect(clippy::many_single_char_names, reason = "color channels use r/g/b/a")]
 fn parse_rgb_color(s: &str) -> Option<Color> {
     let inner = s
         .strip_prefix("rgba(")
@@ -1398,6 +1419,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "parsed filter values are compared exactly"
+    )]
     fn filter_chain_parses_units_and_unknown_ops() {
         assert!(parse_filter_chain("").is_empty());
         assert!(parse_filter_chain("none").is_empty());

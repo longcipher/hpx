@@ -3,6 +3,11 @@
 //! Ports the design of Chromium's `periodic_wave.cc`: band-limited
 //! wavetables built via inverse-FFT for each standard wave type.
 
+#![expect(
+    clippy::suboptimal_flops,
+    reason = "wavetable interpolation mirrors the Chromium reference"
+)]
+
 use rustfft::{FftPlanner, num_complex::Complex};
 
 /// Length of each per-range wavetable.
@@ -30,23 +35,28 @@ impl StandardWaveType {
         let real = vec![0.0f32; len];
         let mut imag = vec![0.0f32; len];
         match self {
-            StandardWaveType::Sine => {
+            Self::Sine => {
                 imag[1] = 1.0;
             }
-            StandardWaveType::Square => {
+            Self::Square => {
                 let pi = std::f32::consts::PI;
                 for n in (1..=MAX_NUMBER_OF_PARTIALS).step_by(2) {
                     imag[n] = (4.0 / pi) / n as f32;
                 }
             }
-            StandardWaveType::Sawtooth => {
+            Self::Sawtooth => {
                 let pi = std::f32::consts::PI;
-                for n in 1..=MAX_NUMBER_OF_PARTIALS {
+                for (n, value) in imag
+                    .iter_mut()
+                    .enumerate()
+                    .take(MAX_NUMBER_OF_PARTIALS + 1)
+                    .skip(1)
+                {
                     let sign = if n % 2 == 0 { -1.0 } else { 1.0 };
-                    imag[n] = sign * (2.0 / pi) / n as f32;
+                    *value = sign * (2.0 / pi) / n as f32;
                 }
             }
-            StandardWaveType::Triangle => {
+            Self::Triangle => {
                 let pi = std::f32::consts::PI;
                 let factor = 8.0 / (pi * pi);
                 for n in (1..=MAX_NUMBER_OF_PARTIALS).step_by(2) {
@@ -87,7 +97,6 @@ fn build_wavetable(real: &[f32], imag: &[f32]) -> Vec<f32> {
 /// A band-limited wavetable oscillator.
 pub struct PeriodicWave {
     tables: Vec<Vec<f32>>,
-    sample_rate: f32,
     range_top_hz: Vec<f32>,
 }
 
@@ -118,7 +127,6 @@ impl PeriodicWave {
 
         Self {
             tables,
-            sample_rate,
             range_top_hz,
         }
     }

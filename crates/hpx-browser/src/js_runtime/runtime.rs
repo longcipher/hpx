@@ -120,8 +120,7 @@ fn script_result<'s>(
     if value.is_big_int() {
         let text = value
             .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+            .map_or_default(|s| s.to_rust_string_lossy(scope));
         return ScriptResult {
             js_type: "bigint",
             subtype: None,
@@ -133,8 +132,7 @@ fn script_result<'s>(
     if value.is_string() {
         let text = value
             .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_default();
+            .map_or_default(|s| s.to_rust_string_lossy(scope));
         return ScriptResult {
             js_type: "string",
             subtype: None,
@@ -146,8 +144,7 @@ fn script_result<'s>(
     if value.is_symbol() {
         let text = value
             .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "Symbol()".into());
+            .map_or_else(|| "Symbol()".into(), |s| s.to_rust_string_lossy(scope));
         return ScriptResult {
             js_type: "symbol",
             subtype: None,
@@ -157,10 +154,10 @@ fn script_result<'s>(
         };
     }
     if value.is_function() {
-        let text = value
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "function () {}".into());
+        let text = value.to_string(scope).map_or_else(
+            || "function () {}".into(),
+            |s| s.to_rust_string_lossy(scope),
+        );
         return ScriptResult {
             js_type: "function",
             subtype: None,
@@ -398,7 +395,7 @@ impl BrowserJsRuntime {
     pub fn set_base_url(&mut self, url: Option<url::Url>) {
         let state = self.inner.op_state();
         let mut state = state.borrow_mut();
-        state.borrow_mut::<DomState>().base_url = url.clone();
+        state.borrow_mut::<DomState>().base_url.clone_from(&url);
         // sessionStorage is per top-level browsing context/document; a new
         // document (navigation) starts empty, while localStorage persists per
         // origin.
@@ -454,10 +451,10 @@ impl BrowserJsRuntime {
         let __ctx = self.inner.main_context();
         v8::scope_with_context!(scope, self.inner.v8_isolate(), __ctx);
         let local = v8::Local::new(scope, result);
-        Ok(local
-            .to_string(scope)
-            .map(|s| s.to_rust_string_lossy(scope))
-            .unwrap_or_else(|| "undefined".to_string()))
+        Ok(local.to_string(scope).map_or_else(
+            || "undefined".to_string(),
+            |s| s.to_rust_string_lossy(scope),
+        ))
     }
 
     /// Execute a JavaScript script and return a structured value suitable for
@@ -603,13 +600,10 @@ impl BrowserJsRuntime {
             let attributes = object
                 .get_property_attributes(&*scope, key)
                 .unwrap_or(v8::PropertyAttribute::NONE);
-            let is_own = if key.is_name() {
-                object
+            let is_own = key.is_name()
+                && object
                     .has_own_property(&*scope, key.cast::<v8::Name>())
-                    .unwrap_or(true)
-            } else {
-                false
-            };
+                    .unwrap_or(true);
             properties.push(PropertyInfo {
                 name,
                 value: structured,

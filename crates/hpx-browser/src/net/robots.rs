@@ -1,5 +1,3 @@
-use scc::HashMap as SccHashMap;
-
 #[derive(Debug, Clone, Default)]
 pub struct RobotsRules {
     pub user_agent: String,
@@ -8,15 +6,21 @@ pub struct RobotsRules {
     pub sitemaps: Vec<String>,
 }
 
-pub struct RobotsCache {
-    cache: SccHashMap<String, RobotsRules>,
-}
+/// Parser and matcher for `robots.txt` rules.
+///
+/// The caller owns caching; this type is stateless so it can be used from any
+/// page/thread without a global lock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RobotsCache;
 
 impl RobotsCache {
-    pub fn new() -> Self {
-        Self {
-            cache: SccHashMap::new(),
-        }
+    /// Create a parser handle.
+    ///
+    /// The type is stateless; callers that want caching should keep the parsed
+    /// [`RobotsRules`] themselves.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
     }
 
     /// Parse robots.txt content into rules. Handles `User-agent: *` only.
@@ -136,16 +140,5 @@ mod tests {
     fn default_allows_everything() {
         let r = RobotsCache::parse("");
         assert!(RobotsCache::is_allowed(&r, "/whatever"));
-    }
-
-    #[test]
-    fn cache_store_and_get() {
-        let cache = RobotsCache::new();
-        let rules = RobotsCache::parse("User-agent: *\nDisallow: /secret\n");
-        let _ = cache
-            .cache
-            .insert_sync("example.com".to_string(), rules.clone());
-        let entry = cache.cache.get_sync("example.com").unwrap();
-        assert_eq!(entry.disallow, vec!["/secret"]);
     }
 }

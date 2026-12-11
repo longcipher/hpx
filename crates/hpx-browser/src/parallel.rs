@@ -106,7 +106,7 @@ impl ParallelPager {
 
         let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         match self.workers[idx].tx.send(job) {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(send_err) => {
                 return NavigateResult {
                     html: String::new(),

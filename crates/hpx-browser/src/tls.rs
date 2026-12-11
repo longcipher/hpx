@@ -512,9 +512,9 @@ mod tests {
         assert_eq!(p2.len(), 16);
 
         let mut sorted = p1.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         let mut expected = CHROME_EXTENSION_PERMUTATION.to_vec();
-        expected.sort();
+        expected.sort_unstable();
         assert_eq!(sorted, expected, "shuffle must preserve the set");
         assert_ne!(p1, p2, "shuffle should be non-deterministic");
     }

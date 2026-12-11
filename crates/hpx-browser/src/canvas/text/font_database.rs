@@ -27,12 +27,12 @@ const NOTO_SANS_REGULAR: &[u8] = include_bytes!("../fonts/NotoSans-Regular.ttf")
 pub const BUNDLED_FACE_COUNT: usize = 14;
 
 impl FontDatabase {
-    pub fn get() -> &'static FontDatabase {
+    pub fn get() -> &'static Self {
         static INSTANCE: OnceLock<FontDatabase> = OnceLock::new();
         INSTANCE.get_or_init(Self::init_bundled)
     }
 
-    fn init_bundled() -> FontDatabase {
+    fn init_bundled() -> Self {
         let mut db = Database::new();
         db.load_font_data(LIBERATION_SANS_REGULAR.to_vec());
         db.load_font_data(LIBERATION_SANS_BOLD.to_vec());
@@ -55,7 +55,7 @@ impl FontDatabase {
         db.set_cursive_family("Liberation Sans");
         db.set_fantasy_family("Liberation Sans");
 
-        FontDatabase { inner: db }
+        Self { inner: db }
     }
 
     pub fn query(&self, family: &str, weight: u16, italic: bool, os_name: &str) -> Option<ID> {

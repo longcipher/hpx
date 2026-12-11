@@ -74,8 +74,12 @@ impl Directive {
     }
 
     /// CSP3 section 6.6.1.1 — fallback chain for fetch directives.
-    pub fn fallback_chain(&self) -> &'static [Directive] {
-        use Directive::*;
+    pub fn fallback_chain(&self) -> &'static [Self] {
+        use Directive::{
+            ChildSrc, ConnectSrc, DefaultSrc, FontSrc, FrameSrc, ImgSrc, ManifestSrc, MediaSrc,
+            ObjectSrc, PrefetchSrc, ScriptSrc, ScriptSrcAttr, ScriptSrcElem, StyleSrc,
+            StyleSrcAttr, StyleSrcElem, WorkerSrc,
+        };
         match self {
             ScriptSrcElem => &[ScriptSrcElem, ScriptSrc, DefaultSrc],
             ScriptSrcAttr => &[ScriptSrcAttr, ScriptSrc, DefaultSrc],
@@ -162,29 +166,6 @@ fn parse_directive_name(input: &mut &str) -> PResult<Directive> {
     let name: &str =
         take_while(1.., |c: char| c.is_ascii_lowercase() || c == '-').parse_next(input)?;
     Directive::from_token(name).ok_or_else(winnow::error::ContextError::new)
-}
-
-fn parse_nonce_source(input: &mut &str) -> PResult<Source> {
-    let _ = '\''.parse_next(input)?;
-    let _ = "nonce-".parse_next(input)?;
-    let value: &str = take_while(1.., |c: char| c != '\'').parse_next(input)?;
-    let _ = '\''.parse_next(input)?;
-    Ok(Source::Nonce(value.to_string()))
-}
-
-fn parse_hash_source(input: &mut &str) -> PResult<Source> {
-    let _ = '\''.parse_next(input)?;
-    let algo: &str = take_while(1.., |c: char| c.is_ascii_alphanumeric()).parse_next(input)?;
-    let hash_algo = match algo {
-        "sha256" => HashAlgo::Sha256,
-        "sha384" => HashAlgo::Sha384,
-        "sha512" => HashAlgo::Sha512,
-        _ => return Err(winnow::error::ContextError::new()),
-    };
-    let _ = '-'.parse_next(input)?;
-    let value: &str = take_while(1.., |c: char| c != '\'').parse_next(input)?;
-    let _ = '\''.parse_next(input)?;
-    Ok(Source::Hash(hash_algo, value.to_string()))
 }
 
 fn parse_host_pattern(raw: &str) -> HostPattern {
@@ -278,10 +259,10 @@ fn parse_source_token(input: &mut &str) -> PResult<Source> {
     }
 
     // Nonce
-    if let Some(rest) = token.strip_prefix("'nonce-") {
-        if let Some(value) = rest.strip_suffix('\'') {
-            return Ok(Source::Nonce(value.to_string()));
-        }
+    if let Some(rest) = token.strip_prefix("'nonce-")
+        && let Some(value) = rest.strip_suffix('\'')
+    {
+        return Ok(Source::Nonce(value.to_string()));
     }
 
     // Hash
@@ -290,22 +271,21 @@ fn parse_source_token(input: &mut &str) -> PResult<Source> {
         (HashAlgo::Sha384, "'sha384-"),
         (HashAlgo::Sha512, "'sha512-"),
     ] {
-        if let Some(rest) = token.strip_prefix(prefix) {
-            if let Some(value) = rest.strip_suffix('\'') {
-                return Ok(Source::Hash(algo, value.to_string()));
-            }
+        if let Some(rest) = token.strip_prefix(prefix)
+            && let Some(value) = rest.strip_suffix('\'')
+        {
+            return Ok(Source::Hash(algo, value.to_string()));
         }
     }
 
     // Scheme-only: ends with ':'
-    if let Some(scheme) = token.strip_suffix(':') {
-        if !scheme.contains('/')
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
-        {
-            return Ok(Source::Scheme(scheme.to_ascii_lowercase()));
-        }
+    if let Some(scheme) = token.strip_suffix(':')
+        && !scheme.contains('/')
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')
+    {
+        return Ok(Source::Scheme(scheme.to_ascii_lowercase()));
     }
 
     // Host source
@@ -422,7 +402,7 @@ impl PolicySet {
         report_only_header: Option<&str>,
         meta_content: Option<&str>,
     ) -> Self {
-        let mut set = PolicySet::default();
+        let mut set = Self::default();
         if let Some(value) = enforced_header {
             set.push_header(value, false);
         }
@@ -452,7 +432,7 @@ impl PolicySet {
 
 impl Policy {
     /// Parse a single serialized policy using winnow combinators.
-    pub fn parse_serialized(s: &str, report_only: bool) -> Policy {
+    pub fn parse_serialized(s: &str, report_only: bool) -> Self {
         let mut input = s;
         let pairs = parse_policy_string
             .parse_next(&mut input)
@@ -461,7 +441,7 @@ impl Policy {
         for (dir, sources) in pairs {
             directives.entry(dir).or_default().extend(sources);
         }
-        Policy {
+        Self {
             directives,
             report_only,
         }
@@ -560,45 +540,45 @@ fn match_sources(sources: &[Source], ctx: &CheckCtx<'_>) -> bool {
             | Source::UnsafeEval
             | Source::UnsafeHashes
             | Source::ReportSample
-            | Source::StrictDynamic => continue,
+            | Source::StrictDynamic => {}
 
             Source::All if !strict_dynamic => {
                 if is_network_scheme(ctx.url.scheme()) {
                     return true;
                 }
             }
-            Source::All => continue,
+            Source::All => {}
 
             Source::Self_ if !strict_dynamic => {
                 if is_same_origin(ctx.url, ctx.page_origin) {
                     return true;
                 }
             }
-            Source::Self_ => continue,
+            Source::Self_ => {}
 
             Source::Scheme(s) if !strict_dynamic => {
                 if ctx.url.scheme().eq_ignore_ascii_case(s) {
                     return true;
                 }
             }
-            Source::Scheme(_) => continue,
+            Source::Scheme(_) => {}
 
             Source::Host(h) if !strict_dynamic => {
                 if host_source_matches(h, ctx.url) {
                     return true;
                 }
             }
-            Source::Host(_) => continue,
+            Source::Host(_) => {}
 
             Source::Nonce(token) => {
-                if let Some(supplied) = ctx.nonce {
-                    if supplied == token {
-                        return true;
-                    }
+                if let Some(supplied) = ctx.nonce
+                    && supplied == token
+                {
+                    return true;
                 }
             }
 
-            Source::Hash(_, _) => continue,
+            Source::Hash(_, _) => {}
         }
     }
     false

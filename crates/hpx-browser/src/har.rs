@@ -181,8 +181,6 @@ struct PendingRequest {
     response_headers: Option<Vec<HarHeader>>,
     response_content_type: Option<String>,
     response_body_size: Option<i64>,
-    /// Enriched by loadingFinished / loadingFailed
-    finalized: bool,
     /// Timestamp when loadingFinished or loadingFailed was received.
     finished_timestamp: Option<f64>,
 }
@@ -269,7 +267,7 @@ impl HarCapture {
                                 break;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -295,8 +293,7 @@ impl HarCapture {
         let msgs: Vec<_> = self
             .event_rx
             .as_mut()
-            .map(|rx| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|rx| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>());
         for msg in msgs {
             self.process_event(msg);
         }
@@ -400,7 +397,6 @@ impl HarCapture {
             response_headers: None,
             response_content_type: None,
             response_body_size: None,
-            finalized: false,
             finished_timestamp: None,
         };
 
@@ -449,10 +445,10 @@ impl HarCapture {
         let encoded_length = params["encodedDataLength"].as_i64().unwrap_or(0);
         let timestamp = params["timestamp"].as_f64();
 
-        if let Some(pending) = self.state.pending.get_mut(&request_id) {
-            if pending.finished_timestamp.is_none() {
-                pending.finished_timestamp = timestamp;
-            }
+        if let Some(pending) = self.state.pending.get_mut(&request_id)
+            && pending.finished_timestamp.is_none()
+        {
+            pending.finished_timestamp = timestamp;
         }
 
         self.finalize_entry(&request_id, encoded_length);
@@ -585,7 +581,10 @@ fn extract_headers_from_json(headers: &serde_json::Value) -> Vec<HarHeader> {
     obj.iter()
         .map(|(k, v)| HarHeader {
             name: k.clone(),
-            value: v.as_str().unwrap_or(&v.to_string()).to_string(),
+            value: match v.as_str() {
+                Some(value) => value.to_string(),
+                None => v.to_string(),
+            },
         })
         .collect()
 }
@@ -1531,11 +1530,11 @@ mod proptests {
             let sec: i64 = ts[17..19].parse()?;
             let millis: u64 = ts[20..23].parse()?;
 
-            prop_assert!(month >= 1 && month <= 12, "month out of range: {month}");
-            prop_assert!(day >= 1 && day <= 31, "day out of range: {day}");
-            prop_assert!(hour >= 0 && hour <= 23, "hour out of range: {hour}");
-            prop_assert!(minute >= 0 && minute <= 59, "minute out of range: {minute}");
-            prop_assert!(sec >= 0 && sec <= 59, "second out of range: {sec}");
+            prop_assert!((1..=12).contains(&month), "month out of range: {month}");
+            prop_assert!((1..=31).contains(&day), "day out of range: {day}");
+            prop_assert!((0..=23).contains(&hour), "hour out of range: {hour}");
+            prop_assert!((0..=59).contains(&minute), "minute out of range: {minute}");
+            prop_assert!((0..=59).contains(&sec), "second out of range: {sec}");
             prop_assert!(millis <= 999, "millis out of range: {millis}");
 
             // Re-derive from seconds to verify consistency

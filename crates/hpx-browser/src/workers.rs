@@ -29,14 +29,14 @@ impl WebWorker {
 
         // Set up worker global scope
         runtime.execute_script(
-            r#"
+            r"
             globalThis.self = globalThis;
             globalThis._workerMessages = [];
             globalThis.postMessage = function(data) {
                 globalThis._workerMessages.push(JSON.stringify(data));
             };
             globalThis.onmessage = null;
-        "#,
+        ",
         )?;
 
         // Execute the worker script
@@ -57,7 +57,7 @@ impl WebWorker {
         }
         let json = serde_json::to_string(&data).unwrap_or_default();
         self.runtime.execute_script(&format!(
-            r#"if (typeof onmessage === 'function') {{ onmessage({{ data: JSON.parse('{}') }}); }}"#,
+            r"if (typeof onmessage === 'function') {{ onmessage({{ data: JSON.parse('{}') }}); }}",
             json.replace('\\', "\\\\").replace('\'', "\\'")
         ))?;
         Ok(())
@@ -67,7 +67,7 @@ impl WebWorker {
     pub fn collect_messages(&mut self) -> Result<Vec<Value>, crate::js_runtime::JsError> {
         let result = self
             .runtime
-            .execute_script(r#"JSON.stringify(globalThis._workerMessages.splice(0))"#)?;
+            .execute_script(r"JSON.stringify(globalThis._workerMessages.splice(0))")?;
         let messages: Vec<String> = serde_json::from_str(&result).unwrap_or_default();
         Ok(messages
             .into_iter()

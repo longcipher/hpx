@@ -224,7 +224,7 @@ mod tests {
             style.font_size_px
         );
         assert!(
-            style.color.contains("1") && style.color.contains("2") && style.color.contains("3"),
+            style.color.contains('1') && style.color.contains('2') && style.color.contains('3'),
             "color should carry rgb(1,2,3), got {}",
             style.color
         );

@@ -64,16 +64,14 @@ fn walk(dom: &Dom, node: NodeId, policy: VisibilityPolicy, out: &mut String) {
     match &node_ref.data {
         NodeData::Text(text) => {
             out.push_str(text);
-            return;
         }
         NodeData::Comment(_)
         | NodeData::DocumentType { .. }
-        | NodeData::ProcessingInstruction { .. } => return,
+        | NodeData::ProcessingInstruction { .. } => (),
         NodeData::Document | NodeData::DocumentFragment | NodeData::ShadowRoot { .. } => {
             for child in dom.children(node) {
                 walk(dom, child, policy, out);
             }
-            return;
         }
         NodeData::Element(element) => {
             if matches!(
@@ -82,10 +80,8 @@ fn walk(dom: &Dom, node: NodeId, policy: VisibilityPolicy, out: &mut String) {
             ) {
                 return;
             }
-            if policy != VisibilityPolicy::Off {
-                if is_stripped_element(dom, node, policy, element) {
-                    return;
-                }
+            if policy != VisibilityPolicy::Off && is_stripped_element(dom, node, policy, element) {
+                return;
             }
             let block = matches!(
                 element.name.local.as_str(),

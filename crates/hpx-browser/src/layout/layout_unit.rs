@@ -6,23 +6,23 @@ const SCALE_F64: f64 = ONE_PX as f64;
 pub struct LayoutUnit(i32);
 
 impl LayoutUnit {
-    pub const ZERO: LayoutUnit = LayoutUnit(0);
+    pub const ZERO: Self = Self(0);
 
     pub fn from_f64_px(v: f64) -> Self {
         if !v.is_finite() {
-            return LayoutUnit::ZERO;
+            return Self::ZERO;
         }
         let scaled = (v * SCALE_F64).round();
-        let clamped = scaled.clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-        LayoutUnit(clamped)
+        let clamped = scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        Self(clamped)
     }
 
     pub fn from_taffy_f32(v: f32) -> Self {
-        Self::from_f64_px(v as f64)
+        Self::from_f64_px(f64::from(v))
     }
 
     pub fn to_f64_px(self) -> f64 {
-        (self.0 as f64) / SCALE_F64
+        f64::from(self.0) / SCALE_F64
     }
 
     pub fn raw(self) -> i32 {
@@ -31,16 +31,16 @@ impl LayoutUnit {
 }
 
 impl std::ops::Add for LayoutUnit {
-    type Output = LayoutUnit;
+    type Output = Self;
     fn add(self, rhs: Self) -> Self::Output {
-        LayoutUnit(self.0.saturating_add(rhs.0))
+        Self(self.0.saturating_add(rhs.0))
     }
 }
 
 impl std::ops::Sub for LayoutUnit {
-    type Output = LayoutUnit;
+    type Output = Self;
     fn sub(self, rhs: Self) -> Self::Output {
-        LayoutUnit(self.0.saturating_sub(rhs.0))
+        Self(self.0.saturating_sub(rhs.0))
     }
 }
 

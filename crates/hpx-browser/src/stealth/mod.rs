@@ -412,9 +412,9 @@ impl StealthProfile {
                 self.ua_model
             ));
         }
-        if !matches!(self.audio_sample_rate, 44100 | 48000 | 96000 | 192000) {
+        if !matches!(self.audio_sample_rate, 44100 | 48000 | 96000 | 192_000) {
             errors.push(format!(
-                "audio_sample_rate must be one of {{44100, 48000, 96000, 192000}} (got {})",
+                "audio_sample_rate must be one of {{44100, 48000, 96000, 192_000}} (got {})",
                 self.audio_sample_rate
             ));
         }
@@ -790,7 +790,7 @@ mod tests {
         assert!(base.validate().is_ok());
 
         type Mutator = Box<dyn Fn(&mut StealthProfile)>;
-        let mut cases: Vec<(&str, Mutator)> = vec![
+        let cases: Vec<(&str, Mutator)> = vec![
             (
                 "UA version",
                 Box::new(|p: &mut StealthProfile| p.user_agent = "Nope/1".into()),
@@ -875,7 +875,7 @@ mod tests {
                 Box::new(|p: &mut StealthProfile| p.audio_sample_rate = 12345),
             ),
         ];
-        for (name, mutate) in cases.drain(..) {
+        for (name, mutate) in cases {
             let mut p = base.clone();
             mutate(&mut p);
             assert!(p.validate().is_err(), "{name} should be invalid");
@@ -982,7 +982,7 @@ mod tests {
         let pts = mouse_trajectory_with_rng((0.0, 0.0), (600.0, 400.0), 40.0, &p, &mut rng);
         let speeds: Vec<f32> = pts
             .windows(2)
-            .map(|w| ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt())
+            .map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y))
             .collect();
         let mean = speeds.iter().sum::<f32>() / speeds.len() as f32;
         let var = speeds.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / speeds.len() as f32;
@@ -1017,8 +1017,7 @@ mod tests {
             let mut r = p.rng_for(2);
             let tr = mouse_trajectory_with_rng((12.0, 30.0), (840.0, 510.0), 28.0, &p, &mut r);
             assert!(tr.len() >= 8);
-            let step =
-                |a: &MousePoint, b: &MousePoint| ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+            let step = |a: &MousePoint, b: &MousePoint| (b.x - a.x).hypot(b.y - a.y);
             let steps: Vec<f32> = tr.windows(2).map(|w| step(&w[0], &w[1])).collect();
             let n = steps.len();
             let final_step = steps[n - 1];
@@ -1031,7 +1030,7 @@ mod tests {
                 "seed {seed}: final step {final_step} exceeds max interior {max_step}"
             );
             assert!(
-                final_step <= median * 6.0 + 5.0,
+                final_step <= median.mul_add(6.0, 5.0),
                 "seed {seed}: final step {final_step} is jerk outlier vs median {median}"
             );
             let last = tr.last().unwrap();

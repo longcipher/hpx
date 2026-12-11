@@ -41,7 +41,7 @@ impl FetchState {
     /// Create a new [`FetchState`] with an initial client built from the
     /// current config.
     pub fn new(net_config: SharedNetConfig, client: HttpClient) -> Self {
-        let last_config = (&*net_config.load()).clone();
+        let last_config = (*net_config.load()).clone();
         Self {
             net_config,
             client,

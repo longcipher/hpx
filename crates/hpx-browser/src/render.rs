@@ -5,6 +5,11 @@
 //! or GPU surface is involved, so this path works in a headless container and
 //! keeps the `render` feature free of C++ build requirements.
 
+#![expect(
+    clippy::suboptimal_flops,
+    reason = "page geometry mirrors the PDF/print reference formulas"
+)]
+
 use anyrender::{PaintScene, render_to_buffer};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::{BaseDocument, util::Color};

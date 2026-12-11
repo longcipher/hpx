@@ -108,7 +108,7 @@ impl Browser {
         .await
         .map_err(|e| BrowserError::CdpConnectionFailed(e.to_string()))?;
 
-        Ok(Browser {
+        Ok(Self {
             cdp,
             pages: Arc::new(RwLock::new(Vec::new())),
             child: None,
@@ -295,9 +295,7 @@ pub async fn launch_chrome(config: BrowserConfig) -> Result<Browser, BrowserErro
         .0
         .as_mut()
         .and_then(|child| child.stderr.take())
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::Other, "failed to capture stderr")
-        })?;
+        .ok_or_else(|| std::io::Error::other("failed to capture stderr"))?;
 
     let (url_tx, url_rx) = tokio::sync::oneshot::channel();
 

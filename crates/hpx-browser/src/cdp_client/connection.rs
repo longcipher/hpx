@@ -127,10 +127,6 @@ mod tests {
         Err(ConnectionError::WebSocket(msg.to_string()))
     }
 
-    fn text(s: &str) -> Result<Frame, ConnectionError> {
-        Ok(Frame::Text(s.to_string()))
-    }
-
     // -- Unit tests --------------------------------------------------------
 
     #[tokio::test]

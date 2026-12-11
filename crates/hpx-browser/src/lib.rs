@@ -20,49 +20,30 @@
     reason = "Debug impls are added together with the API documentation"
 )]
 #![expect(
-    dead_code,
-    reason = "the blitz-dom port still exposes helpers that are not wired up yet"
-)]
-#![expect(
-    clippy::pedantic,
-    reason = "pedantic findings are fixed module by module, not crate wide"
-)]
-#![expect(
-    clippy::nursery,
-    reason = "nursery findings are triaged per module as they surface"
-)]
-#![expect(
     clippy::cargo,
     reason = "dependency metadata lints are handled in a dedicated dependency pass"
-)]
-#![expect(
-    clippy::style,
-    reason = "style findings are fixed module by module, not crate wide"
 )]
 #![expect(
     rustdoc::invalid_html_tags,
     reason = "doc comments still contain unescaped generics from the port"
 )]
 #![cfg_attr(
+    all(test, feature = "v8"),
+    expect(clippy::cast_lossless, reason = "unit tests may use lossless casts")
+)]
+#![cfg_attr(
     test,
     expect(
         clippy::assert_is_empty,
-        clippy::cast_lossless,
-        clippy::collapsible_if,
-        clippy::explicit_iter_loop,
         clippy::expect_used,
         clippy::ignore_without_reason,
         clippy::ignored_unit_patterns,
         clippy::map_unwrap_or,
-        clippy::needless_continue,
-        clippy::needless_pass_by_ref_mut,
         clippy::needless_raw_string_hashes,
         clippy::panic,
         clippy::print_stdout,
         clippy::redundant_clone,
         clippy::unreadable_literal,
-        clippy::unnested_or_patterns,
-        clippy::use_self,
         clippy::unwrap_used,
         reason = "unit tests may panic, unwrap, and use test-only idioms"
     )
@@ -79,7 +60,13 @@ pub mod layout;
 pub mod markdown;
 pub mod net;
 pub mod page;
+
+/// Compatibility module: `ParallelPager` is unused and will be removed in
+/// `hpx-browser` 3.0.
 pub mod parallel;
+
+/// Compatibility module: `PagePool` is unused and will be removed in
+/// `hpx-browser` 3.0.
 pub mod pool;
 pub mod resource_loader;
 pub mod stealth;

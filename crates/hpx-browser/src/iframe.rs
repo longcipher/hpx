@@ -240,26 +240,25 @@ pub fn find_iframes(dom: &Dom) -> Vec<IframeInfo> {
 fn collect_iframes(dom: &Dom, node_id: NodeId, iframes: &mut Vec<IframeInfo>) {
     let children = dom.children(node_id);
     for child_id in children {
-        if let Some(node) = dom.get(child_id) {
-            if let NodeData::Element(elem) = &node.data {
-                if elem.name.local.eq_ignore_ascii_case("iframe") {
-                    let srcdoc = elem
-                        .attrs
-                        .iter()
-                        .find(|a| a.name.local == "srcdoc")
-                        .map(|a| a.value.clone());
-                    let src = elem
-                        .attrs
-                        .iter()
-                        .find(|a| a.name.local == "src")
-                        .map(|a| a.value.clone());
-                    iframes.push(IframeInfo {
-                        node_id: child_id,
-                        srcdoc,
-                        src,
-                    });
-                }
-            }
+        if let Some(node) = dom.get(child_id)
+            && let NodeData::Element(elem) = &node.data
+            && elem.name.local.eq_ignore_ascii_case("iframe")
+        {
+            let srcdoc = elem
+                .attrs
+                .iter()
+                .find(|a| a.name.local == "srcdoc")
+                .map(|a| a.value.clone());
+            let src = elem
+                .attrs
+                .iter()
+                .find(|a| a.name.local == "src")
+                .map(|a| a.value.clone());
+            iframes.push(IframeInfo {
+                node_id: child_id,
+                srcdoc,
+                src,
+            });
         }
         collect_iframes(dom, child_id, iframes);
     }

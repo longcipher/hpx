@@ -81,7 +81,7 @@ impl BehaviorProfile {
         use rand_chacha::rand_core::SeedableRng;
         let combined = self
             .seed
-            .wrapping_mul(0x9E3779B97F4A7C15)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(salt);
         rand_chacha::ChaCha20Rng::seed_from_u64(combined)
     }
@@ -130,7 +130,7 @@ fn integrate_x(strokes: &[Stroke], t: f32) -> f32 {
                 return 0.0;
             }
             let z = (dt.ln() - s.mu) / (s.sigma * std::f32::consts::SQRT_2);
-            let cdf = 0.5 * (1.0 + erf(z));
+            let cdf = f32::midpoint(1.0, erf(z));
             s.amplitude * cdf * s.theta.cos()
         })
         .sum()
@@ -145,7 +145,7 @@ fn integrate_y(strokes: &[Stroke], t: f32) -> f32 {
                 return 0.0;
             }
             let z = (dt.ln() - s.mu) / (s.sigma * std::f32::consts::SQRT_2);
-            let cdf = 0.5 * (1.0 + erf(z));
+            let cdf = f32::midpoint(1.0, erf(z));
             s.amplitude * cdf * s.theta.sin()
         })
         .sum()
@@ -160,9 +160,17 @@ fn erf(x: f32) -> f32 {
     let a3 = 1.421_413_8;
     let a4 = -1.453_152_1;
     let a5 = 1.061_405_4;
-    let p = 0.3275911;
-    let t = 1.0 / (1.0 + p * x);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
+    let p = 0.327_591_1;
+    let t = 1.0 / f32::mul_add(p, x, 1.0);
+    let y = f32::mul_add(
+        f32::mul_add(
+            f32::mul_add(f32::mul_add(f32::mul_add(a5, t, a4), t, a3), t, a2),
+            t,
+            a1,
+        ) * t,
+        -(-x * x).exp(),
+        1.0,
+    );
     sign * y
 }
 
@@ -190,13 +198,13 @@ pub fn mouse_trajectory_with_rng<R: rand::Rng>(
 
     let dx = to.0 - from.0;
     let dy = to.1 - from.1;
-    let distance = (dx * dx + dy * dy).sqrt().max(1.0);
+    let distance = dx.hypot(dy).max(1.0);
     let target_w = target_w.max(1.0);
 
     let id_bits = ((distance / target_w) + 1.0).log2();
     let n_strokes = ((1.3 * id_bits).round() as usize).clamp(2, 7);
 
-    let total_ms = 230.0 + profile.fitts_b * id_bits;
+    let total_ms = profile.fitts_b.mul_add(id_bits, 230.0);
 
     let mut amplitudes: Vec<f32> = Vec::with_capacity(n_strokes);
     let primary = 0.85 * distance;
@@ -227,7 +235,7 @@ pub fn mouse_trajectory_with_rng<R: rand::Rng>(
         let theta = if i == 0 {
             target_angle + jitter
         } else {
-            target_angle + jitter * 1.5
+            jitter.mul_add(1.5, target_angle)
         };
         strokes.push(Stroke {
             amplitude: *amp,
@@ -253,8 +261,8 @@ pub fn mouse_trajectory_with_rng<R: rand::Rng>(
 
         let tx = tremor_dist.as_ref().map_or(0.0, |d| d.sample(rng));
         let ty = tremor_dist.as_ref().map_or(0.0, |d| d.sample(rng));
-        tremor_x = tremor_alpha * tremor_x + (1.0 - tremor_alpha) * tx;
-        tremor_y = tremor_alpha * tremor_y + (1.0 - tremor_alpha) * ty;
+        tremor_x = (1.0 - tremor_alpha).mul_add(tx, tremor_alpha * tremor_x);
+        tremor_y = (1.0 - tremor_alpha).mul_add(ty, tremor_alpha * tremor_y);
 
         let x = from.0 + integrate_x(&strokes, t) + tremor_x;
         let y = from.1 + integrate_y(&strokes, t) + tremor_y;
@@ -271,9 +279,9 @@ pub fn mouse_trajectory_with_rng<R: rand::Rng>(
         let start = n - tail - 1;
         for (k, p) in points.iter_mut().enumerate().skip(start) {
             let u = (k - start) as f32 / tail as f32;
-            let s = u * u * (3.0 - 2.0 * u);
-            p.x += res_x * s;
-            p.y += res_y * s;
+            let s = u * u * 2.0f32.mul_add(-u, 3.0);
+            p.x = res_x.mul_add(s, p.x);
+            p.y = res_y.mul_add(s, p.y);
         }
         if let Some(last) = points.last_mut() {
             last.x = to.0;
@@ -296,24 +304,16 @@ fn bigram_ratio(prev: char, cur: char) -> f32 {
     match key {
         (b't', b'h')
         | (b'h', b'e')
-        | (b'i', b'n')
-        | (b'a', b'n')
-        | (b'o', b'n')
-        | (b'a', b't')
+        | (b'i' | b'a' | b'o', b'n')
+        | (b'a' | b'i', b't')
         | (b'i', b's')
-        | (b'i', b't')
-        | (b'o', b'r')
-        | (b'o', b'f') => 0.7,
-        (b'e', b'd')
-        | (b'u', b'n')
-        | (b'r', b'e')
-        | (b'e', b'r')
-        | (b'e', b'n')
-        | (b'n', b'd')
+        | (b'o', b'r' | b'f') => 0.7,
+        (b'e' | b'n', b'd')
+        | (b'u' | b'e', b'n')
+        | (b'r' | b't', b'e')
+        | (b'e' | b'a', b'r')
         | (b'e', b's')
-        | (b't', b'e')
-        | (b'a', b'l')
-        | (b'a', b'r') => 1.4,
+        | (b'a', b'l') => 1.4,
         (a, b) if a == b => 2.0,
         _ => 1.0,
     }
@@ -321,7 +321,7 @@ fn bigram_ratio(prev: char, cur: char) -> f32 {
 
 /// Generate keystroke timings for a string.
 pub fn keystroke_timings(text: &str, profile: &BehaviorProfile) -> Vec<KeystrokeTiming> {
-    let mut rng = profile.rng_for(0xCAFEBABE ^ text.len() as u64);
+    let mut rng = profile.rng_for(0xCAFE_BABE ^ text.len() as u64);
     keystroke_timings_with_rng(text, profile, &mut rng)
 }
 
@@ -366,7 +366,7 @@ pub fn keystroke_timings_with_rng<R: rand::Rng>(
 
 /// Generate a humanlike scroll burst totaling ~`target_dy` pixels.
 pub fn wheel_burst(target_dy: f32, profile: &BehaviorProfile) -> Vec<WheelTick> {
-    let mut rng = profile.rng_for(0xDEAD_BEEF ^ target_dy.to_bits() as u64);
+    let mut rng = profile.rng_for(0xDEAD_BEEF ^ u64::from(target_dy.to_bits()));
     wheel_burst_with_rng(target_dy, profile, &mut rng)
 }
 

@@ -1,5 +1,10 @@
 //! Font stack for Canvas 2D text rendering.
 
+#![expect(
+    clippy::suboptimal_flops,
+    reason = "text geometry and blending mirror the Canvas 2D reference"
+)]
+
 pub mod font_database;
 pub mod font_shorthand;
 pub mod raster;
@@ -83,7 +88,7 @@ pub fn measure_text_metrics(text: &str, font: &ParsedFont, os_name: &str) -> Tex
 
 /// Measure text width only.
 pub fn measure_text_width(text: &str, font: &ParsedFont, os_name: &str) -> f64 {
-    measure_text_metrics(text, font, os_name).width as f64
+    f64::from(measure_text_metrics(text, font, os_name).width)
 }
 
 /// One blitted glyph ready for compositing.
@@ -213,7 +218,7 @@ pub fn append_text_outline_to_path(
     let Ok(ttf_face) = rustybuzz::ttf_parser::Face::parse(data, idx) else {
         return false;
     };
-    let upem = ttf_face.units_per_em() as f32;
+    let upem = f32::from(ttf_face.units_per_em());
     if upem <= 0.0 {
         return false;
     }
@@ -264,7 +269,7 @@ pub fn composite_glyph(
             if cov_idx >= glyph.coverage.len() {
                 continue;
             }
-            let cov = glyph.coverage[cov_idx] as f32 / 255.0;
+            let cov = f32::from(glyph.coverage[cov_idx]) / 255.0;
             if cov < 0.001 {
                 continue;
             }
@@ -279,15 +284,15 @@ pub fn composite_glyph(
                 continue;
             }
 
-            let src_r = glyph.r as f32 * a;
-            let src_g = glyph.g as f32 * a;
-            let src_b = glyph.b as f32 * a;
+            let src_r = f32::from(glyph.r) * a;
+            let src_g = f32::from(glyph.g) * a;
+            let src_b = f32::from(glyph.b) * a;
             let src_a = 255.0 * a;
 
-            let dst_r = pixels[dst_idx] as f32;
-            let dst_g = pixels[dst_idx + 1] as f32;
-            let dst_b = pixels[dst_idx + 2] as f32;
-            let dst_a = pixels[dst_idx + 3] as f32;
+            let dst_r = f32::from(pixels[dst_idx]);
+            let dst_g = f32::from(pixels[dst_idx + 1]);
+            let dst_b = f32::from(pixels[dst_idx + 2]);
+            let dst_a = f32::from(pixels[dst_idx + 3]);
 
             let inv_src_a = 1.0 - a;
             let out_r = (src_r + dst_r * inv_src_a).min(255.0);

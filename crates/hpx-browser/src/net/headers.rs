@@ -472,7 +472,7 @@ fn build_accept_language(languages: &[String]) -> String {
         if i == 0 {
             parts.push(lang.clone());
         } else {
-            let q = 1.0 - (i as f64 * 0.1);
+            let q = (i as f64).mul_add(-0.1, 1.0);
             if q > 0.0 {
                 parts.push(format!("{};q={:.1}", lang, q));
             }
@@ -490,7 +490,7 @@ fn build_firefox_accept_language(languages: &[String]) -> String {
         if i == 0 {
             parts.push(lang.clone());
         } else {
-            let q = 0.5 - ((i - 1) as f64 * 0.2);
+            let q = ((i - 1) as f64).mul_add(-0.2, 0.5);
             if q > 0.0 {
                 parts.push(format!("{};q={:.1}", lang, q));
             }

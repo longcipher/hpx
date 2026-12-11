@@ -4,7 +4,7 @@
 //! even when the engine is built without V8.
 
 /// One argument to `Runtime.callFunctionOn`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallArgument {
     /// A JSON-serialisable value.
     Json(serde_json::Value),
@@ -17,7 +17,7 @@ pub enum CallArgument {
 }
 
 /// One property returned by `Runtime.getProperties`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropertyInfo {
     /// Property name.
     pub name: String,
@@ -40,7 +40,7 @@ pub struct PropertyInfo {
 /// `value` is JSON when the value is JSON-compatible. `unserializable_value`
 /// carries the CDP spelling for `NaN`, `Infinity`, `-0` and `BigInt`, whose
 /// values cannot be represented by JSON.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptResult {
     /// CDP `RemoteObject.type`: `undefined`, `boolean`, `number`, `string`,
     /// `object`, `function`, `symbol`, `bigint`.

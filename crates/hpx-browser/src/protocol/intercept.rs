@@ -226,7 +226,7 @@ impl FetchBroker {
                     .params
                     .get("responseHeaders")
                     .and_then(|value| value.as_array())
-                    .map(|headers| {
+                    .map_or_default(|headers| {
                         headers
                             .iter()
                             .filter_map(|header| {
@@ -235,8 +235,7 @@ impl FetchBroker {
                                 Some((name.to_string(), value.to_string()))
                             })
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 let body = req
                     .params
                     .get("body")

@@ -180,7 +180,7 @@ async fn fetch_impl(
             headers.push(("origin".to_string(), origin.clone()));
         }
     }
-    let body_bytes = (!body.is_empty()).then(|| body.as_bytes());
+    let body_bytes = (!body.is_empty()).then_some(body.as_bytes());
 
     let resp = client
         .request_with_credentials(

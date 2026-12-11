@@ -35,7 +35,7 @@ pub enum EventLoopError {
     Other(String),
 }
 
-const RAF_BOOTSTRAP: &str = r#"
+const RAF_BOOTSTRAP: &str = r"
 (() => {
   if (globalThis.__rafCallbacks) return;
   globalThis.__rafCallbacks = [];
@@ -63,7 +63,7 @@ const RAF_BOOTSTRAP: &str = r#"
     }
   };
 })();
-"#;
+";
 
 impl BrowserEventLoop {
     pub fn new() -> Result<Self, EventLoopError> {
@@ -131,7 +131,6 @@ impl BrowserEventLoop {
                 Ok(Err(e)) => return Err(EventLoopError::Js(e)),
                 Err(_elapsed) => {
                     // Tick timed out — still has pending work, loop again.
-                    continue;
                 }
             }
         }

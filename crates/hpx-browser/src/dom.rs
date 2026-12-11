@@ -66,7 +66,7 @@ pub struct ChildrenIter<'a> {
     iter: std::slice::Iter<'a, BlitzNodeId>,
 }
 
-impl<'a> Iterator for ChildrenIter<'a> {
+impl Iterator for ChildrenIter<'_> {
     type Item = NodeId;
     fn next(&mut self) -> Option<NodeId> {
         self.iter.next().map(|&id| NodeId::from_blitz(id))
@@ -76,13 +76,13 @@ impl<'a> Iterator for ChildrenIter<'a> {
     }
 }
 
-impl<'a> DoubleEndedIterator for ChildrenIter<'a> {
+impl DoubleEndedIterator for ChildrenIter<'_> {
     fn next_back(&mut self) -> Option<NodeId> {
         self.iter.next_back().map(|&id| NodeId::from_blitz(id))
     }
 }
 
-impl<'a> ExactSizeIterator for ChildrenIter<'a> {}
+impl ExactSizeIterator for ChildrenIter<'_> {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QualName {
@@ -122,7 +122,7 @@ impl QualName {
         } else {
             Some(ns_str)
         };
-        QualName {
+        Self {
             ns,
             local: qn.local.to_string(),
         }
@@ -245,7 +245,7 @@ impl<'a> NodeRef<'a> {
     pub fn is_element(&self) -> bool {
         matches!(
             self.blitz_data(),
-            Some(BlitzNodeData::Element(_)) | Some(BlitzNodeData::AnonymousBlock(_))
+            Some(BlitzNodeData::Element(_) | BlitzNodeData::AnonymousBlock(_))
         )
     }
 
@@ -270,7 +270,7 @@ impl<'a> NodeRef<'a> {
 
     pub fn tag_name(&self) -> Option<&'a str> {
         match self.blitz_data() {
-            Some(BlitzNodeData::Element(e)) | Some(BlitzNodeData::AnonymousBlock(e)) => {
+            Some(BlitzNodeData::Element(e) | BlitzNodeData::AnonymousBlock(e)) => {
                 Some(&e.name.local)
             }
             _ => None,
@@ -279,7 +279,7 @@ impl<'a> NodeRef<'a> {
 
     pub fn get_attr(&self, name: &str) -> Option<&'a str> {
         match self.blitz_data() {
-            Some(BlitzNodeData::Element(e)) | Some(BlitzNodeData::AnonymousBlock(e)) => e
+            Some(BlitzNodeData::Element(e) | BlitzNodeData::AnonymousBlock(e)) => e
                 .attrs
                 .iter()
                 .find(|a| &*a.name.local == name)
@@ -320,7 +320,7 @@ impl<'a> NodeRef<'a> {
 
     pub fn node_type(&self) -> u32 {
         match self.blitz_data() {
-            Some(BlitzNodeData::Element(_)) | Some(BlitzNodeData::AnonymousBlock(_)) => 1,
+            Some(BlitzNodeData::Element(_) | BlitzNodeData::AnonymousBlock(_)) => 1,
             Some(BlitzNodeData::Text(_)) => 3,
             Some(BlitzNodeData::Comment { .. }) => 8,
             Some(BlitzNodeData::Document(_)) => 9,
@@ -329,10 +329,10 @@ impl<'a> NodeRef<'a> {
     }
 }
 
-impl<'a> std::fmt::Debug for NodeRef<'a> {
+impl std::fmt::Debug for NodeRef<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.blitz_data() {
-            Some(BlitzNodeData::Element(e)) | Some(BlitzNodeData::AnonymousBlock(e)) => {
+            Some(BlitzNodeData::Element(e) | BlitzNodeData::AnonymousBlock(e)) => {
                 write!(f, "<{}", e.name.local)?;
                 for attr in e.attrs.iter() {
                     write!(f, " {}=\"{}\"", attr.name.local, attr.value)?;
@@ -356,8 +356,10 @@ const ANCESTOR_LIMIT: usize = 10_000;
 
 impl Dom {
     pub fn new() -> Self {
-        let mut config = DocumentConfig::default();
-        config.style_threading = blitz_dom::StyleThreading::Sequential;
+        let config = DocumentConfig {
+            style_threading: blitz_dom::StyleThreading::Sequential,
+            ..Default::default()
+        };
         let inner = BaseDocument::new(config);
         Self { inner }
     }
@@ -389,8 +391,7 @@ impl Dom {
         let slice = self
             .inner
             .get_node(id.to_blitz())
-            .map(|n| n.children.as_slice())
-            .unwrap_or(&[]);
+            .map_or(&[][..], |n| n.children.as_slice());
         ChildrenIter { iter: slice.iter() }
     }
 
@@ -623,8 +624,7 @@ impl Dom {
         let children: Vec<BlitzNodeId> = self
             .inner
             .get_node(id.to_blitz())
-            .map(|n| n.children.to_vec())
-            .unwrap_or_default();
+            .map_or_default(|n| n.children.to_vec());
         for child_id in children {
             self.remove_inner(NodeId::from_blitz(child_id), depth + 1);
         }
@@ -696,12 +696,12 @@ impl Dom {
     pub fn collect_inline_scripts(&self) -> Vec<String> {
         let mut scripts = Vec::new();
         for script_id in self.get_elements_by_tag_name(self.document(), "script") {
-            if let Some(el) = DomElement::new(self, script_id) {
-                if el.attr("src").is_none() {
-                    let content = self.text_content(script_id);
-                    if !content.is_empty() {
-                        scripts.push(content);
-                    }
+            if let Some(el) = DomElement::new(self, script_id)
+                && el.attr("src").is_none()
+            {
+                let content = self.text_content(script_id);
+                if !content.is_empty() {
+                    scripts.push(content);
                 }
             }
         }
@@ -713,11 +713,7 @@ impl Dom {
         let html_el = self
             .child_elements(self.document())
             .into_iter()
-            .find(|&id| {
-                self.get(id)
-                    .map(|n| n.is_element_with_tag("html"))
-                    .unwrap_or(false)
-            });
+            .find(|&id| self.get(id).is_some_and(|n| n.is_element_with_tag("html")));
         let head = html_el.and_then(|html| {
             self.get_elements_by_tag_name(html, "head")
                 .into_iter()
@@ -788,14 +784,13 @@ impl Dom {
         while let Some(work) = stack.pop() {
             match work {
                 SerWork::Close(id) => {
-                    if let Some(blitz_node) = self.inner.get_node(id.to_blitz()) {
-                        if let BlitzNodeData::Element(e) | BlitzNodeData::AnonymousBlock(e) =
+                    if let Some(blitz_node) = self.inner.get_node(id.to_blitz())
+                        && let BlitzNodeData::Element(e) | BlitzNodeData::AnonymousBlock(e) =
                             &blitz_node.data
-                        {
-                            out.push_str("</");
-                            out.push_str(&e.name.local);
-                            out.push('>');
-                        }
+                    {
+                        out.push_str("</");
+                        out.push_str(&e.name.local);
+                        out.push('>');
                     }
                 }
                 SerWork::Open(id) => {
@@ -856,7 +851,7 @@ impl Dom {
         }
     }
 
-    pub fn merge_subtree(&mut self, source: &Dom, source_root: NodeId) -> NodeId {
+    pub fn merge_subtree(&mut self, source: &Self, source_root: NodeId) -> NodeId {
         fn create_from(this: &mut Dom, source: &Dom, src_id: NodeId) -> Option<NodeId> {
             let src = source.get(src_id)?;
             Some(match &src.data {
@@ -1101,12 +1096,11 @@ impl<'a> DomElement<'a> {
     }
 }
 
-impl<'a> std::fmt::Debug for DomElement<'a> {
+impl std::fmt::Debug for DomElement<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let nr = self.nr();
         write!(f, "<{}", nr.tag_name().unwrap_or("?"))?;
-        if let Some(BlitzNodeData::Element(e)) | Some(BlitzNodeData::AnonymousBlock(e)) =
-            nr.blitz_data()
+        if let Some(BlitzNodeData::Element(e) | BlitzNodeData::AnonymousBlock(e)) = nr.blitz_data()
         {
             for attr in e.attrs.iter() {
                 write!(f, " {}=\"{}\"", attr.name.local, attr.value)?;

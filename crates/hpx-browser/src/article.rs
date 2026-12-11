@@ -127,7 +127,7 @@ pub fn extract_article(
             excerpt: article.excerpt.clone(),
             content,
             text,
-            lang: article.lang.clone(),
+            lang: article.lang,
             url: url.to_string(),
         });
     }
