@@ -9,6 +9,6 @@ pub mod server;
 pub mod session;
 pub mod types;
 
-pub use server::{CdpServer, ServerOptions};
+pub use server::{CdpServer, ServerLimits, ServerOptions};
 pub use session::CdpSession;
 pub use types::*;

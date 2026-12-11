@@ -43,6 +43,28 @@ pub struct ServerOptions {
     pub command_timeout: Duration,
 }
 
+/// Server-wide resource limits independent of per-page options.
+#[derive(Clone, Debug)]
+pub struct ServerLimits {
+    /// Maximum number of targets one CDP connection may create.
+    pub max_targets_per_connection: usize,
+    /// Maximum number of target actors (and therefore V8 threads) across the
+    /// whole server.
+    pub max_targets: usize,
+    /// Address the CDP listener binds to.
+    pub bind_host: std::net::IpAddr,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            max_targets_per_connection: 16,
+            max_targets: 64,
+            bind_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        }
+    }
+}
+
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
@@ -60,6 +82,7 @@ impl Default for ServerOptions {
 /// A running CDP server. Stops when dropped.
 pub struct CdpServer {
     port: u16,
+    host: std::net::IpAddr,
     shutdown: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     connections: Arc<AtomicUsize>,
@@ -91,7 +114,28 @@ impl CdpServer {
         profile: Option<StealthProfile>,
         options: ServerOptions,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::start_with_options_and_limits(
+            html,
+            port,
+            stealth,
+            profile,
+            options,
+            ServerLimits::default(),
+        )
+    }
+
+    /// Start a CDP WebSocket server with explicit server-wide limits.
+    pub fn start_with_options_and_limits(
+        html: &str,
+        port: u16,
+        stealth: bool,
+        profile: Option<StealthProfile>,
+        options: ServerOptions,
+        limits: ServerLimits,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let html = html.to_string();
+        let bind_host = limits.bind_host;
+        let target_slots = Arc::new(tokio::sync::Semaphore::new(limits.max_targets.max(1)));
         let shutdown = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, _) = watch::channel(false);
         let shutdown_tx_clone = shutdown_tx.clone();
@@ -113,7 +157,7 @@ impl CdpServer {
             };
 
             rt.block_on(async move {
-                let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
+                let listener = match TcpListener::bind((bind_host, port)).await {
                     Ok(l) => l,
                     Err(e) => {
                         tracing::error!("CdpServer: failed to bind CDP port: {}", e);
@@ -138,6 +182,8 @@ impl CdpServer {
                         stealth,
                         profile,
                         options,
+                        limits,
+                        target_slots,
                         shutdown: shutdown_clone,
                         shutdown_tx: shutdown_tx_clone,
                         connections: connections_clone,
@@ -162,6 +208,7 @@ impl CdpServer {
 
         Ok(Self {
             port: actual_port,
+            host: bind_host,
             shutdown,
             shutdown_tx,
             connections,
@@ -187,7 +234,11 @@ impl CdpServer {
 
     /// WebSocket URL for CDP clients.
     pub fn ws_url(&self) -> String {
-        format!("ws://127.0.0.1:{}", self.port)
+        let host = match self.host {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        format!("ws://{host}:{}", self.port)
     }
 
     /// Signal the server to stop accepting new connections and ask live
@@ -222,6 +273,8 @@ struct AcceptContext {
     stealth: bool,
     profile: Option<StealthProfile>,
     options: ServerOptions,
+    limits: ServerLimits,
+    target_slots: Arc<tokio::sync::Semaphore>,
     shutdown: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     connections: Arc<AtomicUsize>,
@@ -259,6 +312,8 @@ async fn accept_loop(listener: TcpListener, context: AcceptContext) {
                 let html = Arc::clone(&context.html);
                 let profile = context.profile.clone();
                 let options = context.options.clone();
+                let limits = context.limits.clone();
+                let target_slots = Arc::clone(&context.target_slots);
                 let shutdown = Arc::clone(&context.shutdown);
                 let shutdown_rx = context.shutdown_tx.subscribe();
                 std::thread::spawn(move || {
@@ -281,6 +336,8 @@ async fn accept_loop(listener: TcpListener, context: AcceptContext) {
                             context.stealth,
                             profile,
                             options,
+                            limits,
+                            target_slots,
                             shutdown,
                             shutdown_rx,
                         )
@@ -342,12 +399,18 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection setup carries the server options and shutdown handles"
+)]
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     html: &str,
     stealth: bool,
     profile: Option<StealthProfile>,
     options: ServerOptions,
+    limits: ServerLimits,
+    target_slots: Arc<tokio::sync::Semaphore>,
     _shutdown: Arc<AtomicBool>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -382,6 +445,8 @@ async fn handle_connection(
             let html = html.clone();
             let profile = profile.clone();
             let options = options.clone();
+            let limits = limits.clone();
+            let target_slots = Arc::clone(&target_slots);
             let shutdown_rx = shutdown_rx.clone();
             let upgrade_done_tx = upgrade_done_tx.clone();
             async move {
@@ -395,12 +460,13 @@ async fn handle_connection(
                         "WebSocket handshakes with an Origin header are not allowed",
                     ));
                 }
-                if !req
-                    .headers()
-                    .get(hyper::header::HOST)
-                    .and_then(|host| host.to_str().ok())
-                    .is_some_and(is_loopback_host)
-                {
+                let host_is_allowed = limits.bind_host.is_loopback()
+                    && req
+                        .headers()
+                        .get(hyper::header::HOST)
+                        .and_then(|host| host.to_str().ok())
+                        .is_some_and(is_loopback_host);
+                if limits.bind_host.is_loopback() && !host_is_allowed {
                     return Ok(forbidden("Host must name a loopback address"));
                 }
 
@@ -449,6 +515,8 @@ async fn handle_connection(
                                 stealth,
                                 profile,
                                 options,
+                                limits,
+                                Arc::clone(&target_slots),
                                 shutdown_rx,
                             )
                             .await
@@ -510,7 +578,6 @@ enum ActorCommand {
 /// gives every page its own thread and routes CDP commands over a channel.
 struct TargetActor {
     tx: tokio::sync::mpsc::Sender<ActorCommand>,
-    info: Arc<parking_lot::Mutex<TargetInfoSnapshot>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -526,7 +593,10 @@ struct TargetSpec {
 }
 
 impl TargetActor {
-    async fn spawn(spec: TargetSpec) -> Result<Self, String> {
+    async fn spawn(spec: TargetSpec, slots: Arc<tokio::sync::Semaphore>) -> Result<Self, String> {
+        let permit = slots
+            .try_acquire_owned()
+            .map_err(|_| "server target limit reached".to_string())?;
         let TargetSpec {
             html,
             initial_url,
@@ -541,6 +611,10 @@ impl TargetActor {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let thread_info = Arc::clone(&info);
         let thread = std::thread::spawn(move || {
+            // Hold the global target slot until this thread actually exits,
+            // not just until the actor is dropped: a target stuck in a
+            // synchronous V8 call must keep counting against `max_targets`.
+            let _permit = permit;
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -588,7 +662,6 @@ impl TargetActor {
         match ready_rx.await {
             Ok(Ok(())) => Ok(Self {
                 tx,
-                info,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => Err(error),
@@ -650,6 +723,8 @@ struct BrowserConnection {
     stealth: bool,
     profile: Option<StealthProfile>,
     options: ServerOptions,
+    max_targets: usize,
+    target_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl BrowserConnection {
@@ -659,18 +734,24 @@ impl BrowserConnection {
         profile: Option<StealthProfile>,
         options: ServerOptions,
         broker: SharedFetchBroker,
+        target_slots: Arc<tokio::sync::Semaphore>,
+        max_targets_per_connection: usize,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let max_targets = max_targets_per_connection.max(1);
         let info = Arc::new(parking_lot::Mutex::new(TargetInfoSnapshot::default()));
-        let actor = TargetActor::spawn(TargetSpec {
-            html: html.to_string(),
-            initial_url: options.initial_url.clone(),
-            frame_id: "frame-1".to_string(),
-            stealth,
-            profile: profile.clone(),
-            options: options.clone(),
-            info: Arc::clone(&info),
-            broker: Arc::clone(&broker),
-        })
+        let actor = TargetActor::spawn(
+            TargetSpec {
+                html: html.to_string(),
+                initial_url: options.initial_url.clone(),
+                frame_id: "frame-1".to_string(),
+                stealth,
+                profile: profile.clone(),
+                options: options.clone(),
+                info: Arc::clone(&info),
+                broker: Arc::clone(&broker),
+            },
+            Arc::clone(&target_slots),
+        )
         .await
         .map_err(std::io::Error::other)?;
         Ok(Self {
@@ -691,14 +772,16 @@ impl BrowserConnection {
             stealth,
             profile,
             options,
+            max_targets,
+            target_slots,
         })
     }
 
     fn default_context(&self) -> String {
-        self.targets
-            .first()
-            .map(|target| target.browser_context_id.clone())
-            .unwrap_or_else(|| "context-1".to_string())
+        self.targets.first().map_or_else(
+            || "context-1".to_string(),
+            |target| target.browser_context_id.clone(),
+        )
     }
 
     fn target_index(&self, target_id: &str) -> Option<usize> {
@@ -763,6 +846,12 @@ impl BrowserConnection {
         url: &str,
         browser_context_id: Option<String>,
     ) -> Result<(String, CdpEvent), String> {
+        if self.targets.len() >= self.max_targets {
+            return Err(format!(
+                "target limit reached ({}) for this CDP connection",
+                self.max_targets
+            ));
+        }
         let target_number = self.next_target;
         self.next_target += 1;
         let session_number = self.next_session;
@@ -770,16 +859,19 @@ impl BrowserConnection {
         let target_id = format!("target-{target_number}");
         let session_id = format!("session-{session_number}");
         let info = Arc::new(parking_lot::Mutex::new(TargetInfoSnapshot::default()));
-        let actor = TargetActor::spawn(TargetSpec {
-            html: String::new(),
-            initial_url: Some(url.to_string()),
-            frame_id: format!("frame-{target_number}"),
-            stealth: self.stealth,
-            profile: self.profile.clone(),
-            options: self.options.clone(),
-            info: Arc::clone(&info),
-            broker: Arc::clone(&self.broker),
-        })
+        let actor = TargetActor::spawn(
+            TargetSpec {
+                html: String::new(),
+                initial_url: Some(url.to_string()),
+                frame_id: format!("frame-{target_number}"),
+                stealth: self.stealth,
+                profile: self.profile.clone(),
+                options: self.options.clone(),
+                info: Arc::clone(&info),
+                broker: Arc::clone(&self.broker),
+            },
+            Arc::clone(&self.target_slots),
+        )
         .await?;
 
         self.targets.push(TargetState {
@@ -1021,18 +1113,33 @@ async fn navigate_page(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection setup carries the server options, limits and shutdown handles"
+)]
 async fn handle_ws_connection(
     mut ws: hpx_yawc::WebSocket<hpx_yawc::HttpStream>,
     html: &str,
     stealth: bool,
     profile: Option<StealthProfile>,
     options: ServerOptions,
+    limits: ServerLimits,
+    target_slots: Arc<tokio::sync::Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let command_timeout = options.command_timeout;
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let broker = Arc::new(FetchBroker::new(event_tx));
-    let mut connection =
-        BrowserConnection::new(html, stealth, profile, options, Arc::clone(&broker)).await?;
+    let mut connection = BrowserConnection::new(
+        html,
+        stealth,
+        profile,
+        options,
+        Arc::clone(&broker),
+        target_slots,
+        limits.max_targets_per_connection,
+    )
+    .await?;
     let (completion_tx, mut completion_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, Vec<CdpEvent>)>();
 
@@ -1068,8 +1175,8 @@ async fn handle_ws_connection(
                     continue;
                 }
 
-                if req.method.starts_with("Target.") {
-                    if let Some(result) = connection.handle_target(&req).await {
+                if req.method.starts_with("Target.")
+                    && let Some(result) = connection.handle_target(&req).await {
                         let (response, events) = result;
                         for event in events {
                             ws.send(Frame::text(to_json(&event))).await?;
@@ -1077,7 +1184,6 @@ async fn handle_ws_connection(
                         ws.send(Frame::text(response)).await?;
                         continue;
                     }
-                }
 
                 // Browser-level commands do not belong to any target. Keep
                 // `Browser.getVersion` working after the last target has been
@@ -1104,7 +1210,19 @@ async fn handle_ws_connection(
                 };
                 let completion_tx = completion_tx.clone();
                 tokio::spawn(async move {
-                    let result = BrowserConnection::dispatch_handle(handle, req).await;
+                    let id = req.id;
+                    let result = match tokio::time::timeout(
+                        command_timeout,
+                        BrowserConnection::dispatch_handle(handle, req),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => (
+                            to_json(&CdpError::internal(id, "CDP command timed out")),
+                            Vec::new(),
+                        ),
+                    };
                     let _ = completion_tx.send(result);
                 });
             }
@@ -1389,10 +1507,10 @@ mod tests {
         if len < 126 {
             frame.push(len as u8 | 0x80); // masked
         } else if len < 65536 {
-            frame.push(126 | 0x80);
+            frame.push(0x7E | 0x80);
             frame.extend_from_slice(&(len as u16).to_be_bytes());
         } else {
-            frame.push(127 | 0x80);
+            frame.push(0x7F | 0x80);
             frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
         let mask: [u8; 4] = rand::random();
@@ -1488,7 +1606,7 @@ mod tests {
             for h in handles {
                 results.push(h.await.unwrap());
             }
-            results.sort();
+            results.sort_unstable();
             assert_eq!(results, (0..10).collect::<Vec<_>>());
 
             drop(server);

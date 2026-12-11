@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, hash::BuildHasher};
 
 use ahash::AHashSet;
 
@@ -128,10 +128,10 @@ pub fn extract_resource_urls(dom: &Dom) -> Vec<ResourceUrl> {
         if !visited.insert(id) {
             continue;
         }
-        if let Some(resource) = extract_from_element(dom, id) {
-            if seen.insert(resource.url.clone()) {
-                results.push(resource);
-            }
+        if let Some(resource) = extract_from_element(dom, id)
+            && seen.insert(resource.url.clone())
+        {
+            results.push(resource);
         }
         // push children in reverse so we visit in document order
         let children = dom.children(id);
@@ -188,10 +188,10 @@ enum FetchOutcome {
 /// Respects `block_types` — blocked resources are skipped.
 /// Caps concurrent requests at `max_concurrent` (default 6).
 /// Individual resource timeout: 5s. Total timeout: 15s.
-pub async fn fetch_resources(
+pub async fn fetch_resources<S: BuildHasher>(
     client: &crate::net::HttpClient,
     urls: Vec<ResourceUrl>,
-    block_types: &HashSet<ResourceType>,
+    block_types: &HashSet<ResourceType, S>,
     max_concurrent: usize,
 ) -> Vec<LoadedResource> {
     fetch_resources_with_log(client, urls, block_types, max_concurrent)
@@ -200,10 +200,10 @@ pub async fn fetch_resources(
 }
 
 /// Like [`fetch_resources`], but also returns the per-request network log.
-pub async fn fetch_resources_with_log(
+pub async fn fetch_resources_with_log<S: BuildHasher>(
     client: &crate::net::HttpClient,
     urls: Vec<ResourceUrl>,
-    block_types: &HashSet<ResourceType>,
+    block_types: &HashSet<ResourceType, S>,
     max_concurrent: usize,
 ) -> (Vec<LoadedResource>, Vec<NetworkResource>) {
     let filtered = filter_by_block_types(urls, block_types);
@@ -233,6 +233,7 @@ pub async fn fetch_resources_with_log(
                 match result {
                     Ok(Ok(resp)) => {
                         let content_type = resp.headers.get("content-type").cloned();
+                        let content = resp.text();
                         let network = NetworkResource {
                             url: resp.url.clone(),
                             request_type: cdp_request_type(resource.resource_type),
@@ -243,13 +244,13 @@ pub async fn fetch_resources_with_log(
                                 .map(|(name, value)| (name.clone(), value.clone()))
                                 .collect(),
                             mime_type: content_type.clone(),
-                            body: resp.body.clone(),
+                            body: resp.body,
                             error: None,
                         };
                         let loaded = LoadedResource {
-                            url: resp.url.clone(),
+                            url: resp.url,
                             resource_type: resource.resource_type,
-                            content: resp.text(),
+                            content,
                             content_type,
                         };
                         Some(FetchOutcome::Loaded { loaded, network })
@@ -308,9 +309,9 @@ pub fn cdp_request_type(resource_type: ResourceType) -> &'static str {
 }
 
 /// Filter resources by blocked types.
-pub fn filter_by_block_types(
+pub fn filter_by_block_types<S: BuildHasher>(
     resources: Vec<ResourceUrl>,
-    block_types: &HashSet<ResourceType>,
+    block_types: &HashSet<ResourceType, S>,
 ) -> Vec<ResourceUrl> {
     resources
         .into_iter()
@@ -690,7 +691,7 @@ mod tests {
 
         assert_eq!(loaded.len(), 3);
         let mut contents: Vec<&str> = loaded.iter().map(|r| r.content.as_str()).collect();
-        contents.sort();
+        contents.sort_unstable();
         assert_eq!(contents, vec!["PNGDATA", "alert(1)", "body{}"]);
     }
 

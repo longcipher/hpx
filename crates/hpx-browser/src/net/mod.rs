@@ -16,8 +16,17 @@ use std::{collections::HashMap, sync::Arc};
 
 use arc_swap::ArcSwap;
 pub use cookies::CookieJar;
+use futures_util::StreamExt as _;
 use hpx::dns::{Addrs, Name, Resolve, Resolving};
 use tokio::sync::Mutex;
+
+/// Hard cap for one browser response body.
+///
+/// A hostile page must not be able to make the process allocate an unbounded
+/// `Vec` by pointing at a multi-gigabyte resource. 64 MiB covers normal HTML,
+/// scripts, styles and most images; larger media is rejected and reported as a
+/// network error instead of exhausting memory.
+const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 use url::Url;
 
 /// DNS resolver that drops forbidden addresses before the connector sees
@@ -69,6 +78,13 @@ impl Resolve for SsrfResolver {
 
 /// Fetch `credentials` mode for JS-originated requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(feature = "v8"), not(test)),
+    expect(
+        dead_code,
+        reason = "only the V8 fetch extension constructs Omit/SameOrigin; the native request path always uses Include"
+    )
+)]
 pub(crate) enum CredentialsMode {
     /// Never send cookies.
     Omit,
@@ -78,6 +94,13 @@ pub(crate) enum CredentialsMode {
     Include,
 }
 
+#[cfg_attr(
+    all(not(feature = "v8"), not(test)),
+    expect(
+        dead_code,
+        reason = "only the V8 fetch extension parses a Fetch credentials mode"
+    )
+)]
 impl CredentialsMode {
     pub(crate) fn parse(value: &str) -> Self {
         match value {
@@ -178,9 +201,50 @@ pub struct Response {
     pub timings: TimingStats,
 }
 
+/// Extract the `charset` parameter from a Content-Type value.
+fn charset_from_content_type(value: &str) -> Option<&str> {
+    value.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// Sniff a `charset` declaration from the first few KiB of an HTML document.
+fn sniff_meta_charset(body: &[u8]) -> Option<String> {
+    let head = &body[..body.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    let lower = text.to_ascii_lowercase();
+    let index = lower.find("charset")?;
+    let rest = text.get(index + "charset".len()..)?;
+    let rest =
+        rest.trim_start_matches(|c: char| c == '=' || c == '"' || c == '\'' || c.is_whitespace());
+    let end = rest
+        .find(|c: char| c == ';' || c == '"' || c == '\'' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let label = &rest[..end];
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+/// Decode a response body using the HTTP charset, an HTML meta declaration,
+/// or UTF-8 as the final fallback.
+pub(crate) fn decode_body(body: &[u8], content_type: Option<&str>) -> String {
+    let label = content_type
+        .and_then(charset_from_content_type)
+        .map(str::to_string)
+        .or_else(|| sniff_meta_charset(body))
+        .unwrap_or_else(|| "utf-8".to_string());
+    let encoding = encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(body).0.into_owned()
+}
+
 impl Response {
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).to_string()
+        decode_body(
+            &self.body,
+            self.headers.get("content-type").map(String::as_str),
+        )
     }
 
     pub fn ok(&self) -> bool {
@@ -257,6 +321,10 @@ pub struct HttpClient {
     session: Arc<SharedSession>,
     cookies: Arc<Mutex<CookieJar>>,
     accept_ch_origins: scc::HashSet<String>,
+    #[expect(
+        dead_code,
+        reason = "reserved for H1-only host routing; kept in the shared session for that feature"
+    )]
     h1_only_hosts: scc::HashSet<String>,
     browser_profile: hpx::BrowserProfile,
     allow_private_network: bool,
@@ -305,7 +373,7 @@ impl HttpClient {
             self.emulation.clone(),
         )
         .map(|mut client| {
-            client.default_headers = self.default_headers.clone();
+            client.default_headers.clone_from(&self.default_headers);
             client.allow_private_network(config.allow_private_network)
         })
     }
@@ -444,14 +512,14 @@ impl HttpClient {
     // ----- Request methods -----
 
     /// Perform a GET request.
-    #[deprecated(note = "Use HttpClient::request() instead")]
+    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
     pub async fn get(&self, url: &str) -> Result<Response, NetError> {
         self.request("GET", url, None, &[], RedirectPolicy::Manual)
             .await
     }
 
     /// GET with extra headers.
-    #[deprecated(note = "Use HttpClient::request() instead")]
+    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
     pub async fn get_with_headers(
         &self,
         url: &str,
@@ -462,7 +530,10 @@ impl HttpClient {
     }
 
     /// Fetch-API-style GET with `accept: */*` semantics.
-    #[deprecated(note = "Use HttpClient::request() with explicit headers instead")]
+    #[deprecated(
+        since = "2.6.1",
+        note = "Use HttpClient::request() with explicit headers instead"
+    )]
     pub async fn fetch_get(
         &self,
         url: &str,
@@ -480,7 +551,10 @@ impl HttpClient {
     }
 
     /// Fetch-API-style POST with raw bytes.
-    #[deprecated(note = "Use HttpClient::request() with explicit headers instead")]
+    #[deprecated(
+        since = "2.6.1",
+        note = "Use HttpClient::request() with explicit headers instead"
+    )]
     pub async fn fetch_post_bytes(
         &self,
         url: &str,
@@ -499,7 +573,7 @@ impl HttpClient {
     }
 
     /// Perform a POST request with a string body.
-    #[deprecated(note = "Use HttpClient::request() instead")]
+    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
     pub async fn post(&self, url: &str, body: &str) -> Result<Response, NetError> {
         self.request(
             "POST",
@@ -512,7 +586,7 @@ impl HttpClient {
     }
 
     /// POST with extra headers.
-    #[deprecated(note = "Use HttpClient::request() instead")]
+    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
     pub async fn post_with_headers(
         &self,
         url: &str,
@@ -530,7 +604,7 @@ impl HttpClient {
     }
 
     /// POST with raw bytes and extra headers.
-    #[deprecated(note = "Use HttpClient::request() instead")]
+    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
     pub async fn post_bytes_with_headers(
         &self,
         url: &str,
@@ -548,14 +622,20 @@ impl HttpClient {
     }
 
     /// GET with explicit redirect following.
-    #[deprecated(note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead")]
+    #[deprecated(
+        since = "2.6.1",
+        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
+    )]
     pub async fn get_follow(&self, url: &str, max_redirects: u8) -> Result<Response, NetError> {
         self.request("GET", url, None, &[], RedirectPolicy::Follow(max_redirects))
             .await
     }
 
     /// GET with extra headers and redirect following.
-    #[deprecated(note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead")]
+    #[deprecated(
+        since = "2.6.1",
+        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
+    )]
     pub async fn get_follow_with_headers(
         &self,
         url: &str,
@@ -573,7 +653,10 @@ impl HttpClient {
     }
 
     /// POST with redirect following. 307/308 preserve the body.
-    #[deprecated(note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead")]
+    #[deprecated(
+        since = "2.6.1",
+        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
+    )]
     pub async fn post_follow(
         &self,
         url: &str,
@@ -591,7 +674,10 @@ impl HttpClient {
     }
 
     /// POST with raw bytes and redirect following.
-    #[deprecated(note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead")]
+    #[deprecated(
+        since = "2.6.1",
+        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
+    )]
     pub async fn post_bytes_follow(
         &self,
         url: &str,
@@ -729,12 +815,11 @@ impl HttpClient {
 
         // SSRF check — reject private/special-use IPs unless explicitly allowed.
         // Uses DNS resolution to prevent DNS rebinding attacks.
-        if !self.allow_private_network {
-            if let Some(host) = parsed.host_str() {
-                if crate::net::ssrf::is_forbidden_resolved(host).await {
-                    return Err(NetError::Ssrf(host.to_string()));
-                }
-            }
+        if !self.allow_private_network
+            && let Some(host) = parsed.host_str()
+            && crate::net::ssrf::is_forbidden_resolved(host).await
+        {
+            return Err(NetError::Ssrf(host.to_string()));
         }
 
         let builder = match method {
@@ -829,10 +914,17 @@ impl HttpClient {
             }
         }
 
-        let body = hpx_resp
-            .bytes()
-            .await
-            .map_err(|e| NetError::Http(format!("failed to read body: {e}")))?;
+        let mut body = Vec::new();
+        let mut stream = Box::pin(hpx_resp.bytes_stream());
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| NetError::Http(format!("failed to read body: {e}")))?;
+            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BODY_BYTES {
+                return Err(NetError::Http(format!(
+                    "response body exceeds the {MAX_RESPONSE_BODY_BYTES}-byte browser limit"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
 
         // Learn Accept-CH
         let host = parsed.host_str().unwrap_or("");
@@ -849,7 +941,7 @@ impl HttpClient {
             status_text,
             headers,
             set_cookies,
-            body: body.to_vec(),
+            body,
             url: url.to_string(),
             accept_ch_upgrade: upgrade,
             timings: TimingStats::default(),
@@ -880,6 +972,22 @@ fn resolve_redirect(current_url: &str, location: &str) -> Result<String, NetErro
 #[expect(deprecated, reason = "tests exercise deprecated header handling")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_body_uses_the_content_type_charset() {
+        let (encoded, _, _) = encoding_rs::WINDOWS_1252.encode("café");
+        assert_eq!(
+            decode_body(&encoded, Some("text/html; charset=windows-1252")),
+            "café"
+        );
+    }
+
+    #[test]
+    fn decode_body_sniffs_a_meta_charset() {
+        let (encoded, _, _) = encoding_rs::WINDOWS_1252
+            .encode("<html><head><meta charset=\"windows-1252\"></head><body>café</body></html>");
+        assert!(decode_body(&encoded, Some("text/html")).contains("café"));
+    }
 
     #[test]
     fn client_creates_successfully() {
@@ -1366,8 +1474,10 @@ mod tests {
 
         let mut b = b;
         b.set_allow_private_network(false);
-        let mut config = NetConfig::default();
-        config.allow_private_network = true;
+        let config = NetConfig {
+            allow_private_network: true,
+            ..Default::default()
+        };
         assert!(b.with_config(&config).is_ok());
         assert!(
             HttpClient::with_session_proxy_and_emulation(
@@ -1487,7 +1597,7 @@ mod tests {
         let page: url::Url = "https://example.com/page".parse().expect("page");
         let same: url::Url = "https://example.com/other".parse().expect("same");
         let cross: url::Url = "https://cdn.example.com/x".parse().expect("cross");
-        assert!(CredentialsMode::Omit == CredentialsMode::parse("omit"));
+        assert_eq!(CredentialsMode::Omit, CredentialsMode::parse("omit"));
         assert!(!CredentialsMode::Omit.allows(Some(&page), &same));
         assert!(CredentialsMode::SameOrigin.allows(Some(&page), &same));
         assert!(!CredentialsMode::SameOrigin.allows(Some(&page), &cross));

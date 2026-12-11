@@ -3813,6 +3813,7 @@ dependencies = [
  "deno_error",
  "dom_query",
  "dom_smoothie",
+ "encoding_rs",
  "fontdb",
  "futures-util",
  "hotpath",
