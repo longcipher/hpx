@@ -1,6 +1,6 @@
 [package]
 name = "hpx-http2"
-version = "2.6.1"
+version = "2.6.2"
 description = "HTTP/2 client and server (vendored fork of hyperium/h2 with fingerprint extensions)"
 license = "MIT"
 authors = [

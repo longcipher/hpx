@@ -16,7 +16,7 @@ exclude = [
 resolver = "3"
 
 [workspace.package]
-version = "2.6.1"
+version = "2.6.2"
 edition = "2024"
 authors = ["Akagi201 <akagi201@gmail.com>"]
 license = "Apache-2.0"
@@ -213,14 +213,14 @@ unused_dependencies = "warn"
 # kept together in one place. On a version bump, update [workspace.package]
 # below and these eight lines (single find/replace). Each crate's own version
 # still uses `version.workspace = true` in its manifest.
-hpx = { path = "crates/hpx", version = "2.6.1" }
-hpx-browser = { path = "crates/hpx-browser", version = "2.6.1" }
-hpx-dl = { path = "crates/hpx-dl", version = "2.6.1" }
-hpx-emulation = { path = "crates/hpx-emulation", version = "2.6.1" }
-hpx-h3 = { path = "crates/hpx-h3", version = "2.6.1" }
-hpx-http2 = { path = "crates/hpx-http2", version = "2.6.1" }
-hpx-mcp = { path = "crates/hpx-mcp", version = "2.6.1" }
-hpx-yawc = { path = "crates/yawc", version = "2.6.1" }
+hpx = { path = "crates/hpx", version = "2.6.2" }
+hpx-browser = { path = "crates/hpx-browser", version = "2.6.2" }
+hpx-dl = { path = "crates/hpx-dl", version = "2.6.2" }
+hpx-emulation = { path = "crates/hpx-emulation", version = "2.6.2" }
+hpx-h3 = { path = "crates/hpx-h3", version = "2.6.2" }
+hpx-http2 = { path = "crates/hpx-http2", version = "2.6.2" }
+hpx-mcp = { path = "crates/hpx-mcp", version = "2.6.2" }
+hpx-yawc = { path = "crates/yawc", version = "2.6.2" }
 
 # external crates
 ahash = "0.8.17"
