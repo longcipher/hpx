@@ -244,7 +244,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Performance & Benchmarking
 
 - **New benchmarking suite** in `benches/` directory
-  - Comparative benchmarks against fastwebsockets, uWebSockets, and tokio-tungstenite
+  - Comparative benchmarks against uWebSockets and tokio-tungstenite
   - Load testing tool (`load_test.c`) for stress testing
   - Automated benchmark runner with visualization (`run.js`)
   - See `benches/README.md` for usage instructions

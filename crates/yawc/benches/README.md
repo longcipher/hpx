@@ -49,7 +49,6 @@ The benchmark suite tests all libraries across different scenarios:
 **Libraries tested:**
 
 - **yawc** (this crate)
-- **fastwebsockets** (Rust)
 - **uWebSockets** (C++)
 - **tokio-tungstenite** (Rust)
 

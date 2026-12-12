@@ -19,12 +19,6 @@ const targets = [
     name: "yawc",
     server: "../target/release/examples/yawc_echo_server",
   },
-  // https://github.com/denoland/fastwebsockets
-  {
-    port: 8080,
-    name: "fastwebsockets",
-    server: "./fastwebsockets/target/release/examples/echo_server",
-  },
   // https://github.com/uNetworking/uWebSockets
   { port: 9001, name: "uWebSockets", server: "./uWebSockets/EchoServer" },
   // https://github.com/snapview/tokio-tungstenite

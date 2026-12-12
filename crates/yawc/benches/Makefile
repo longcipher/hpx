@@ -36,15 +36,7 @@ setup-all: setup
 	@echo "==> Building yawc echo_server..."
 	@cd .. && cargo build --release --example yawc_echo_server
 
-	# 2. Clone and build fastwebsockets
-	@echo ""
-	@echo "==> Setting up fastwebsockets..."
-	@if [ ! -d "$(PARENT_DIR)/fastwebsockets" ]; then \
-		cd $(PARENT_DIR) && git clone https://github.com/denoland/fastwebsockets.git; \
-	fi
-	@cd $(PARENT_DIR)/fastwebsockets && cargo build --release --example echo_server --features upgrade
-
-	# 3. Clone and build uWebSockets
+	# 2. Clone and build uWebSockets
 	@echo ""
 	@echo "==> Setting up uWebSockets..."
 	@if [ ! -d "$(PARENT_DIR)/uWebSockets" ]; then \
@@ -56,7 +48,7 @@ setup-all: setup
 	@echo "Building uWebSockets EchoServer example..."
 	@cd $(PARENT_DIR)/uWebSockets && WITH_OPENSSL=1 CFLAGS="$(OPENSSL_FLAGS)" CXXFLAGS="$(OPENSSL_FLAGS)" $(MAKE) examples
 
-	# 4. Clone and build tokio-tungstenite
+	# 3. Clone and build tokio-tungstenite
 	@echo ""
 	@echo "==> Setting up tokio-tungstenite..."
 	@if [ ! -d "$(PARENT_DIR)/tokio-tungstenite" ]; then \

@@ -6,9 +6,6 @@
 // Copyright (c) 2016 Jason Housley
 // Licensed under both MIT and Apache 2.0 licenses
 //
-// Modifications made by:
-// Copyright 2023 Divy Srivastava <dj.srivastava23@gmail.com>
-//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // You may obtain a copy of the License at:
 // http://www.apache.org/licenses/LICENSE-2.0

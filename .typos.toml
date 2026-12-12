@@ -6,7 +6,5 @@ extend-exclude = [
 ]
 
 [default.extend-words]
-Divy = "Divy"
-divy = "divy"
 WRK = "WRK"
 EDE = "EDE"
