@@ -115,15 +115,19 @@ impl InsertWithNameRef {
         }
     }
 
-    pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
+    pub fn encode<W: BufMut>(
+        &self,
+        scratch: &mut Vec<u8>,
+        buf: &mut W,
+    ) -> Result<(), prefix_string::Error> {
         match self {
             InsertWithNameRef::Static { index, value } => {
                 prefix_int::encode(6, 0b11, *index as u64, buf);
-                prefix_string::encode(8, 0, value, buf)?;
+                prefix_string::encode(8, 0, value, scratch, buf)?;
             }
             InsertWithNameRef::Dynamic { index, value } => {
                 prefix_int::encode(6, 0b10, *index as u64, buf);
-                prefix_string::encode(8, 0, value, buf)?;
+                prefix_string::encode(8, 0, value, scratch, buf)?;
             }
         }
         Ok(())
@@ -158,9 +162,13 @@ impl InsertWithoutNameRef {
         Ok(Some(Self::new(name, value)))
     }
 
-    pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
-        prefix_string::encode(6, 0b01, &self.name, buf)?;
-        prefix_string::encode(8, 0, &self.value, buf)?;
+    pub fn encode<W: BufMut>(
+        &self,
+        scratch: &mut Vec<u8>,
+        buf: &mut W,
+    ) -> Result<(), prefix_string::Error> {
+        prefix_string::encode(6, 0b01, &self.name, scratch, buf)?;
+        prefix_string::encode(8, 0, &self.value, scratch, buf)?;
         Ok(())
     }
 }
@@ -336,8 +344,9 @@ mod test {
     #[test]
     fn insert_with_name_ref() {
         let instruction = InsertWithNameRef::new_static(0, "value");
+        let mut scratch = Vec::new();
         let mut buf = vec![];
-        instruction.encode(&mut buf).unwrap();
+        instruction.encode(&mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(InsertWithNameRef::decode(&mut read), Ok(Some(instruction)));
     }
@@ -345,13 +354,31 @@ mod test {
     #[test]
     fn insert_without_name_ref() {
         let instruction = InsertWithoutNameRef::new("name", "value");
+        let mut scratch = Vec::new();
         let mut buf = vec![];
-        instruction.encode(&mut buf).unwrap();
+        instruction.encode(&mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(
             InsertWithoutNameRef::decode(&mut read),
             Ok(Some(instruction))
         );
+    }
+
+    #[test]
+    fn insert_without_name_ref_reuses_scratch_across_encodes() {
+        let instruction = InsertWithoutNameRef::new("name", "value");
+        let mut scratch = Vec::new();
+        let mut first = Vec::new();
+        instruction.encode(&mut scratch, &mut first).unwrap();
+        let capacity = scratch.capacity();
+        assert!(capacity > 0);
+        assert!(scratch.is_empty());
+
+        let mut second = Vec::new();
+        instruction.encode(&mut scratch, &mut second).unwrap();
+        assert_eq!(scratch.capacity(), capacity);
+        assert!(scratch.is_empty());
+        assert_eq!(second, first);
     }
 
     #[test]

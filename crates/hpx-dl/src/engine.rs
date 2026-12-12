@@ -53,6 +53,7 @@ const MAX_REDIRECTS: usize = 10;
 
 /// Configuration for the download engine.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct EngineConfig {
     /// Maximum number of concurrent downloads.
     pub max_concurrent_downloads: usize,
@@ -169,6 +170,13 @@ impl EngineBuilder {
     #[must_use]
     pub const fn max_connections(mut self, n: usize) -> Self {
         self.config.max_connections_per_download = n;
+        self
+    }
+
+    /// Set the minimum segment size used to split downloads.
+    #[must_use]
+    pub const fn min_segment_size(mut self, bytes: u64) -> Self {
+        self.config.min_segment_size = bytes;
         self
     }
 
@@ -1707,6 +1715,14 @@ mod tests {
             records.insert(download.id, download.clone());
             Ok(())
         }
+    }
+
+    #[test]
+    fn engine_config_default_scheduler_coalesce_delay_is_fifty_milliseconds() {
+        assert_eq!(
+            EngineConfig::default().scheduler_coalesce_delay,
+            Duration::from_millis(50)
+        );
     }
 
     #[test]

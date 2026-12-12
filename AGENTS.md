@@ -41,7 +41,8 @@ just doctest
 Commit hooks run in two stages (`just hooks` runs both). Pre-commit runs the
 fast checks: fmt, cargo sort, rumdl, file hygiene, and Kingfisher. Pre-push runs
 clippy with `-D warnings`, the nextest suite, doctests, and the rustls-backend
-tests, so per-push CI is only `cargo check` and the full gate runs nightly.
+tests, so per-push CI runs `cargo check` and `cargo deny check` (supply-chain)
+and the full gate runs nightly.
 
 Never commit a real credential: keep `.env` and `.envrc` untracked, and
 commit a placeholder `.env.example` instead.
@@ -69,12 +70,12 @@ temp file and run `cargo mutants --in-diff <diff-file>` for that file only, with
 - Cargo's native `unused_dependencies` lint is the unused-dependency gate; `getrandom` is declared for wasm builds only, in `crates/yawc`'s wasm32 target-specific dependencies.
 - Mutation testing is configured in `.cargo/mutants.toml` (nextest as the test tool, vendored `crates/hpx-h3` excluded). A surviving mutant means a missing assertion.
 - Building the browser stack needs the native packages `libfreetype-dev` and `libfontconfig1-dev`.
-- Workspace MSRV is Rust 1.100. Prefer newly stabilized features and APIs over older workarounds; do not add feature gates for anything already stable in 1.100.
+- Workspace MSRV is Rust 1.100.1. Prefer newly stabilized features and APIs over older workarounds; do not add feature gates for anything already stable in 1.100.
 - `[workspace.lints.cargo]` enables Cargo's native `unused_dependencies` lint, the only unused-dependency check; do not reintroduce a third-party checker. Its level is `warn`, and `.cargo/config.toml` sets `build.warnings = "deny"` so a finding fails the gate.
 - `.cargo/config.toml` sets resolver `incompatible-rust-versions = "fallback"` (MSRV-aligned resolution) and `registry.global-min-publish-age = "2 days"` (Rust 1.100 dependency cooldown); keep both. `just check-config-docs` asserts these keys are active rather than commented out.
 - `just no-test-deps` keeps `proptest`, `arbitrary` and `test-fuzz` out of the default dependency graph of the `hpx` crate.
 - `just check-feature-matrix` (`cargo hack --each-feature`) is a diagnostic, not a gate: `hpx --no-default-features` and `hpx-streams --features hotpath` still have pre-existing feature debt. `just check-feature-propagation` (`zepter`) is a blocking nightly gate for feature forwarding between workspace crates. `just check-publish-features` still reproduces `cargo publish --verify` exactly.
-- Nightly CI has an explicit MSRV 1.100.1 job that clears `RUSTFLAGS` and the compiler wrapper before checking at the MSRV.
+- Nightly CI has an explicit MSRV 1.100.1 job that clears `RUSTFLAGS` and the compiler wrapper before checking at the MSRV. Nightly `just ci` also runs `check-feature-lints` (`cargo clippy` on the feature sets real consumers select); both are part of the full gate.
 
 ## Dependency choices
 

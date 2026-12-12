@@ -356,6 +356,7 @@ impl DynamicTable {
         Ok(())
     }
 
+    /// Callers update `name_map` and `field_map` after this insert; `evict` drops their stale entries.
     fn insert(&mut self, field: HeaderField) -> Result<Option<usize>, Error> {
         if self.max_size == 0 {
             return Ok(None);
@@ -973,6 +974,42 @@ mod tests {
             assert_eq!(encoder.find_name(b"foo"), DynamicLookupResult::NotFound);
             encoder.commit(2);
         }
+    }
+
+    #[test]
+    fn encoder_maps_match_fields_after_eviction() {
+        let mut table = build_table();
+        table.set_max_size(95).unwrap();
+
+        let field_a = HeaderField::new("foo", "bar");
+        let field_b = HeaderField::new("baz", "quxx");
+        let field_c = HeaderField::new("quux", "corge");
+        table.put(field_a.clone()).unwrap();
+        table.put(field_b.clone()).unwrap();
+
+        {
+            let mut encoder = table.encoder(STREAM_ID);
+            assert_eq!(
+                encoder.insert(&field_c),
+                Ok(DynamicInsertionResult::Inserted {
+                    postbase: 0,
+                    absolute: 3,
+                })
+            );
+            encoder.commit(3);
+        }
+
+        let encoder = table.encoder(STREAM_ID);
+        assert_eq!(encoder.base, 2);
+        assert_eq!(encoder.table.fields, &[field_b.clone(), field_c.clone()]);
+        assert_eq!(encoder.table.name_map.len(), 2);
+        assert_eq!(encoder.table.name_map.get(&field_a.name), None);
+        assert_eq!(encoder.table.name_map.get(&field_b.name), Some(&2));
+        assert_eq!(encoder.table.name_map.get(&field_c.name), Some(&3));
+        assert_eq!(encoder.table.field_map.len(), 2);
+        assert_eq!(encoder.table.field_map.get(&field_a), None);
+        assert_eq!(encoder.table.field_map.get(&field_b), Some(&2));
+        assert_eq!(encoder.table.field_map.get(&field_c), Some(&3));
     }
 
     #[test]

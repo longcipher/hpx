@@ -725,6 +725,7 @@ impl From<H3Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::CoreError;
 
     fn assert_send<T: Send>() {}
     fn assert_sync<T: Sync>() {}
@@ -755,6 +756,38 @@ mod tests {
         assert!(link.source().is_some());
         assert_send::<Error>();
         assert_sync::<Error>();
+    }
+
+    #[test]
+    fn core_error_reclassification_display_and_source_are_preserved() {
+        let io = Error::from(CoreError::new_io(io::Error::other("io")));
+        assert_eq!(io.to_string(), "I/O error: connection error");
+        assert!(!io.is_request());
+
+        let source = StdError::source(&io).and_then(|source| source.downcast_ref::<CoreError>());
+        assert_eq!(source.map(CoreError::is_io), Some(true));
+        assert_eq!(
+            source
+                .and_then(|source| StdError::source(source))
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .map(ToString::to_string),
+            Some(String::from("io"))
+        );
+
+        let body_write = Error::body_write("write");
+        assert_eq!(body_write.to_string(), "error writing body: write");
+        assert!(!body_write.is_request());
+
+        let shutdown = Error::shutdown("shutdown");
+        assert_eq!(
+            shutdown.to_string(),
+            "error shutting down connection: shutdown"
+        );
+        assert!(!shutdown.is_request());
+
+        let http2 = Error::http2("h2");
+        assert_eq!(http2.to_string(), "HTTP/2 error: h2");
+        assert!(!http2.is_request());
     }
 
     #[test]

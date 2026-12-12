@@ -40,6 +40,8 @@
 - `hpx-yawc` now declares and ships the MPL-2.0 license of its upstream fork instead of the workspace Apache-2.0.
 - `hpx::Error` now preserves the concrete transport kind (`is_io`, `is_body_write`, `is_shutdown`, `is_http2`) for core failures instead of flattening them into a request error; `is_request()` is `false` for those errors and the display text changes accordingly.
 - HTTP/1 chunked trailers carrying `Content-Length`, `Transfer-Encoding`, or `Trailer` are rejected as invalid framing instead of being surfaced to the caller.
+- `hpx-dl`'s `EngineConfig` is `#[non_exhaustive]` and exposes `scheduler_coalesce_delay` (default 50 ms) as a public configuration field. The `hpx-cli dl` command overrides it to 5 ms. Existing users must configure it through `EngineBuilder`.
+- The hpx CLI build and hpx-dl example builds now also lint the feature sets real consumers select (`check-feature-lints`). Per-push CI runs `cargo deny check` in addition to `cargo check`.
 
 ### Fixed
 
@@ -49,7 +51,11 @@
 - `TcpTuning::apply` keeps applying the remaining options when one is unsupported by the kernel or container, and reports the first real socket error afterwards.
 - The connection-pool prewarm lead is capped at half the retirement window when `stale_after` is much larger than `idle_timeout`.
 - `BookSync` bounds the resync buffer (`DEFAULT_MAX_BUFFERED_DELTAS`, configurable with `with_max_buffered`) and reports `BufferLimitReached` instead of growing without limit.
+- CSP host-source expressions with a path now enforce that path when matching URLs; previously the path was parsed but ignored, allowing resources outside the declared directory.
+- QPACK Huffman encoding no longer uses a thread-local scratch buffer; each encoder instance owns its scratch, removing a reentrancy panic and cross-connection coupling.
+- CSV frame decoding resets the `csv_core` reader on every error path and shrinks reused buffers after large records.
 
 ### Documentation
 
 - `docs/transport-runtime-decisions.md` records why the workspace keeps `quinn` and `tokio`, does not ship kernel TLS offload, and does not split WebSocket frames across `writev`.
+- `specs/2026-06-14-01-perf-security-hardening/design.md` records the HTTP/1 trailer rejection, the public error-kind preservation, and the recovery-layer contract that the performance work introduced.

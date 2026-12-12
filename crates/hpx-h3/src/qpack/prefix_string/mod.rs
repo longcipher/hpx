@@ -2,7 +2,7 @@ mod bitwin;
 mod decode;
 mod encode;
 
-use std::{cell::RefCell, convert::TryInto, fmt, num::TryFromIntError};
+use std::{convert::TryInto, fmt, num::TryFromIntError};
 
 use bytes::{Buf, BufMut};
 
@@ -13,12 +13,6 @@ pub use self::{
     encode::Error as HuffmanEncodingError,
 };
 use crate::qpack::prefix_int::{self, Error as IntegerError};
-
-thread_local! {
-    /// Reused Huffman output buffer; strings are encoded one at a time on a
-    /// thread, so one scratch allocation covers every header value.
-    static HUFFMAN_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -64,14 +58,25 @@ pub fn decode<B: Buf>(size: u8, buf: &mut B) -> Result<Vec<u8>, Error> {
     Ok(value)
 }
 
-pub fn encode<B: BufMut>(size: u8, flags: u8, value: &[u8], buf: &mut B) -> Result<(), Error> {
-    HUFFMAN_SCRATCH.with(|scratch| {
-        let mut encoded = scratch.borrow_mut();
-        encode_into(value, &mut encoded)?;
-        prefix_int::encode(size - 1, flags << 1 | 1, encoded.len().try_into()?, buf);
-        buf.put_slice(&encoded);
-        Ok(())
-    })
+pub fn encode<B: BufMut>(
+    size: u8,
+    flags: u8,
+    value: &[u8],
+    scratch: &mut Vec<u8>,
+    buf: &mut B,
+) -> Result<(), Error> {
+    encode_into(value, scratch)?;
+    let len: u64 = match scratch.len().try_into() {
+        Ok(len) => len,
+        Err(error) => {
+            scratch.clear();
+            return Err(error.into());
+        }
+    };
+    prefix_int::encode(size - 1, flags << 1 | 1, len, buf);
+    buf.put_slice(scratch);
+    scratch.clear();
+    Ok(())
 }
 
 impl From<HuffmanEncodingError> for Error {
@@ -112,7 +117,8 @@ mod tests {
     #[test]
     fn codec_6() {
         let mut buf = Vec::new();
-        encode(6, 0b01, b"name without ref", &mut buf).unwrap();
+        let mut scratch = Vec::new();
+        encode(6, 0b01, b"name without ref", &mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(
             &buf,
@@ -138,7 +144,8 @@ mod tests {
     #[test]
     fn codec_8() {
         let mut buf = Vec::new();
-        encode(8, 0b01, b"name with ref", &mut buf).unwrap();
+        let mut scratch = Vec::new();
+        encode(8, 0b01, b"name with ref", &mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(
             &buf,
@@ -150,7 +157,8 @@ mod tests {
     #[test]
     fn codec_8_empty() {
         let mut buf = Vec::new();
-        encode(8, 0b01, b"", &mut buf).unwrap();
+        let mut scratch = Vec::new();
+        encode(8, 0b01, b"", &mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(&buf, &[0b1000_0000]);
         assert_eq!(decode(8, &mut read).unwrap(), b"");
@@ -172,15 +180,56 @@ mod tests {
 
     #[test]
     fn encode_reuses_its_scratch_buffer_without_leaking() {
+        let mut scratch = Vec::new();
         let mut first = Vec::new();
-        encode(6, 0, b"first", &mut first).unwrap();
+        encode(6, 0, b"first", &mut scratch, &mut first).unwrap();
         let mut second = Vec::new();
-        encode(6, 0, b"second", &mut second).unwrap();
+        encode(6, 0, b"second", &mut scratch, &mut second).unwrap();
 
         let mut first_read = Cursor::new(&first);
         assert_eq!(decode(6, &mut first_read).unwrap(), b"first");
         let mut second_read = Cursor::new(&second);
         assert_eq!(decode(6, &mut second_read).unwrap(), b"second");
+    }
+
+    #[test]
+    fn encode_with_explicit_scratch_is_stable_and_cleared() {
+        let mut scratch = Vec::new();
+        let mut first = Vec::new();
+        encode(6, 0b01, b"name without ref", &mut scratch, &mut first).unwrap();
+        let reused_capacity = scratch.capacity();
+        assert!(reused_capacity > 0);
+        assert!(scratch.is_empty());
+
+        let mut second = Vec::new();
+        encode(8, 0b01, b"name with ref", &mut scratch, &mut second).unwrap();
+        assert_eq!(scratch.capacity(), reused_capacity);
+        assert!(scratch.is_empty());
+
+        let mut third = Vec::new();
+        encode(6, 0b01, b"name without ref", &mut scratch, &mut third).unwrap();
+        assert_eq!(scratch.capacity(), reused_capacity);
+        assert!(scratch.is_empty());
+
+        let expected_first = [
+            0b0110_1100,
+            168,
+            116,
+            149,
+            79,
+            6,
+            76,
+            231,
+            181,
+            42,
+            88,
+            89,
+            127,
+        ];
+        let expected_second = [0b1000_1010, 168, 116, 149, 79, 6, 76, 234, 88, 89, 127];
+        assert_eq!(&first, &expected_first);
+        assert_eq!(&second, &expected_second);
+        assert_eq!(&third, &expected_first);
     }
 
     #[test]

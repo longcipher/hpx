@@ -2,19 +2,21 @@ use std::sync::{Arc, LazyLock};
 
 use blitz_dom::{BaseDocument, DocumentConfig, StyleThreading};
 use blitz_html::{HtmlDocument, HtmlProvider};
-use parley::{FontContext, fontique::Blob};
+use parley::FontContext;
+use parley::fontique::Blob;
+#[cfg(test)]
+use parley::fontique::FontInfoOverride;
 
 use crate::dom::Dom;
 
-/// Process-wide font collection reused by every parsed document.
+/// Process-wide font template cloned into each parsed document.
 ///
-/// `DocumentConfig::default()` leaves `font_ctx` empty, so `blitz-dom`
-/// constructs a fresh `FontContext` for every document. That constructor
-/// discovers the system fonts, which measured at ~66 ms per `parse_html`
-/// call and dominated parsing even for a 67-byte document. The collection
-/// is built once here (including the bullet font `blitz-dom` normally
-/// registers) and cloned per document; `Collection` is not shared, so a
-/// document's font registrations stay local to its clone.
+/// `DocumentConfig::font_ctx` is owned, so an owned clone is unavoidable;
+/// building the template once keeps system-font discovery out of the parse
+/// path. `fontique::System` holds its font maps behind `Arc`s, and the
+/// template's owned state contains only the bullet font that `blitz-dom`
+/// normally registers. The collection stays unshared, so per-document font
+/// registrations remain local to their own clone.
 static FONT_CONTEXT: LazyLock<FontContext> = LazyLock::new(|| {
     let mut font_ctx = FontContext::default();
     font_ctx
@@ -141,6 +143,35 @@ mod tests {
         dom.append_child(p, text);
 
         assert_eq!(dom.children(div).len(), 2);
+    }
+
+    #[test]
+    fn font_registration_in_one_document_is_invisible_to_another() {
+        const PROBE_FAMILY: &str = "HpxFontIsolationProbe";
+
+        let mut document_a = FONT_CONTEXT.clone();
+        document_a.collection.register_fonts(
+            Blob::new(Arc::new(blitz_dom::BULLET_FONT) as _),
+            Some(FontInfoOverride {
+                family_name: Some(PROBE_FAMILY),
+                ..Default::default()
+            }),
+        );
+        let mut document_b = FONT_CONTEXT.clone();
+
+        let names_a: Vec<String> = document_a
+            .collection
+            .family_names()
+            .map(str::to_string)
+            .collect();
+        let names_b: Vec<String> = document_b
+            .collection
+            .family_names()
+            .map(str::to_string)
+            .collect();
+
+        assert!(names_a.iter().any(|name| name.as_str() == PROBE_FAMILY));
+        assert!(!names_b.iter().any(|name| name.as_str() == PROBE_FAMILY));
     }
 
     /// The process-wide font collection is initialized lazily and cloned per

@@ -12,25 +12,18 @@
 //!
 //! Environment:
 //! - `HPX_MICRO_TASKS` (default 8)
-//! - `HPX_MICRO_PER_TASK` (default 50,000)
+//! - `HPX_MICRO_PER_TASK` (default 50,000, capped at 1,000,000)
 //! - `HPX_MICRO_BODY_BYTES` (default 38): response body size
 //! - `HPX_RUNTIME_HANDLE=1`: bind connection tasks to the caller runtime
 //! - `HOTPATH_OUTPUT_PATH` / `HOTPATH_OUTPUT_FORMAT`: profiler report
 
 #![expect(
     clippy::print_stdout,
-    clippy::unwrap_used,
-    reason = "benchmark harness prints its measurements"
+    reason = "benchmark harness reports measurements on stdout."
 )]
-#![allow(
-    clippy::allow_attributes,
-    clippy::cast_precision_loss,
-    clippy::items_after_test_module,
-    clippy::panic,
-    clippy::redundant_clone,
-    clippy::unreadable_literal,
-    missing_docs,
-    unfulfilled_lint_expectations
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark harness treats setup and request failures as fatal."
 )]
 
 use std::{
@@ -48,6 +41,7 @@ use tokio::{
 
 const TASKS: usize = 8;
 const PER_TASK: usize = 50_000;
+const MAX_PER_TASK: usize = 1_000_000;
 const BODY_BYTES: usize = 38;
 
 fn env_usize(key: &str, default: usize) -> usize {
@@ -93,6 +87,9 @@ fn response(body_bytes: usize) -> Vec<u8> {
 }
 
 fn print_percentiles(name: &str, mut samples: Vec<Duration>) {
+    if samples.is_empty() {
+        return;
+    }
     samples.sort_unstable();
     let len = samples.len();
     let at = |p: f64| samples[(p * (len as f64 - 1.0)) as usize].as_secs_f64() * 1e3;
@@ -114,7 +111,12 @@ fn print_percentiles(name: &str, mut samples: Vec<Duration>) {
 )]
 async fn main() -> Result<(), hpx::Error> {
     let tasks = env_usize("HPX_MICRO_TASKS", TASKS).max(1);
-    let per_task = env_usize("HPX_MICRO_PER_TASK", PER_TASK).max(1);
+    let per_task = std::env::var("HPX_MICRO_PER_TASK")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(PER_TASK)
+        .clamp(1, MAX_PER_TASK);
     let body_bytes = env_usize("HPX_MICRO_BODY_BYTES", BODY_BYTES);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

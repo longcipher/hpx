@@ -10,7 +10,7 @@
 
 ## Summary
 
-> This spec consolidates 11 findings across performance, correctness, and security in the hpx workspace. The highest-leverage changes eliminate unnecessary syscalls on the segment download hot path (redundant seeks), cache the TLS connector for WSS connections, replace O(n×m) linear scans with O(n) HashSet lookups, reduce allocation pressure in the download engine state machine, and harden the WebSocket HTTP CONNECT tunnel against CRLF injection.
+> This spec consolidates 15 findings across performance, correctness, and security in the hpx workspace. The highest-leverage changes eliminate unnecessary syscalls on the segment download hot path (redundant seeks), cache the TLS connector for WSS connections, replace O(n×m) linear scans with O(n) HashSet lookups, reduce allocation pressure in the download engine state machine, and harden the WebSocket HTTP CONNECT tunnel against CRLF injection.
 
 ## Why this matters
 
@@ -346,6 +346,52 @@ trace!("connect with maybe proxy: {:?}", proxy);
 #### Approach
 
 Implement a `redact()` helper on `Uri` or use `url::Url::password()` to strip credentials before logging. Log `scheme://***@host:port` instead of the full URI.
+
+### Finding 13: HTTP/1 trailers can override message framing
+
+- **Category:** security
+- **Impact:** MEDIUM — a chunked response could carry `Content-Length`, `Transfer-Encoding`, or `Trailer` in its trailer section and let a downstream consumer treat trailer data as framing metadata.
+- **Effort:** S
+
+#### Requirements (EARS Notation)
+
+- **[REQ-13]:** The HTTP/1 trailer decoder shall reject `Content-Length`, `Transfer-Encoding`, and `Trailer` fields with `InvalidInput`.
+- **[REQ-14]:** Routing and authentication fields in trailers shall remain visible to the caller so this change does not alter request routing semantics.
+
+#### Approach
+
+`decode_trailers` checks each parsed `HeaderName` against the three framing constants before insertion. The explicit non-goal for routing and authentication fields is documented at the check site. `trailers_reject_framing_fields` asserts the exact error kind for each rejected field and that an ordinary trailer is preserved.
+
+### Finding 14: Public error kind is flattened for transport failures
+
+- **Category:** correctness
+- **Impact:** MEDIUM — `From<CoreError> for hpx::Error` mapped every non-cancellation, non-close, non-timeout failure to `Kind::Request`, so callers could not distinguish I/O, body-write, shutdown, and HTTP/2 failures, and `is_request()` reported `true` for all of them.
+- **Effort:** S
+
+#### Requirements (EARS Notation)
+
+- **[REQ-15]:** The conversion shall preserve the concrete `Io`, `BodyWrite`, `Shutdown`, and `Http2` kinds from `CoreError`.
+- **[REQ-16]:** `is_request()` shall return `false` for those transport failures and `Display` shall describe the concrete kind.
+- **[REQ-17]:** `Error::source()` shall expose the original `CoreError` so callers can downcast to the underlying error.
+
+#### Approach
+
+The conversion dispatches on `CoreError`'s predicates. `core_error_reclassification_display_and_source_are_preserved` asserts the exact display strings, `is_request()` values, and source downcast chain. The public behavior change is recorded in `CHANGELOG.md`.
+
+### Finding 15: Recovery layer has no documented contract
+
+- **Category:** architecture
+- **Impact:** MEDIUM — `Recoveries`, `OnStatusHook`, and `StatusRecoveryContext` are public re-exports, but neither `specs/` nor `docs/` described the buffer limit, hook ordering, or replay lifecycle; existing tests covered only builder and accessor behavior.
+- **Effort:** M
+
+#### Requirements (EARS Notation)
+
+- **[REQ-18]:** A recovery layer specification shall state the 64 KiB buffered-body limit, the rule that the last hook registered for a status wins, and that hooks run only after the response body is fully buffered within the limit.
+- **[REQ-19]:** The layer shall be tested on both lifecycle paths: a body over the limit is returned unchanged without invoking hooks, and a buffered response invokes its hook and replays the request.
+
+#### Approach
+
+This design section is the contract of record for the recovery layer. `recovery_call_skips_hook_for_body_over_limit` and `recovery_call_invokes_hook_and_replays_request` exercise `ResponseRecovery::call` on both paths with exact assertions; `Recoveries` builder tests cover registration and Debug output.
 
 ## Architecture Decisions
 

@@ -47,12 +47,14 @@ impl std::fmt::Display for EncoderError {
 
 pub struct Encoder {
     table: DynamicTable,
-    /// Scratch buffer for the field representations of one header block.
+    /// Buffer for the field representations of one header block.
     ///
     /// Reused across `encode` calls; the block is assembled here first because
     /// the header prefix (which depends on the references collected while
     /// encoding the fields) must precede the fields on the wire.
     block_buf: Vec<u8>,
+    /// Huffman-encoded scratch buffer shared by all fields in one encode call.
+    scratch: Vec<u8>,
 }
 
 impl Encoder {
@@ -87,31 +89,42 @@ impl Encoder {
         let mut mem_size = 0u64;
         let mut block_buf = std::mem::take(&mut self.block_buf);
         block_buf.clear();
-        let mut encoder = self.table.encoder(stream_id);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
 
-        for field in fields {
-            let field = field.as_ref();
-            mem_size = mem_size.saturating_add(field.mem_size() as u64);
-            if let Some(reference) =
-                Self::encode_field(&mut encoder, &mut block_buf, encoder_buf, field)?
-            {
-                required_ref = cmp::max(required_ref, reference);
-            }
-        }
+        let result = {
+            let mut encoder = self.table.encoder(stream_id);
+            (|| -> Result<(usize, u64), EncoderError> {
+                for field in fields {
+                    let field = field.as_ref();
+                    mem_size = mem_size.saturating_add(field.mem_size() as u64);
+                    if let Some(reference) = Self::encode_field(
+                        &mut encoder,
+                        &mut block_buf,
+                        encoder_buf,
+                        &mut scratch,
+                        field,
+                    )? {
+                        required_ref = cmp::max(required_ref, reference);
+                    }
+                }
 
-        HeaderPrefix::new(
-            required_ref,
-            encoder.base(),
-            encoder.total_inserted(),
-            encoder.max_size(),
-        )
-        .encode(block);
-        block.put(block_buf.as_slice());
+                HeaderPrefix::new(
+                    required_ref,
+                    encoder.base(),
+                    encoder.total_inserted(),
+                    encoder.max_size(),
+                )
+                .encode(block);
+                block.put(block_buf.as_slice());
 
-        encoder.commit(required_ref);
+                encoder.commit(required_ref);
+                Ok((required_ref, mem_size))
+            })()
+        };
         self.block_buf = block_buf;
-
-        Ok((required_ref, mem_size))
+        self.scratch = scratch;
+        result
     }
 
     pub fn on_decoder_recv<R: Buf>(&mut self, read: &mut R) -> Result<(), EncoderError> {
@@ -139,6 +152,7 @@ impl Encoder {
         table: &mut DynamicTableEncoder<'_>,
         block: &mut Vec<u8>,
         encoder: &mut W,
+        scratch: &mut Vec<u8>,
         field: &HeaderField,
     ) -> Result<Option<usize>, EncoderError> {
         if let Some(index) = StaticTable::find(field) {
@@ -163,7 +177,7 @@ impl Encoder {
             }
             DynamicInsertionResult::Inserted { postbase, absolute } => {
                 InsertWithoutNameRef::new(field.name.clone(), field.value.clone())
-                    .encode(encoder)?;
+                    .encode(scratch, encoder)?;
                 IndexedWithPostBase(postbase).encode(block);
                 Some(absolute)
             }
@@ -172,7 +186,8 @@ impl Encoder {
                 index,
                 absolute,
             } => {
-                InsertWithNameRef::new_static(index, field.value.clone()).encode(encoder)?;
+                InsertWithNameRef::new_static(index, field.value.clone())
+                    .encode(scratch, encoder)?;
                 IndexedWithPostBase(postbase).encode(block);
                 Some(absolute)
             }
@@ -181,25 +196,29 @@ impl Encoder {
                 relative,
                 absolute,
             } => {
-                InsertWithNameRef::new_dynamic(relative, field.value.clone()).encode(encoder)?;
+                InsertWithNameRef::new_dynamic(relative, field.value.clone())
+                    .encode(scratch, encoder)?;
                 IndexedWithPostBase(postbase).encode(block);
                 Some(absolute)
             }
             DynamicInsertionResult::NotInserted(lookup_result) => match lookup_result {
                 DynamicLookupResult::Static(index) => {
-                    LiteralWithNameRef::new_static(index, field.value.clone()).encode(block)?;
+                    LiteralWithNameRef::new_static(index, field.value.clone())
+                        .encode(scratch, block)?;
                     None
                 }
                 DynamicLookupResult::Relative { index, absolute } => {
-                    LiteralWithNameRef::new_dynamic(index, field.value.clone()).encode(block)?;
+                    LiteralWithNameRef::new_dynamic(index, field.value.clone())
+                        .encode(scratch, block)?;
                     Some(absolute)
                 }
                 DynamicLookupResult::PostBase { index, absolute } => {
-                    LiteralWithPostBaseNameRef::new(index, field.value.clone()).encode(block)?;
+                    LiteralWithPostBaseNameRef::new(index, field.value.clone())
+                        .encode(scratch, block)?;
                     Some(absolute)
                 }
                 DynamicLookupResult::NotFound => {
-                    Literal::new(field.name.clone(), field.value.clone()).encode(block)?;
+                    Literal::new(field.name.clone(), field.value.clone()).encode(scratch, block)?;
                     None
                 }
             },
@@ -213,6 +232,7 @@ impl Default for Encoder {
         Self {
             table: DynamicTable::new(),
             block_buf: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 }
@@ -223,6 +243,7 @@ impl From<DynamicTable> for Encoder {
         Encoder {
             table,
             block_buf: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 }
@@ -329,10 +350,18 @@ mod tests {
 
         let mut encoder = Vec::new();
         let mut block = Vec::new();
+        let mut scratch = Vec::new();
         let mut enc_table = table.encoder(stream_id);
 
         for field in field {
-            Encoder::encode_field(&mut enc_table, &mut block, &mut encoder, field).unwrap();
+            Encoder::encode_field(
+                &mut enc_table,
+                &mut block,
+                &mut encoder,
+                &mut scratch,
+                field,
+            )
+            .unwrap();
         }
 
         enc_table.commit(field.len());
@@ -653,6 +682,7 @@ mod tests {
         let mut encoder = Encoder {
             table: build_table(),
             block_buf: Vec::new(),
+            scratch: Vec::new(),
         };
 
         let mut cur = Cursor::new(&buf);

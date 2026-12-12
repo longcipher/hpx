@@ -12,18 +12,16 @@
 //! `HOTPATH_OUTPUT_FORMAT` select the hotpath report destination.
 
 #![expect(
-    clippy::print_stdout,
-    clippy::unwrap_used,
-    reason = "benchmark harness prints its measurements"
-)]
-#![allow(
-    clippy::allow_attributes,
-    clippy::cast_precision_loss,
-    clippy::items_after_test_module,
     clippy::panic,
-    clippy::redundant_clone,
-    missing_docs,
-    unfulfilled_lint_expectations
+    reason = "benchmark harness rejects unknown size arguments."
+)]
+#![expect(
+    clippy::print_stdout,
+    reason = "benchmark harness reports parse throughput on stdout."
+)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark harness treats iteration conversion failures as fatal."
 )]
 
 use std::{hint::black_box, time::Instant};

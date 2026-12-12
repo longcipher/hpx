@@ -15,17 +15,19 @@ filter = "package(hpx-emulation) & test(/emulation/)"
 retries = { backoff = "exponential", count = 3, delay = "2s", jitter = true }
 
 # badssl.com periodically resets TLS handshakes (SYSCALL/ECONNRESET during
-# ServerHello), which is external to the client under test.
+# ServerHello), which is external to the client under test. The filter is
+# anchored to the names in tests/badssl.rs so a new local test whose name
+# happens to mention `self_signed` is not silently retried.
 [[profile.default.overrides]]
-filter = "package(hpx) & test(/badssl|self_signed|alps_new_endpoint/)"
+filter = "package(hpx) & test(/^test_badssl_self_signed$|^test_alps_new_endpoint$|^test_tls_self_signed_cert$/)"
 retries = { backoff = "exponential", count = 4, delay = "2s", jitter = true }
 
-# Connection-pool, TLS-info and Unix-socket proxy tests round-trip to
-# example.com. Name resolution and TLS session resumption can take tens of
-# seconds on a slow network, so the default 30s slow timeout reports a
-# regression that is not in the client.
+# connection_pool_cache and test_tls_info round-trip to example.com; name
+# resolution and TLS session resumption can take tens of seconds on a slow
+# network. test_proxy_unix_socket uses a local listener and is excluded so a
+# hang there is reported at the default timeout.
 [[profile.default.overrides]]
-filter = "package(hpx) & test(/connection_pool_cache|test_tls_info|test_proxy_unix_socket/)"
+filter = "package(hpx) & test(/^connection_pool_cache$|^test_tls_info$/)"
 slow-timeout = { period = "120s", terminate-after = 1 }
 
 [[profile.default.overrides]]

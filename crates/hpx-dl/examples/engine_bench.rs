@@ -19,18 +19,16 @@
 //! - `HOTPATH_OUTPUT_PATH` / `HOTPATH_OUTPUT_FORMAT`
 
 #![expect(
-    clippy::print_stdout,
-    clippy::unwrap_used,
-    reason = "benchmark harness prints its measurements"
-)]
-#![allow(
-    clippy::allow_attributes,
-    clippy::cast_precision_loss,
-    clippy::items_after_test_module,
     clippy::panic,
-    clippy::unreadable_literal,
-    missing_docs,
-    unfulfilled_lint_expectations
+    reason = "benchmark harness aborts when the download engine reports failure."
+)]
+#![expect(
+    clippy::print_stdout,
+    reason = "benchmark harness reports download throughput on stdout."
+)]
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark harness treats server, download, and file errors as fatal."
 )]
 
 use std::{
@@ -39,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hpx_dl::{DownloadEngine, DownloadRequest, DownloadState, EngineConfig, MemoryStorage};
+use hpx_dl::{DownloadEngine, DownloadRequest, DownloadState, MemoryStorage};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
@@ -182,10 +180,7 @@ async fn main() {
     let engine = DownloadEngine::builder()
         .client(hpx::Client::new())
         .storage(Arc::new(MemoryStorage::new()))
-        .config(EngineConfig {
-            min_segment_size: min_segment as u64,
-            ..Default::default()
-        })
+        .min_segment_size(min_segment as u64)
         .max_connections(connections)
         .scheduler_coalesce_delay(Duration::from_millis(coalesce_ms))
         .build()

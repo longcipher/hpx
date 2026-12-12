@@ -318,15 +318,19 @@ impl LiteralWithNameRef {
         }
     }
 
-    pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
+    pub fn encode<W: BufMut>(
+        &self,
+        scratch: &mut Vec<u8>,
+        buf: &mut W,
+    ) -> Result<(), prefix_string::Error> {
         match self {
             LiteralWithNameRef::Static { index, value } => {
                 prefix_int::encode(4, 0b0101, *index as u64, buf);
-                prefix_string::encode(8, 0, value, buf)?;
+                prefix_string::encode(8, 0, value, scratch, buf)?;
             }
             LiteralWithNameRef::Dynamic { index, value } => {
                 prefix_int::encode(4, 0b0100, *index as u64, buf);
-                prefix_string::encode(8, 0, value, buf)?;
+                prefix_string::encode(8, 0, value, scratch, buf)?;
             }
         }
         Ok(())
@@ -365,9 +369,13 @@ impl LiteralWithPostBaseNameRef {
         }
     }
 
-    pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
+    pub fn encode<W: BufMut>(
+        &self,
+        scratch: &mut Vec<u8>,
+        buf: &mut W,
+    ) -> Result<(), prefix_string::Error> {
         prefix_int::encode(3, 0b0000, self.index as u64, buf);
-        prefix_string::encode(8, 0, &self.value, buf)?;
+        prefix_string::encode(8, 0, &self.value, scratch, buf)?;
         Ok(())
     }
 }
@@ -398,9 +406,13 @@ impl Literal {
         ))
     }
 
-    pub fn encode<W: BufMut>(&self, buf: &mut W) -> Result<(), prefix_string::Error> {
-        prefix_string::encode(4, 0b0010, &self.name, buf)?;
-        prefix_string::encode(8, 0, &self.value, buf)?;
+    pub fn encode<W: BufMut>(
+        &self,
+        scratch: &mut Vec<u8>,
+        buf: &mut W,
+    ) -> Result<(), prefix_string::Error> {
+        prefix_string::encode(4, 0b0010, &self.name, scratch, buf)?;
+        prefix_string::encode(8, 0, &self.value, scratch, buf)?;
         Ok(())
     }
 }
@@ -443,8 +455,9 @@ mod test {
     #[test]
     fn literal_with_name_ref() {
         let field = LiteralWithNameRef::new_static(42, "foo");
+        let mut scratch = Vec::new();
         let mut buf = vec![];
-        field.encode(&mut buf).unwrap();
+        field.encode(&mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(LiteralWithNameRef::decode(&mut read), Ok(field));
     }
@@ -452,8 +465,9 @@ mod test {
     #[test]
     fn literal_with_post_base_name_ref() {
         let field = LiteralWithPostBaseNameRef::new(42, "foo");
+        let mut scratch = Vec::new();
         let mut buf = vec![];
-        field.encode(&mut buf).unwrap();
+        field.encode(&mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(LiteralWithPostBaseNameRef::decode(&mut read), Ok(field));
     }
@@ -461,10 +475,28 @@ mod test {
     #[test]
     fn literal() {
         let field = Literal::new("foo", "bar");
+        let mut scratch = Vec::new();
         let mut buf = vec![];
-        field.encode(&mut buf).unwrap();
+        field.encode(&mut scratch, &mut buf).unwrap();
         let mut read = Cursor::new(&buf);
         assert_eq!(Literal::decode(&mut read), Ok(field));
+    }
+
+    #[test]
+    fn literal_reuses_scratch_across_encodes() {
+        let field = Literal::new("foo", "bar");
+        let mut scratch = Vec::new();
+        let mut first = Vec::new();
+        field.encode(&mut scratch, &mut first).unwrap();
+        let capacity = scratch.capacity();
+        assert!(capacity > 0);
+        assert!(scratch.is_empty());
+
+        let mut second = Vec::new();
+        field.encode(&mut scratch, &mut second).unwrap();
+        assert_eq!(scratch.capacity(), capacity);
+        assert!(scratch.is_empty());
+        assert_eq!(second, first);
     }
 
     #[test]

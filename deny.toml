@@ -17,7 +17,10 @@ ignore = [
     "RUSTSEC-2025-0134", # rustls-pemfile — superseded by rustls-pki-types
     "RUSTSEC-2026-0206", # rustybuzz via blitz rendering stack — unmaintained
     "RUSTSEC-2026-0192", # ttf-parser via blitz rendering stack — unmaintained
-    "RUSTSEC-2026-0543", # chrono via arrow 60 — unmaintained, no safe upgrade
+    # RUSTSEC-2026-0543: chrono via arrow 60 is unmaintained with no patched
+    # versions (reviewed 2026-12-12); the upstream migration is to jiff and
+    # cannot land before arrow 60 is replaced: https://github.com/chronotope/chrono/issues/1768
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

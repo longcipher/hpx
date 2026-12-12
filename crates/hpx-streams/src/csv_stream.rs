@@ -248,6 +248,11 @@ struct CsvFrameParser {
 
 impl CsvFrameParser {
     const INITIAL_FIELD_ENDS: usize = 32;
+    /// Below this size a buffer is not worth reallocating to release.
+    const MIN_SHRINK_CAPACITY: usize = 256;
+    /// Shrink only once a buffer is this many times larger than the frame, so
+    /// a run of small frames does not shrink on every record.
+    const SHRINK_FACTOR: usize = 4;
 
     fn new(delimiter: u8) -> Self {
         let mut builder = csv_core::ReaderBuilder::new();
@@ -260,17 +265,39 @@ impl CsvFrameParser {
         }
     }
 
+    /// Reset the reusable reader on an error exit so a half-parsed frame
+    /// cannot change how the next frame is interpreted.
+    fn fail(&mut self, error: StreamBodyError) -> StreamBodyError {
+        // `csv_core::Reader::reset` restores the start state while keeping
+        // the configured DFA, so the delimiter survives the reset.
+        self.parser.reset();
+        error
+    }
+
     /// Deserializes the record held by `frame`.
     ///
-    /// A frame that parses to more than one record is reported as an error
-    /// instead of having its extra records silently dropped.
+    /// `frame` is one complete record from [`CsvRecordCodec`]: the codec ends
+    /// frames exactly where `csv` ends records, including quoted fields with
+    /// embedded newlines. A frame that parses to more than one record is an
+    /// error rather than silently dropping the extra records.
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     fn deserialize<T>(&mut self, frame: &str) -> StreamBodyResult<T>
     where
         T: for<'de> Deserialize<'de>,
     {
         if frame.is_empty() {
-            return Err(StreamBodyError::new(StreamBodyKind::CodecError, None, None));
+            return Err(self.fail(StreamBodyError::new(StreamBodyKind::CodecError, None, None)));
+        }
+
+        // An earlier large record can leave the byte buffer oversized. The
+        // gap and the floor keep a run of normal frames from shrinking each
+        // time, while still releasing memory after one huge record.
+        if self.fields.len() > frame.len().saturating_mul(Self::SHRINK_FACTOR)
+            && self.fields.len() > Self::MIN_SHRINK_CAPACITY
+        {
+            let target = frame.len().max(Self::MIN_SHRINK_CAPACITY);
+            self.fields.truncate(target);
+            self.fields.shrink_to(target);
         }
 
         // `csv_core` never writes more unescaped bytes than it reads, so one
@@ -302,11 +329,23 @@ impl CsvFrameParser {
                 }
                 csv_core::ReadRecordResult::End => break,
                 csv_core::ReadRecordResult::OutputFull => {
-                    let grown = self.fields.len().max(1) * 2;
+                    let Some(grown) = self.fields.len().checked_mul(2) else {
+                        return Err(self.fail(StreamBodyError::new(
+                            StreamBodyKind::CodecError,
+                            None,
+                            Some("CSV field buffer growth overflowed".to_owned()),
+                        )));
+                    };
                     self.fields.resize(grown, 0);
                 }
                 csv_core::ReadRecordResult::OutputEndsFull => {
-                    let grown = self.field_ends.len().max(1) * 2;
+                    let Some(grown) = self.field_ends.len().checked_mul(2) else {
+                        return Err(self.fail(StreamBodyError::new(
+                            StreamBodyKind::CodecError,
+                            None,
+                            Some("CSV field-ends buffer growth overflowed".to_owned()),
+                        )));
+                    };
                     self.field_ends.resize(grown, 0);
                 }
                 csv_core::ReadRecordResult::InputEmpty => {
@@ -325,31 +364,55 @@ impl CsvFrameParser {
         }
 
         if !saw_record || ends_len == 0 {
-            return Err(StreamBodyError::new(StreamBodyKind::CodecError, None, None));
+            return Err(self.fail(StreamBodyError::new(StreamBodyKind::CodecError, None, None)));
         }
         if !input.is_empty() {
-            return Err(StreamBodyError::new(
+            return Err(self.fail(StreamBodyError::new(
                 StreamBodyKind::CodecError,
                 None,
                 Some("CSV frame contains more than one record".to_owned()),
-            ));
+            )));
         }
 
         self.record.clear();
         let mut start = 0;
         for &end in &self.field_ends[..ends_len] {
             if end < start || end > fields_len {
-                return Err(StreamBodyError::new(StreamBodyKind::CodecError, None, None));
+                return Err(self.fail(StreamBodyError::new(
+                    StreamBodyKind::CodecError,
+                    None,
+                    None,
+                )));
             }
-            let field = std::str::from_utf8(&self.fields[start..end]).map_err(|err| {
-                StreamBodyError::new(StreamBodyKind::CodecError, Some(Box::new(err)), None)
-            })?;
+            let field = match std::str::from_utf8(&self.fields[start..end]) {
+                Ok(field) => field,
+                Err(err) => {
+                    return Err(self.fail(StreamBodyError::new(
+                        StreamBodyKind::CodecError,
+                        Some(Box::new(err)),
+                        None,
+                    )));
+                }
+            };
             self.record.push_field(field);
             start = end;
         }
 
-        self.record.deserialize(None).map_err(|err| {
-            StreamBodyError::new(StreamBodyKind::CodecError, Some(Box::new(err)), None)
+        if self.field_ends.len() > ends_len.saturating_mul(Self::SHRINK_FACTOR)
+            && self.field_ends.len() > Self::INITIAL_FIELD_ENDS
+        {
+            let target = ends_len.max(Self::INITIAL_FIELD_ENDS);
+            self.field_ends.truncate(target);
+            self.field_ends.shrink_to(target);
+        }
+
+        let deserialized = self.record.deserialize(None);
+        deserialized.map_err(|err| {
+            self.fail(StreamBodyError::new(
+                StreamBodyKind::CodecError,
+                Some(Box::new(err)),
+                None,
+            ))
         })
     }
 }
@@ -488,6 +551,69 @@ mod tests {
             .deserialize::<Record>("Alice,30,NYC\nBob,25,LA")
             .expect_err("a second record must not be dropped silently");
         assert_eq!(err.kind(), StreamBodyKind::CodecError);
+        assert_eq!(
+            err.message(),
+            Some("CSV frame contains more than one record")
+        );
+        assert_eq!(
+            format!("{err}"),
+            "Frame/codec error: CSV frame contains more than one record"
+        );
+
+        let record = parser
+            .deserialize::<Record>("Carol,28,SF")
+            .expect("the frame after the error must parse cleanly");
+        assert_eq!(record.name, "Carol");
+    }
+
+    /// An unterminated quoted field leaves `csv_core` parked mid-record;
+    /// without a parser reset the next frame is parsed in that stale state.
+    #[test]
+    fn deserialize_frame_resets_parser_after_incomplete_record_error() {
+        let mut parser = CsvFrameParser::new(b',');
+        let err = parser
+            .deserialize::<Record>("\"unterminated field")
+            .expect_err("an unterminated quoted field is not a record");
+        assert_eq!(err.kind(), StreamBodyKind::CodecError);
+        assert_eq!(
+            format!("{err}"),
+            "Frame/codec error: CSV deserialize error: invalid length 1, expected struct Record with 3 elements"
+        );
+
+        let record = parser
+            .deserialize::<Record>("Alice,30,NYC")
+            .expect("the frame after the error must parse cleanly");
+        assert_eq!(
+            record,
+            Record {
+                name: "Alice".to_owned(),
+                age: 30,
+                city: "NYC".to_owned()
+            }
+        );
+    }
+
+    /// Serde failures are error exits too: they must reset the reusable
+    /// parser so the next frame starts from `StartRecord`.
+    #[test]
+    fn deserialize_frame_resets_parser_after_deserialize_error() {
+        let mut parser = CsvFrameParser::new(b',');
+        let err = parser
+            .deserialize::<Record>("Alice,not-a-number,NYC")
+            .expect_err("the age is not a u32");
+        assert_eq!(err.kind(), StreamBodyKind::CodecError);
+
+        let record = parser
+            .deserialize::<Record>("Bob,25,LA")
+            .expect("the frame after the error must parse cleanly");
+        assert_eq!(
+            record,
+            Record {
+                name: "Bob".to_owned(),
+                age: 25,
+                city: "LA".to_owned()
+            }
+        );
     }
 
     #[test]
@@ -495,6 +621,7 @@ mod tests {
         let mut parser = CsvFrameParser::new(b',');
         let err = parser.deserialize::<Record>("").expect_err("no record");
         assert_eq!(err.kind(), StreamBodyKind::CodecError);
+        assert_eq!(format!("{err}"), "Frame/codec error");
     }
 
     /// A quoted field that spans a line break, with embedded quotes, keeps the
@@ -527,6 +654,38 @@ mod tests {
             .deserialize::<Record>("Alice,30,NYC")
             .expect("narrow record");
         assert_eq!(narrow.name, "Alice");
+    }
+
+    /// One oversized record must not pin its byte/ends buffers for the rest of
+    /// the stream: a much smaller frame shrinks both with hysteresis.
+    #[test]
+    fn deserialize_frame_shrinks_buffers_after_large_record() {
+        let mut parser = CsvFrameParser::new(b',');
+        let wide: Vec<String> = (0..200)
+            .map(|index| {
+                if index == 1 {
+                    "30".to_owned()
+                } else {
+                    format!("field{index}")
+                }
+            })
+            .collect();
+        let wide_frame = wide.join(",");
+        let wide_record = parser
+            .deserialize::<Record>(&wide_frame)
+            .expect("wide record parses");
+        assert_eq!(wide_record.name, "field0");
+        assert_eq!(wide_record.age, 30);
+        assert_eq!(wide_record.city, "field2");
+        assert!(parser.fields.len() >= wide_frame.len());
+        assert!(parser.field_ends.len() > CsvFrameParser::INITIAL_FIELD_ENDS);
+
+        let small = parser
+            .deserialize::<Record>("Alice,30,NYC")
+            .expect("small record parses");
+        assert_eq!(small.name, "Alice");
+        assert_eq!(parser.fields.len(), CsvFrameParser::MIN_SHRINK_CAPACITY);
+        assert_eq!(parser.field_ends.len(), CsvFrameParser::INITIAL_FIELD_ENDS);
     }
 
     proptest! {

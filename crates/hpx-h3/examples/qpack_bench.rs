@@ -14,17 +14,11 @@
 
 #![expect(
     clippy::print_stdout,
-    clippy::unwrap_used,
-    reason = "benchmark harness prints its measurements"
+    reason = "benchmark harness reports QPACK throughput on stdout."
 )]
-#![allow(
-    clippy::allow_attributes,
-    clippy::cast_precision_loss,
-    clippy::items_after_test_module,
-    clippy::panic,
-    clippy::unreadable_literal,
-    missing_docs,
-    unfulfilled_lint_expectations
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark harness treats QPACK setup and codec errors as fatal."
 )]
 
 use std::{hint::black_box, time::Instant};

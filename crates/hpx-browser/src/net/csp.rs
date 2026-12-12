@@ -647,6 +647,21 @@ fn host_source_matches(src: &HostSource, url: &Url) -> bool {
         }
     }
 
+    if let Some(want) = &src.path {
+        let path = url.path();
+        let matches_path = if want.ends_with('/') {
+            path.starts_with(want.as_str())
+        } else {
+            path == want.as_str()
+                || path
+                    .strip_prefix(want.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !matches_path {
+            return false;
+        }
+    }
+
     true
 }
 
@@ -870,6 +885,106 @@ mod tests {
         assert!(
             !set.allows(&ctx(Directive::ImgSrc, &wrong_scheme, &origin, None, false))
                 .allowed
+        );
+    }
+
+    #[test]
+    fn host_source_trailing_slash_path_matches_prefix_only() {
+        let set = Policy::parse_meta_content("img-src https://images.example.com:8443/allowed/");
+        let origin = url("https://example.com/");
+        let inside = url("https://images.example.com:8443/allowed/x.png");
+        let outside = url("https://images.example.com:8443/evil.png");
+        let boundary = url("https://images.example.com:8443/allowedx.png");
+
+        assert!(
+            set.allows(&ctx(Directive::ImgSrc, &inside, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !set.allows(&ctx(Directive::ImgSrc, &outside, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !set.allows(&ctx(Directive::ImgSrc, &boundary, &origin, None, false))
+                .allowed
+        );
+    }
+
+    #[test]
+    fn host_source_plain_path_matches_exact_or_child_only() {
+        let set = Policy::parse_meta_content("img-src https://images.example.com:8443/allowed");
+        let origin = url("https://example.com/");
+        let exact = url("https://images.example.com:8443/allowed");
+        let child = url("https://images.example.com:8443/allowed/x.png");
+        let boundary = url("https://images.example.com:8443/allowedx.png");
+
+        assert!(
+            set.allows(&ctx(Directive::ImgSrc, &exact, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            set.allows(&ctx(Directive::ImgSrc, &child, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !set.allows(&ctx(Directive::ImgSrc, &boundary, &origin, None, false))
+                .allowed
+        );
+    }
+
+    #[test]
+    fn host_source_without_path_allows_any_url_path() {
+        let set = Policy::parse_meta_content("img-src https://images.example.com:8443");
+        let origin = url("https://example.com/");
+        let root = url("https://images.example.com:8443/");
+        let nested = url("https://images.example.com:8443/deep/nested/x.png");
+
+        assert!(
+            set.allows(&ctx(Directive::ImgSrc, &root, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            set.allows(&ctx(Directive::ImgSrc, &nested, &origin, None, false))
+                .allowed
+        );
+    }
+
+    #[test]
+    fn host_source_wildcard_with_path_enforces_host_and_path() {
+        let set = Policy::parse_meta_content("script-src 'self' *.cdn.example.com:8443/path");
+        let origin = url("https://example.com/");
+        let child = url("https://static.cdn.example.com:8443/path/app.js");
+        let exact = url("https://static.cdn.example.com:8443/path");
+        let wrong_path = url("https://static.cdn.example.com:8443/pathology/app.js");
+        let bare_host = url("https://cdn.example.com:8443/path/app.js");
+
+        assert!(
+            set.allows(&ctx(Directive::ScriptSrcElem, &child, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            set.allows(&ctx(Directive::ScriptSrcElem, &exact, &origin, None, false))
+                .allowed
+        );
+        assert!(
+            !set.allows(&ctx(
+                Directive::ScriptSrcElem,
+                &wrong_path,
+                &origin,
+                None,
+                false
+            ))
+            .allowed
+        );
+        assert!(
+            !set.allows(&ctx(
+                Directive::ScriptSrcElem,
+                &bare_host,
+                &origin,
+                None,
+                false
+            ))
+            .allowed
         );
     }
 
@@ -1183,7 +1298,6 @@ mod tests {
             "worker-src blob: 'self'; child-src blob:",
             "default-src 'self'; script-src 'self' 'unsafe-eval' 'unsafe-inline'",
             "prefetch-src 'self'; manifest-src 'self'",
-            "script-src 'self' *.cdn.example.com:8443/path",
             "img-src https: http: data: blob:",
             "connect-src *",
             "script-src 'sha256-abc123==' 'sha384-XYZ' 'sha512-q+w'",

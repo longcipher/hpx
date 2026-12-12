@@ -360,8 +360,9 @@ mod tests {
     #[test]
     fn test_insert_field_with_name_ref_into_dynamic_table() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         InsertWithNameRef::new_static(1, "serial value")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
         let mut decoder = Decoder::from(build_table_with_size(0));
         let mut enc = Cursor::new(&buf);
@@ -385,8 +386,9 @@ mod tests {
     #[test]
     fn test_insert_field_with_wrong_name_index_from_static_table() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         InsertWithNameRef::new_static(3000, "")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
         let mut enc = Cursor::new(&buf);
         let mut decoder = Decoder::from(build_table_with_size(0));
@@ -399,8 +401,9 @@ mod tests {
     #[test]
     fn test_insert_field_with_wrong_name_index_from_dynamic_table() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         InsertWithNameRef::new_dynamic(3000, "")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
         let mut enc = Cursor::new(&buf);
         let mut dec = vec![];
@@ -421,8 +424,9 @@ mod tests {
     #[test]
     fn test_insert_field_without_name_ref() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         InsertWithoutNameRef::new("key", "value")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
 
         let mut decoder = Decoder::from(build_table_with_size(0));
@@ -510,8 +514,9 @@ mod tests {
     #[test]
     fn enc_recv_accepts_truncated_messages() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         InsertWithoutNameRef::new("keyfoobarbaz", "value")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
 
         let mut decoder = Decoder::from(build_table_with_size(0));
@@ -528,7 +533,7 @@ mod tests {
         assert_eq!(enc.position(), 0);
 
         InsertWithoutNameRef::new("keyfoobarbaz2", "value")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
 
         // the first valid field is inserted and buf is left at the first byte of incomplete string
@@ -623,12 +628,13 @@ mod tests {
     #[test]
     fn decode_name_ref_header_field() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         HeaderPrefix::new(2, 2, 4, TABLE_SIZE).encode(&mut buf);
         LiteralWithNameRef::new_dynamic(1, "new bar1")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
         LiteralWithNameRef::new_static(18, "PUT")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
 
         let mut read = Cursor::new(&buf);
@@ -649,9 +655,10 @@ mod tests {
     #[test]
     fn decode_post_base_name_ref_header_field() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         HeaderPrefix::new(2, 2, 4, TABLE_SIZE).encode(&mut buf);
         LiteralWithPostBaseNameRef::new(0, "new bar3")
-            .encode(&mut buf)
+            .encode(&mut scratch, &mut buf)
             .unwrap();
 
         let mut read = Cursor::new(&buf);
@@ -663,8 +670,11 @@ mod tests {
     #[test]
     fn decode_without_name_ref_header_field() {
         let mut buf = vec![];
+        let mut scratch = Vec::new();
         HeaderPrefix::new(0, 0, 0, TABLE_SIZE).encode(&mut buf);
-        Literal::new("foo", "bar").encode(&mut buf).unwrap();
+        Literal::new("foo", "bar")
+            .encode(&mut scratch, &mut buf)
+            .unwrap();
 
         let mut read = Cursor::new(&buf);
         let decoder = Decoder::from(build_table_with_size(0));
