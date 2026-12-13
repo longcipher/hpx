@@ -1,0 +1,74 @@
+name: Upstream drift
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  drift:
+    name: Check vendored forks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare fork bases with upstream tags
+        id: drift
+        run: |
+          set -euo pipefail
+          drifts=()
+
+          check() {
+            local name="$1" repo="$2" base="$3"
+            local latest
+            latest=$(git ls-remote --tags --refs "$repo" \
+              | sed 's#.*refs/tags/##' \
+              | sed 's/^v//' \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              | sort -V \
+              | tail -1)
+            if [ -n "$latest" ] && [ "$latest" != "$base" ]; then
+              drifts+=("- **$name**: base \`$base\`, upstream latest \`$latest\` ($repo)")
+            fi
+          }
+
+          check hpx-h3 https://github.com/hyperium/h3 0.0.8
+          check hpx-http2 https://github.com/0x676e67/http2 0.5.20
+          check hpx-yawc https://github.com/infinitefield/yawc 0.5.0
+
+          if [ ${#drifts[@]} -eq 0 ]; then
+            echo "No upstream drift detected"
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "drift=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "The vendored forks are behind their upstream tags:"
+            echo
+            printf '%s\n' "${drifts[@]}"
+            echo
+            echo "Review the upstream changelog and security advisories before merging."
+          } > drift.md
+          cat drift.md
+
+      - name: Open or update the tracking issue
+        if: steps.drift.outputs.drift == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          title="Upstream drift detected"
+          existing=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file drift.md
+          else
+            gh issue create --title "$title" --body-file drift.md
+          fi

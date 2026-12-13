@@ -27,6 +27,7 @@ ignore = [
 version = 2
 # Standard permissive set; anything else must be explicitly reviewed and added.
 allow = [
+    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "MIT",

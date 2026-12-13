@@ -12,11 +12,13 @@ env:
 
 permissions:
   contents: write
+  id-token: write # crates.io Trusted Publishing (OIDC)
 
 jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
+    environment: release
     env:
       RUSTC_WRAPPER: ""
     steps:
@@ -31,12 +33,12 @@ jobs:
 
       - uses: taiki-e/install-action@f7e5d7c961414b23f5b25b2da9294395d08513ad # v2.87.26
         with:
-          tool: just
+          tool: just,cargo-nextest
 
       # Run the JS-based release actions (git-cliff, gh-release) on the latest
       # Node 24 runtime instead of the runner's bundled default.
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
 
@@ -69,8 +71,27 @@ jobs:
 
           echo "All crates have version $VERSION"
 
+      - name: Check the vendored hpx-http2 version
+        run: |
+          VERSION="${{ env.VERSION }}"
+          HTTP2_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/hpx-http2/Cargo.toml | head -1)
+          if [ "$HTTP2_VERSION" != "$VERSION" ]; then
+            echo "ERROR: hpx-http2 version ($HTTP2_VERSION) does not match tag version ($VERSION)"
+            exit 1
+          fi
+          echo "hpx-http2 is at $VERSION"
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype-dev
+
+      # A tag must never publish code that has not passed the full suite.
+      - name: Verify the tagged commit
+        run: |
+          just test-all
+          just test-rustls
+
       - name: Generate Changelog
-        uses: orhun/git-cliff-action@v4
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4
         id: git-cliff
         with:
           config: cliff.toml
@@ -79,7 +100,7 @@ jobs:
           OUTPUT: CHANGELOG.md
 
       - name: Create Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         env:
           # Node actions can fail TLS verification against api.github.com when
           # forced onto newer runtimes (Node 20 -> 24); use the runner's system
@@ -89,13 +110,28 @@ jobs:
           body: ${{ steps.git-cliff.outputs.content }}
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
+      - name: Mint a crates.io Trusted Publishing token
+        id: crates-token
+        run: |
+          set -euo pipefail
+          oidc=$(curl -sSf \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=crates.io" | jq -r .value)
+          token=$(curl -sSf -X POST \
+            -H 'content-type: application/json' \
+            -d "{\"jwt\":\"${oidc}\"}" \
+            https://crates.io/api/v1/trusted_publishing/tokens | jq -r .token)
+          if [ -z "$token" ] || [ "$token" = "null" ]; then
+            echo "ERROR: crates.io did not return a trusted-publishing token"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
 
       - name: Publish to crates.io
         run: just publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-token.outputs.token }}
 
       - name: Verify all crates published
         run: |
@@ -103,7 +139,7 @@ jobs:
           VERSION="${{ env.VERSION }}"
           FAILED=0
 
-          for crate in $CRATES; do
+          for crate in $CRATES hpx-http2; do
             echo "Checking $crate@$VERSION..."
             if ! cargo search "$crate" --limit 1 2>/dev/null | grep -q "$VERSION"; then
               echo "WARNING: $crate@$VERSION may not have been published"
