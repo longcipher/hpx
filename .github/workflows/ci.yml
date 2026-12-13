@@ -217,3 +217,7 @@ jobs:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
           jobs: ${{ toJSON(needs) }}
+          # `test` only runs on pull requests (the pre-push hooks cover local
+          # pushes), so accept that intended skip outside PRs while keeping
+          # the required set strict for PRs.
+          allowed-skips: ${{ github.event_name == 'pull_request' && '[]' || '["test"]' }}
