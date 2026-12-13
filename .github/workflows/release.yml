@@ -169,16 +169,18 @@ jobs:
           for crate in $CRATES hpx-http2; do
             echo "Checking $crate@$VERSION..."
             published=0
-            # The search index lags behind a successful `cargo publish`.
-            for _attempt in $(seq 1 12); do
-              if cargo search "$crate" --limit 1 2>/dev/null | grep -q "^$crate = \"$VERSION\""; then
+            # Read the sparse index (the source cargo itself resolves from)
+            # instead of the rate-limited search API, and retry while the
+            # index propagates.
+            for _attempt in $(seq 1 10); do
+              if just verify-published "$crate" "$VERSION"; then
                 published=1
                 break
               fi
               sleep 15
             done
             if [ "$published" -ne 1 ]; then
-              echo "ERROR: $crate@$VERSION is not visible on crates.io"
+              echo "ERROR: $crate@$VERSION is missing or yanked on crates.io"
               FAILED=1
             fi
           done

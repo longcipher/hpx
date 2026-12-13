@@ -339,6 +339,25 @@ profiling:
 maxperf:
   RUSTFLAGS="-C target-cpu=native" cargo build --workspace --profile maxperf
 
+# Exit 0 when `crate@version` exists on crates.io and is not yanked
+verify-published crate version:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  name="{{crate}}"
+  version="{{version}}"
+  # crates.io sparse-index layout: 1/name, 2/name, 3/x/name, then xx/yy/name.
+  if [ "${#name}" -ge 4 ]; then
+    url="https://index.crates.io/${name:0:2}/${name:2:2}/$name"
+  elif [ "${#name}" -eq 3 ]; then
+    url="https://index.crates.io/3/${name:0:1}/$name"
+  else
+    url="https://index.crates.io/${#name}/$name"
+  fi
+  entry=$(curl -sSf -A "hpx-release/$version" "$url" \
+    | jq -c --arg v "$version" 'select(.vers == $v)' | tail -n1)
+  [ -n "$entry" ] || exit 1
+  [ "$(printf '%s' "$entry" | jq -r .yanked)" = "false" ]
+
 # Verify all workspace crates package from their published layout
 publish-check:
   cargo package --workspace --allow-dirty
@@ -360,7 +379,7 @@ publish: check-publish-features
   CRATES="hpx-http2 hpx-yawc hpx-h3 hpx hpx-emulation hpx-streams hpx-dl hpx-browser hpx-mcp hpxless hpx-cli"
   for crate in $CRATES; do
   	# Check if already published at this version
-  	if cargo search "$crate" --limit 1 2>/dev/null | grep -q "^$crate = \"$VERSION\""; then
+  	if just verify-published "$crate" "$VERSION"; then
   		echo "  ✓ $crate@$VERSION already published, skipping"
   		continue
   	fi
@@ -372,7 +391,7 @@ publish: check-publish-features
         else
             OUTPUT=$(cargo publish -p "$crate" 2>&1) && RC=0 || RC=$?
         fi
-  	if [ $RC -eq 0 ] || echo "$OUTPUT" | grep -qi "already exists"; then
+  	if [ $RC -eq 0 ] || echo "$OUTPUT" | grep -qiE "already exists|already uploaded"; then
   		echo "  ✓ $crate published (or already exists)"
   		sleep 30
   	else
