@@ -1,0 +1,41 @@
+name: OIDC Debug
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  exchange:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint a crates.io Trusted Publishing token (diagnostic)
+        run: |
+          set -uo pipefail
+
+          oidc_response=$(curl -sS -w '\n%{http_code}' \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=crates.io")
+          echo "oidc endpoint status: $(printf '%s' "$oidc_response" | tail -n1)"
+          export OIDC=$(printf '%s' "$oidc_response" | sed '$d' | jq -r .value)
+          echo "oidc token length: ${#OIDC}"
+          python3 - <<'PY'
+          import base64, json, os
+          token = os.environ["OIDC"]
+          parts = token.split(".")
+          print("segments:", len(parts))
+          for name, segment in (("header", parts[0]), ("payload", parts[1])):
+              segment += "=" * (-len(segment) % 4)
+              print(name, json.loads(base64.urlsafe_b64decode(segment)))
+          PY
+
+          response=$(curl -sS -w '\n%{http_code}' -X POST \
+            -H 'content-type: application/json' \
+            -H 'accept: application/json' \
+            -H 'user-agent: hpx-oidc-debug' \
+            -d "{\"jwt\":\"${OIDC}\"}" \
+            https://crates.io/api/v1/trusted_publishing/tokens)
+          echo "crates.io status: $(printf '%s' "$response" | tail -n1)"
+          printf '%s' "$response" | sed '$d'
