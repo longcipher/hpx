@@ -168,8 +168,17 @@ jobs:
 
           for crate in $CRATES hpx-http2; do
             echo "Checking $crate@$VERSION..."
-            if ! cargo search "$crate" --limit 1 2>/dev/null | grep -q "$VERSION"; then
-              echo "WARNING: $crate@$VERSION may not have been published"
+            published=0
+            # The search index lags behind a successful `cargo publish`.
+            for _attempt in $(seq 1 12); do
+              if cargo search "$crate" --limit 1 2>/dev/null | grep -q "^$crate = \"$VERSION\""; then
+                published=1
+                break
+              fi
+              sleep 15
+            done
+            if [ "$published" -ne 1 ]; then
+              echo "ERROR: $crate@$VERSION is not visible on crates.io"
               FAILED=1
             fi
           done
