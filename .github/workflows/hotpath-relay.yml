@@ -1,5 +1,12 @@
 name: Benchmark relay
 
+# `workflow_run` is deliberate: the relay runs after the Benchmark workflow
+# completes, in this repository's context, to forward its report artifact.
+# The trigger is constrained by the job below: only successful pull_request
+# runs qualify, no job secret is exposed, permissions are limited to reading
+# the run's artifacts plus the OIDC token for the upload, and the relay action
+# is pinned to a full commit SHA.
+
 on:
   workflow_run:
     workflows: ["Benchmark"] # the `name:` of the benchmark workflow
@@ -9,6 +16,7 @@ permissions: {} # jobs get only what they declare
 
 jobs:
   relay:
+    name: Relay benchmark report
     # only successful pull request runs have a report; the action checks this too
     if: >-
       github.event.workflow_run.event == 'pull_request' &&

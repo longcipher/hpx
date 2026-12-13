@@ -5,6 +5,10 @@ on:
     branches: [ "main", "master" ]
   pull_request:
 
+# Read-only jobs; the upload job adds its own `id-token: write` below.
+permissions:
+  contents: read
+
 # A newer push supersedes the previous benchmark run on the same ref.
 concurrency:
   group: benchmark-${{ github.workflow }}-${{ github.ref }}

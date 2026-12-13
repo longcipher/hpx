@@ -9,9 +9,9 @@ on:
   # performance analysis in order to generate initial data.
   workflow_dispatch:
 
+# Read-only by default; the benchmark job adds its own `id-token: write`.
 permissions:
   contents: read
-  id-token: write # for OpenID Connect authentication with CodSpeed
 
 # A newer push supersedes the previous benchmark run on the same ref.
 concurrency:
@@ -29,6 +29,9 @@ jobs:
   codspeed:
     name: Run benchmarks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # for OpenID Connect authentication with CodSpeed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

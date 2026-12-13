@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# A manual re-run supersedes an in-flight scheduled run.
+concurrency:
+  group: nightly-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_RUSTC_WRAPPER: ""

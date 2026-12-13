@@ -5,14 +5,22 @@ on:
     - cron: "0 6 * * 1" # Mondays 06:00 UTC
   workflow_dispatch:
 
+# Read-only except the drift tracking issue, which the job declares below.
 permissions:
   contents: read
-  issues: write
+
+# A manual re-run supersedes an in-flight scheduled run.
+concurrency:
+  group: upstream-sync-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   drift:
     name: Check vendored forks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write # open/update the tracking issue for detected drift
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

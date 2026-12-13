@@ -5,20 +5,29 @@ on:
     tags:
       - "v*.*.*"
 
+# A newer tag push supersedes an older in-flight run; a run already
+# publishing is never cancelled mid-flight.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Read-only by default; the release job escalates to exactly what it needs.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_RUSTC_WRAPPER: ""
   CARGO_INCREMENTAL: 0
-
-permissions:
-  contents: write
-  id-token: write # crates.io Trusted Publishing (OIDC)
 
 jobs:
   release:
     name: Release
     runs-on: ubuntu-latest
     environment: release
+    permissions:
+      contents: write # create the GitHub release and its assets
+      id-token: write # crates.io Trusted Publishing (OIDC)
     env:
       RUSTC_WRAPPER: ""
     steps:
@@ -41,14 +50,17 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
+          # No dependency cache: a tag must install exactly the registry state.
+          package-manager-cache: false
 
       - name: Get version from tag
         id: tag_version
         run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_ENV
 
       - name: Check Cargo.toml version
+        # `VERSION` comes from `$GITHUB_ENV` (set by the previous step), so no
+        # template expansion into the shell is needed here.
         run: |
-          VERSION="${{ env.VERSION }}"
           CRATES=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish != []) | .name' | sort)
 
           echo "Workspace crates:"
@@ -73,7 +85,6 @@ jobs:
 
       - name: Check the vendored hpx-http2 version
         run: |
-          VERSION="${{ env.VERSION }}"
           HTTP2_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/hpx-http2/Cargo.toml | head -1)
           if [ "$HTTP2_VERSION" != "$VERSION" ]; then
             echo "ERROR: hpx-http2 version ($HTTP2_VERSION) does not match tag version ($VERSION)"
@@ -163,7 +174,6 @@ jobs:
       - name: Verify all crates published
         run: |
           CRATES=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish != []) | .name' | sort)
-          VERSION="${{ env.VERSION }}"
           FAILED=0
 
           for crate in $CRATES hpx-http2; do
