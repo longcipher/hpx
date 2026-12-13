@@ -115,10 +115,13 @@ jobs:
         run: |
           set -euo pipefail
           oidc=$(curl -sSf \
+            -H "user-agent: hpx-release/${VERSION}" \
             -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=crates.io" | jq -r .value)
           token=$(curl -sSf -X POST \
+            -H "user-agent: hpx-release/${VERSION}" \
             -H 'content-type: application/json' \
+            -H 'accept: application/json' \
             -d "{\"jwt\":\"${oidc}\"}" \
             https://crates.io/api/v1/trusted_publishing/tokens | jq -r .token)
           if [ -z "$token" ] || [ "$token" = "null" ]; then
