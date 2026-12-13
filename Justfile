@@ -348,6 +348,11 @@ publish-check:
 publish: check-publish-features
   #!/usr/bin/env bash
   set -euo pipefail
+  # A release publishes interdependent crates seconds apart, and the workspace
+  # cooldown (`registry.global-min-publish-age`) rejects a dependency that was
+  # published moments ago. The gate above resolves against the committed
+  # Cargo.lock first, so lift the cooldown only for this publish run.
+  export CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow
   VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
   echo "Publishing workspace crates v$VERSION..."
   echo ""
