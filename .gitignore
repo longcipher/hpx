@@ -28,3 +28,10 @@ crates/*/fuzz/Cargo.lock
 crates/hpx-http2/Cargo.lock
 
 *.profraw
+
+# Local environment files: never commit real credentials. `.env.example` is
+# the committed placeholder (the `!` re-includes it after the `.env.*` rule).
+.env
+.env.*
+!.env.example
+.envrc
