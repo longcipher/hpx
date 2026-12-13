@@ -22,9 +22,12 @@ advisory once a fix is available.
 
 ## Supply-chain posture
 
-- Releases are published from a protected tag with a short-lived
-  crates.io Trusted Publishing token obtained through GitHub OIDC; no
-  long-lived registry token is stored in repository secrets.
+- Releases are published from a protected tag. The workflow first exchanges a
+  GitHub OIDC identity for a short-lived crates.io Trusted Publishing token;
+  it only falls back to the `CARGO_REGISTRY_TOKEN` repository secret while a
+  crate has no Trusted Publisher configured (crates.io requires one token
+  publish before a new crate name can use OIDC). Remove that secret once every
+  crate is configured.
 - Every action should be pinned to a commit SHA and every job declares the
   minimum `permissions`.
 - `cargo deny` checks advisories, licenses, banned crates and sources.
