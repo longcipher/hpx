@@ -49,7 +49,7 @@ jobs:
       - name: Check Cargo.toml version
         run: |
           VERSION="${{ env.VERSION }}"
-          CRATES=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | sort)
+          CRATES=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish != []) | .name' | sort)
 
           echo "Workspace crates:"
           echo "$CRATES"
@@ -110,24 +110,48 @@ jobs:
           body: ${{ steps.git-cliff.outputs.content }}
           prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
 
-      - name: Mint a crates.io Trusted Publishing token
+      - name: Resolve a crates.io token
         id: crates-token
+        env:
+          FALLBACK_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
+
+          # Trusted Publishing is preferred: the token is short-lived and no
+          # long-lived secret is stored in the repository.
           oidc=$(curl -sSf \
             -H "user-agent: hpx-release/${VERSION}" \
             -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=crates.io" | jq -r .value)
-          token=$(curl -sSf -X POST \
+          exchange=$(curl -sS -w '\n%{http_code}' -X POST \
             -H "user-agent: hpx-release/${VERSION}" \
             -H 'content-type: application/json' \
             -H 'accept: application/json' \
             -d "{\"jwt\":\"${oidc}\"}" \
-            https://crates.io/api/v1/trusted_publishing/tokens | jq -r .token)
-          if [ -z "$token" ] || [ "$token" = "null" ]; then
-            echo "ERROR: crates.io did not return a trusted-publishing token"
-            exit 1
+            https://crates.io/api/v1/trusted_publishing/tokens)
+          status=$(printf '%s' "$exchange" | tail -n1)
+          body=$(printf '%s' "$exchange" | sed '$d')
+
+          token=""
+          if [ "$status" = "200" ]; then
+            token=$(printf '%s' "$body" | jq -r '.token // ""')
+          else
+            echo "::warning::Trusted Publishing exchange failed ($status): $body"
           fi
+
+          if [ -z "$token" ] || [ "$token" = "null" ]; then
+            if [ -z "${FALLBACK_TOKEN:-}" ]; then
+              echo "ERROR: crates.io did not issue a token and CARGO_REGISTRY_TOKEN is unset."
+              echo "Configure a Trusted Publisher for each crate that already exists"
+              echo "(crates.io -> crate -> Settings -> Trusted Publishing: repository"
+              echo "longcipher/hpx, workflow release.yml), or add the CARGO_REGISTRY_TOKEN"
+              echo "repository secret. A brand-new crate name must be published once with a token."
+              exit 1
+            fi
+            echo "::notice::Falling back to the CARGO_REGISTRY_TOKEN repository secret"
+            token="$FALLBACK_TOKEN"
+          fi
+
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
 
@@ -138,7 +162,7 @@ jobs:
 
       - name: Verify all crates published
         run: |
-          CRATES=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name' | sort)
+          CRATES=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.publish != []) | .name' | sort)
           VERSION="${{ env.VERSION }}"
           FAILED=0
 
@@ -151,5 +175,6 @@ jobs:
           done
 
           if [ "$FAILED" -ne 0 ]; then
-            echo "Some crates may not have been published. Check the publish step output."
+            echo "ERROR: some crates were not published at $VERSION"
+            exit 1
           fi
