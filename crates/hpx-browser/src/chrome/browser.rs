@@ -379,9 +379,10 @@ mod tests {
     #[cfg(feature = "cdp")]
     #[tokio::test]
     async fn launch_and_kill_chrome() {
-        if find_chrome().is_err() {
-            // Chrome is optional on developer machines; skip silently so
-            // `print_stderr` stays enforced for test targets too.
+        // Real Chrome launches are opt-in: a developer machine can have a
+        // Chrome binary that hangs on launch (profile lock, first-run dialog),
+        // and a default unit-test run must not depend on that.
+        if std::env::var("HPX_CHROME_TESTS").is_err() || find_chrome().is_err() {
             return;
         }
 
@@ -427,9 +428,10 @@ mod tests {
     #[cfg(feature = "cdp")]
     #[tokio::test]
     async fn connect_and_new_page() {
-        if find_chrome().is_err() {
-            // Chrome is optional on developer machines; skip silently so
-            // `print_stderr` stays enforced for test targets too.
+        // Real Chrome launches are opt-in: a developer machine can have a
+        // Chrome binary that hangs on launch (profile lock, first-run dialog),
+        // and a default unit-test run must not depend on that.
+        if std::env::var("HPX_CHROME_TESTS").is_err() || find_chrome().is_err() {
             return;
         }
 
@@ -472,9 +474,10 @@ mod tests {
     #[cfg(feature = "cdp")]
     #[tokio::test]
     async fn connect_to_existing_browser() {
-        if find_chrome().is_err() {
-            // Chrome is optional on developer machines; skip silently so
-            // `print_stderr` stays enforced for test targets too.
+        // Real Chrome launches are opt-in: a developer machine can have a
+        // Chrome binary that hangs on launch (profile lock, first-run dialog),
+        // and a default unit-test run must not depend on that.
+        if std::env::var("HPX_CHROME_TESTS").is_err() || find_chrome().is_err() {
             return;
         }
 

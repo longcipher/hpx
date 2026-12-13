@@ -1599,7 +1599,7 @@ impl ClientBuilder {
     /// Sets the identity to be used for client certificate authentication.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub fn identity(mut self, identity: Identity) -> Self {
         self.config.tls.identity = Some(identity);
@@ -1612,7 +1612,7 @@ impl ClientBuilder {
     /// for TLS connections. By default, the system's verify certificate store is used.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub fn cert_store(mut self, store: CertStore) -> Self {
         self.config.tls.cert_store = store;
@@ -1632,7 +1632,7 @@ impl ClientBuilder {
     /// as a last resort.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub const fn cert_verification(mut self, cert_verification: bool) -> Self {
         self.config.tls.cert_verification = cert_verification;
@@ -1649,7 +1649,7 @@ impl ClientBuilder {
     /// introduces a significant vulnerability to man-in-the-middle attacks.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub const fn verify_hostname(mut self, verify_hostname: bool) -> Self {
         self.config.tls.verify_hostname = verify_hostname;
@@ -1661,7 +1661,7 @@ impl ClientBuilder {
     /// Defaults to `true`.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub const fn tls_sni(mut self, tls_sni: bool) -> Self {
         self.config.tls.tls_sni = tls_sni;
@@ -1671,7 +1671,7 @@ impl ClientBuilder {
     /// Configures TLS key logging for the client.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub fn keylog(mut self, keylog: KeyLog) -> Self {
         self.config.tls.keylog = Some(keylog);
@@ -1683,7 +1683,7 @@ impl ClientBuilder {
     /// By default the TLS backend's own default is used.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub const fn min_tls_version(mut self, version: TlsVersion) -> Self {
         self.config.tls.min_version = Some(version);
@@ -1695,7 +1695,7 @@ impl ClientBuilder {
     /// By default there's no maximum.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub const fn max_tls_version(mut self, version: TlsVersion) -> Self {
         self.config.tls.max_version = Some(version);
@@ -1709,7 +1709,7 @@ impl ClientBuilder {
     /// feature to be enabled.
     ///
     /// This is a convenience method. For batch TLS configuration, see
-    /// [`TlsConfigOptions`].
+    /// [`TlsOptions`].
     #[inline]
     pub const fn tls_info(mut self, tls_info: bool) -> Self {
         self.config.tls.tls_info = tls_info;

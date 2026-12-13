@@ -1214,25 +1214,31 @@ mod tests {
             Some("application/json")
         );
 
-        let request = client
-            .post("https://example.com/form")
-            .form(&[("a", "1"), ("b", "2")])
-            .build()
-            .expect("form");
-        assert_eq!(
-            request
-                .headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/x-www-form-urlencoded")
-        );
+        #[cfg(feature = "form")]
+        {
+            let request = client
+                .post("https://example.com/form")
+                .form(&[("a", "1"), ("b", "2")])
+                .build()
+                .expect("form");
+            assert_eq!(
+                request
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/x-www-form-urlencoded")
+            );
+        }
 
-        let request = client
-            .get("https://example.com/query")
-            .query(&[("a", "1")])
-            .build()
-            .expect("query");
-        assert_eq!(request.uri().query(), Some("a=1"));
+        #[cfg(feature = "query")]
+        {
+            let request = client
+                .get("https://example.com/query")
+                .query(&[("a", "1")])
+                .build()
+                .expect("query");
+            assert_eq!(request.uri().query(), Some("a=1"));
+        }
     }
 
     #[cfg(feature = "multipart")]

@@ -448,9 +448,17 @@ pub mod hooks {
 pub mod recovery {
     pub use crate::client::layer::recovery::*;
 }
+/// Exchange-specific integration layer (signed REST, order books, quotas).
+#[cfg(feature = "exchange")]
+#[cfg_attr(docsrs, doc(cfg(feature = "exchange")))]
+pub mod exchange;
 pub mod redirect;
 pub mod retry;
 pub mod tls;
+/// Alloy-inspired transport primitives (HTTP, WebSocket, IPC, typed errors).
+#[cfg(feature = "transport")]
+#[cfg_attr(docsrs, doc(cfg(feature = "transport")))]
+pub mod transport;
 /// Typestate-pattern configuration builders with scoped contexts.
 pub mod typestate {
     pub use crate::client::layer::config::typestate::*;

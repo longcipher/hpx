@@ -20,7 +20,6 @@ categories = [
 ]
 
 # Package build settings
-exclude = ["/.github/*", "/examples/*", "/tests/*", "/.gitignore"]
 include = ["/src/**/*", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 # Documentation settings

@@ -800,7 +800,14 @@ mod tests {
         use http_body_util::BodyExt;
         use tokio::io::AsyncWriteExt;
 
-        let path = std::env::temp_dir().join("hpx-body-file-test.txt");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "hpx-body-file-test-{}-{unique}.txt",
+            std::process::id()
+        ));
         let mut file = tokio::fs::File::create(&path).await.expect("create");
         file.write_all(b"file-body").await.expect("write");
         drop(file);

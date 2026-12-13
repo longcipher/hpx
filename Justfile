@@ -143,7 +143,7 @@ wpt root="wpt":
 # `just test` never runs the rustls backend. This feature set mirrors the one
 # downstream rustls users build with, plus `keylog`.
 test-rustls:
-  cargo nextest run -p hpx --no-default-features --features rustls-tls,http1,http2,ws,keylog
+  cargo nextest run -p hpx --no-default-features --features rustls-tls,http1,http2,ws,keylog,exchange-full
 
 # Build the workspace documentation
 build-docs:
@@ -313,6 +313,10 @@ check-publish-features:
       failures=$((failures + 1))
     fi
   done
+  if ! RUSTC_WRAPPER= cargo check --manifest-path crates/hpx-http2/Cargo.toml --locked; then
+    echo "FAIL: hpx-http2 does not compile in isolation" >&2
+    failures=$((failures + 1))
+  fi
   if [ "$failures" -ne 0 ]; then
     echo "FAIL: $failures crate(s) do not compile in isolation; fix before publishing" >&2
     exit 1
@@ -338,6 +342,7 @@ maxperf:
 # Verify all workspace crates package from their published layout
 publish-check:
   cargo package --workspace --allow-dirty
+  cargo package --manifest-path crates/hpx-http2/Cargo.toml --allow-dirty
 
 # Publish all crates to crates.io in dependency order
 publish: check-publish-features
@@ -346,8 +351,8 @@ publish: check-publish-features
   VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
   echo "Publishing workspace crates v$VERSION..."
   echo ""
-  # Dependency order: hpx-yawc, hpx-h3, hpx-http2 → hpx → {hpx-browser, hpx-dl, hpx-emulation, hpx-streams, hpx-transport} → {hpxless, hpx-cli}
-  CRATES="hpx-yawc hpx-h3 hpx-http2 hpx hpx-browser hpx-dl hpx-emulation hpx-streams hpx-transport hpx-mcp hpxless hpx-cli"
+  # Dependency order: hpx-http2 → hpx-yawc, hpx-h3 → hpx → {hpx-browser, hpx-dl, hpx-emulation, hpx-streams} → {hpx-mcp, hpxless, hpx-cli}
+  CRATES="hpx-http2 hpx-yawc hpx-h3 hpx hpx-browser hpx-dl hpx-emulation hpx-streams hpx-mcp hpxless hpx-cli"
   for crate in $CRATES; do
   	# Check if already published at this version
   	if cargo search "$crate" --limit 1 2>/dev/null | grep -q "^$crate = \"$VERSION\""; then
@@ -358,9 +363,9 @@ publish: check-publish-features
         # `hpx-http2` is its own workspace root, so it cannot be selected with
         # `-p` from the hpx workspace.
         if [ "$crate" = "hpx-http2" ]; then
-            OUTPUT=$(cargo publish --manifest-path crates/hpx-http2/Cargo.toml --allow-dirty 2>&1) && RC=0 || RC=$?
+            OUTPUT=$(cargo publish --manifest-path crates/hpx-http2/Cargo.toml 2>&1) && RC=0 || RC=$?
         else
-            OUTPUT=$(cargo publish -p "$crate" --allow-dirty 2>&1) && RC=0 || RC=$?
+            OUTPUT=$(cargo publish -p "$crate" 2>&1) && RC=0 || RC=$?
         fi
   	if [ $RC -eq 0 ] || echo "$OUTPUT" | grep -qi "already exists"; then
   		echo "  ✓ $crate published (or already exists)"

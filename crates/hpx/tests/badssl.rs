@@ -20,6 +20,7 @@ macro_rules! join {
     };
 }
 
+#[ignore = "hits badssl.com; requires network access"]
 #[tokio::test]
 async fn test_badssl_modern() {
     let text = Client::builder()
@@ -38,6 +39,7 @@ async fn test_badssl_modern() {
     assert_ne!(text, "");
 }
 
+#[ignore = "hits badssl.com; requires network access"]
 #[tokio::test]
 async fn test_badssl_self_signed() {
     let text = Client::builder()
@@ -133,6 +135,7 @@ async fn test_firefox_7x_100_cipher() -> hpx::Result<()> {
     Ok(())
 }
 
+#[ignore = "hits badssl.com; requires network access"]
 #[tokio::test]
 #[cfg(not(feature = "rustls-tls"))]
 async fn test_alps_new_endpoint() -> hpx::Result<()> {
@@ -202,6 +205,7 @@ async fn test_aes_hw_override() -> hpx::Result<()> {
     Ok(())
 }
 
+#[ignore = "hits badssl.com; requires network access"]
 #[tokio::test]
 #[cfg(not(feature = "rustls-tls"))]
 async fn test_tls_self_signed_cert() {

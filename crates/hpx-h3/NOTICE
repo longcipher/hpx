@@ -1,0 +1,7 @@
+hpx-h3
+======
+
+This crate is a fork of hyperium/h3 (https://github.com/hyperium/h3),
+licensed under the MIT License. The upstream copyright and license notice
+are retained in this distribution. hpx-specific changes are licensed under
+the Apache License, Version 2.0, with the upstream authors' permission.

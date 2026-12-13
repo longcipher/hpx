@@ -6,7 +6,7 @@
 //! window lock/update.
 //!
 //! ```text
-//! cargo run --release -p hpx-transport --example quota_bench
+//! cargo run --release -p hpx --features exchange --example quota_bench
 //! ```
 //!
 //! `HPX_QUOTA_OPS` overrides the per-thread iteration count.
@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hpx_transport::rate_limit::{QuotaConfig, QuotaKind, QuotaPool, SystemClock};
+use hpx::exchange::quota::{QuotaConfig, QuotaKind, QuotaPool, SystemClock};
 
 const DEFAULT_OPS: usize = 2_000_000;
 

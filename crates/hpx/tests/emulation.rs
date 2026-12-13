@@ -183,6 +183,7 @@ async fn test_emulation() -> hpx::Result<()> {
     Ok(())
 }
 
+#[ignore = "hits tls.peet.ws; requires network access"]
 #[tokio::test]
 async fn test_request_with_emulation() -> hpx::Result<()> {
     if std::env::var("HPX_NETWORK_TESTS").is_err() {
@@ -218,6 +219,7 @@ async fn test_request_with_emulation() -> hpx::Result<()> {
     Ok(())
 }
 
+#[ignore = "hits tls.peet.ws; requires network access"]
 #[tokio::test]
 async fn test_request_with_emulation_tls() -> hpx::Result<()> {
     if std::env::var("HPX_NETWORK_TESTS").is_err() {

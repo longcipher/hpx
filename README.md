@@ -58,7 +58,7 @@ hpx/
 │   ├── hpx-cli/          # CLI binary — HTTP client, scraper, download manager, CDP server
 │   └── hpxless/          # Standalone CDP-compatible headless browser server
 ├── crates/
-│   ├── hpx/              # Core HTTP client library (TLS, HTTP/1+2+3, pooling, middleware)
+│   ├── hpx/              # Core HTTP client + transport adapters (TLS, HTTP/1+2+3, pooling, REST/WS/SSE/IPC exchange layer)
 │   ├── hpx-h3/           # Vendored hyperium/h3 — HTTP/3 framing + Quinn QUIC transport (RFC 9114, RFC 9220 WebSocket)
 │   ├── hpx-emulation/    # Browser fingerprint profiles (JA3/JA4, HTTP/2+3 settings)
 │   ├── hpx-browser/      # Headless browser engine (DOM, CSS, layout, JS, challenge detection)
@@ -90,7 +90,35 @@ let client = hpx::Client::builder()
     .build()?;
 ```
 
-**Key feature flags:** `json`, `ws`, `cookies`, `gzip`/`brotli`/`zstd`, `socks`, `hickory-dns`, `http3`, `openssl-tls`/`openssl-vendored`, `hft` (preset), `stealth` (preset).
+**Key feature flags:** `json`, `ws`, `cookies`, `gzip`/`brotli`/`zstd`, `socks`, `hickory-dns`, `http3`, `openssl-tls`/`openssl-vendored`, `hft` (preset), `stealth` (preset), `transport-full` (generic transport bundle), `exchange-full` (exchange integration bundle).
+
+#### `hpx::transport` — Generic Transport Layer
+
+The transport layer follows alloy's separation of mechanics from provider
+semantics. It contains no exchange names or venue concepts:
+
+- `transport::http::{HttpTransport, HttpConnect, HttpResponse}` — typed HTTP adapter with bounded bodies and Retry-After classification.
+- `transport::connect::TransportConnect` — reusable connection descriptors.
+- `transport::ws` — reconnecting WebSocket supervisor, request/response correlation, topic subscriptions, keyed and typed supervisors.
+- `transport::ipc` — framed Unix-socket / Windows named-pipe transport.
+- `transport::rate_limit::{RateLimiter, RateLimitManager, RateLimitClass}` — generic GCRA admission control.
+- `transport::typed`, `transport::fanout`, `transport::reconnect`, `transport::error` — typed responses, bounded fan-out, backoff, and a unified error model.
+
+The low-level `hpx::sse` module remains the generic SSE/EventSource parser and reconnecting stream.
+
+#### `hpx::exchange` — Exchange Integration Layer
+
+Exchange-specific conventions live above the transport layer:
+
+- `exchange::rest::{RestClient, RestConfig}` — signed, rate-limited, typed REST client with latency probes.
+- `exchange::auth` — API-key/bearer/HMAC/composite signing plus REST/WS signing stages.
+- `exchange::sse` — split SSE connection with exchange authentication.
+- `exchange::quota`, `exchange::message_signer`, `exchange::book` — server-calibrated quotas, per-message signing, and order-book resync.
+- `exchange::ws` — exchange-facing alias for the generic WebSocket supervisor.
+
+Enable `exchange-full` (included in `hft` and `stealth`) for the complete
+exchange layer, or `transport-full` for only the generic transports. No
+separate crate is required.
 
 ---
 
@@ -450,43 +478,53 @@ Default: `boring-tls`, `http1`, `http2`, `stream`, `tracing`.
 | `sse` | No | Server-Sent Events support |
 | **Macros** | | |
 | `macros` | No | Tokio macro re-exports |
+| **Generic transport** | | |
+| `transport` | No | Typed errors, backoff, typed responses, fan-out, HTTP/connect adapters |
+| `transport-rate-limit` | No | GCRA admission control with read/write/stream classes |
+| `transport-ws` | No | Reconnecting WebSocket supervisor, subscriptions, request/response |
+| `transport-ipc` | No | Framed Unix-socket / Windows named-pipe transport |
+| `transport-metrics` | No | OpenTelemetry metrics for transports |
+| `transport-full` | No | All generic transport adapters except metrics |
+| **Exchange integration** | | |
+| `exchange` | No | Signed REST, exchange auth, quotas, book sync, split SSE |
+| `exchange-full` | No | Exchange layer plus IPC gateways |
 | **Presets** | | |
-| `hft` | No | Low-latency: auth, boring-tls, HTTP/1+2, streaming, tracing, Hickory DNS, SIMD JSON, Zstd, yawc WS |
-| `stealth` | No | Browser-like: auth, boring-tls, HTTP/1+2, decompression, cookies, charset, query, streaming, tracing, Hickory DNS, yawc WS |
+| `hft` | No | Low-latency: auth, boring-tls, HTTP/1+2, streaming, tracing, Hickory DNS, SIMD JSON, Zstd, yawc WS, exchange-full |
+| `stealth` | No | Browser-like: auth, boring-tls, HTTP/1+2, decompression, cookies, charset, query, streaming, tracing, Hickory DNS, yawc WS, exchange-full |
 
 ### Common Feature Combinations
 
 ```toml
 # Minimal HTTP client
-hpx = "2"
+hpx = "3"
 
 # JSON API client
-hpx = { version = "2", features = ["json", "cookies", "gzip"] }
+hpx = { version = "3", features = ["json", "cookies", "gzip"] }
 
 # WebSocket client
-hpx = { version = "2", features = ["ws"] }
+hpx = { version = "3", features = ["ws"] }
 
 # HTTP/3 client
-hpx = { version = "2", features = ["http3"] }
+hpx = { version = "3", features = ["http3"] }
 
 # High-performance trading
-hpx = { version = "2", default-features = false, features = ["hft"] }
+hpx = { version = "3", default-features = false, features = ["hft"] }
 
 # Browser-like scraping
-hpx = { version = "2", default-features = false, features = ["stealth"] }
+hpx = { version = "3", default-features = false, features = ["stealth"] }
 
 # Pure Rust (no C dependencies)
-hpx = { version = "2", default-features = false, features = ["rustls-tls", "http1", "http2"] }
+hpx = { version = "3", default-features = false, features = ["rustls-tls", "http1", "http2"] }
 
 # OpenSSL backend
-hpx = { version = "2", default-features = false, features = ["openssl-tls", "http1", "http2"] }
+hpx = { version = "3", default-features = false, features = ["openssl-tls", "http1", "http2"] }
 
 # BoringSSL vendored (static linking; non-FIPS, buildable on all platforms
 # including macOS — FIPS requires GNU objcopy and is unavailable on macOS)
-hpx = { version = "2", default-features = false, features = ["boring-vendored", "http1", "http2"] }
+hpx = { version = "3", default-features = false, features = ["boring-vendored", "http1", "http2"] }
 
 # OpenSSL vendored (static linking, no system OpenSSL needed)
-hpx = { version = "2", default-features = false, features = ["openssl-vendored", "http1", "http2"] }
+hpx = { version = "3", default-features = false, features = ["openssl-vendored", "http1", "http2"] }
 ```
 
 ### `hpx-emulation` Features
@@ -529,7 +567,7 @@ BoringSSL is the default TLS backend, providing robust support for modern TLS fe
 
 ```toml
 [dependencies]
-hpx = "2"
+hpx = "3"
 ```
 
 ### OpenSSL
@@ -538,10 +576,10 @@ A widely-used C library TLS backend. Useful when you need OpenSSL-specific featu
 
 ```toml
 [dependencies]
-hpx = { version = "2", default-features = false, features = ["openssl-tls", "http1", "http2"] }
+hpx = { version = "3", default-features = false, features = ["openssl-tls", "http1", "http2"] }
 
 # Vendored (statically linked) OpenSSL — no system dependency needed
-hpx = { version = "2", default-features = false, features = ["openssl-vendored", "http1", "http2"] }
+hpx = { version = "3", default-features = false, features = ["openssl-vendored", "http1", "http2"] }
 ```
 
 ### Rustls
@@ -552,7 +590,7 @@ A pure Rust TLS implementation. Useful for environments where C dependencies are
 
 ```toml
 [dependencies]
-hpx = { version = "2", default-features = false, features = ["rustls-tls", "http1", "http2"] }
+hpx = { version = "3", default-features = false, features = ["rustls-tls", "http1", "http2"] }
 ```
 
 ## Usage Examples

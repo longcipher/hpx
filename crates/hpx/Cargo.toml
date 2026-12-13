@@ -160,6 +160,45 @@ http3 = ["dep:quinn", "dep:hpx-h3", "hpx-h3/quinn", "rustls-tls-quic", "dep:scc"
 # Enable macros.
 macros = ["tokio/macros"]
 
+# Generic transport primitives: typed errors, reconnect/backoff, typed
+# responses, bounded fan-out, HTTP adapter and connection descriptors.
+transport = ["dep:async-trait", "dep:backon", "dep:thiserror", "http1", "http2", "json"]
+
+# Generic GCRA admission control (read/write/stream classes).
+transport-rate-limit = ["transport", "dep:governor", "dep:scc"]
+
+# Reconnecting WebSocket supervisor with generic pub/sub support.
+transport-ws = ["transport", "ws-yawc", "json", "dep:scc", "dep:ulid"]
+
+# Framed local-socket transport (Unix socket / Windows named pipe).
+transport-ipc = ["transport", "dep:interprocess", "dep:tokio-util"]
+
+# OpenTelemetry metrics for the generic transports.
+transport-metrics = [
+    "transport",
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+]
+
+# All generic transport adapters except optional metrics.
+transport-full = ["transport-rate-limit", "transport-ws", "transport-ipc"]
+
+# Exchange integration layer: signed REST, exchange auth stages, quotas,
+# order-book alignment, per-message signing and split SSE.
+exchange = [
+    "transport",
+    "transport-rate-limit",
+    "transport-ws",
+    "sse",
+    "dep:async-trait",
+    "dep:const-hex",
+    "dep:serde_qs",
+]
+
+# Exchange layer plus local IPC gateways.
+exchange-full = ["exchange", "transport-ipc"]
+
 # Preset for low-latency HTTP/WebSocket clients. This enables the common
 # compile-time pieces used by HFT-style clients without requiring users to
 # remember every feature flag.
@@ -172,6 +211,7 @@ hft = [
     "simd-json",
     "stream",
     "tracing",
+    "exchange-full",
     "ws-yawc",
     "zstd",
 ]
@@ -193,6 +233,7 @@ stealth = [
     "query",
     "stream",
     "tracing",
+    "exchange-full",
     "ws-yawc",
     "zstd",
 ]
@@ -219,12 +260,14 @@ windows-registry = { workspace = true, optional = true }
 ahash = { workspace = true }
 arc-swap = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
+backon = { workspace = true, optional = true }
 base64-simd = { workspace = true }
 boa_engine = { workspace = true, optional = true }
 boring = { workspace = true, optional = true }
 boring-sys = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
 bytes = { workspace = true }
+const-hex = { workspace = true, optional = true }
 const-oid = { workspace = true, features = ["db"], optional = true }
 cookie = { workspace = true, optional = true }
 der = { workspace = true, features = ["alloc", "oid"], optional = true }
@@ -233,6 +276,7 @@ fastrand = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 futures-channel = { workspace = true }
 futures-util = { workspace = true }
+governor = { workspace = true, optional = true }
 hickory-resolver = { workspace = true, optional = true }
 hmac = { workspace = true }
 hotpath = { workspace = true, features = [
@@ -246,6 +290,7 @@ http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 httparse = { workspace = true, optional = true }
+interprocess = { workspace = true, features = ["tokio"], optional = true }
 ipnet = { workspace = true }
 md-5.workspace = true
 md4 = { workspace = true }
@@ -253,6 +298,14 @@ memchr = { workspace = true, optional = true }
 mime = { workspace = true, optional = true }
 mime_guess = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }
+opentelemetry = { workspace = true, features = ["metrics"], optional = true }
+opentelemetry-otlp = { workspace = true, features = [
+    "grpc-tonic",
+    "metrics",
+], optional = true }
+opentelemetry_sdk = { workspace = true, features = [
+    "rt-tokio",
+], optional = true }
 parking_lot = { workspace = true }
 percent-encoding = { workspace = true }
 pin-project-lite = { workspace = true }
@@ -274,6 +327,7 @@ rustls-pki-types = { workspace = true, optional = true }
 scc = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
+serde_qs = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
 sha2 = { workspace = true }
@@ -284,6 +338,7 @@ smallvec = { workspace = true, features = [
 ], optional = true }
 socket2 = { workspace = true, features = ["all"] }
 sync_wrapper = { workspace = true, features = ["futures"], optional = true }
+thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = [
     "net",
     "time",
@@ -301,6 +356,7 @@ tokio-util = { workspace = true, features = ["io"], optional = true }
 tower = { workspace = true, features = ["timeout", "util", "retry"] }
 tower-http = { workspace = true, optional = true }
 tracing = { workspace = true, features = ["std"], optional = true }
+ulid = { workspace = true, optional = true }
 url = { workspace = true }
 want = { workspace = true }
 webpki-root-certs = { workspace = true, optional = true }
@@ -500,6 +556,31 @@ required-features = ["sse"]
 name = "check_peet"
 path = "examples/check_peet.rs"
 required-features = ["boring-tls"]
+
+[[example]]
+name = "quota_bench"
+path = "examples/quota_bench.rs"
+required-features = ["exchange"]
+
+[[example]]
+name = "transport_sse_stream"
+path = "examples/transport_sse_stream.rs"
+required-features = ["exchange"]
+
+[[example]]
+name = "transport_ws_custom_handler"
+path = "examples/transport_ws_custom_handler.rs"
+required-features = ["transport-ws"]
+
+[[example]]
+name = "transport_ws_request_response"
+path = "examples/transport_ws_request_response.rs"
+required-features = ["transport-ws"]
+
+[[example]]
+name = "transport_ws_subscription"
+path = "examples/transport_ws_subscription.rs"
+required-features = ["transport-ws"]
 # Benchmarks
 [[bench]]
 name = "json_parsing"

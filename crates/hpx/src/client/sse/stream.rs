@@ -222,7 +222,7 @@ mod tests {
     fn message(event: SseEvent) -> super::super::decode::MessageEvent {
         match event {
             SseEvent::Message(message) => message,
-            other => panic!("expected message event, got {other:?}"),
+            other @ SseEvent::Retry(_) => panic!("expected message event, got {other:?}"),
         }
     }
 

@@ -16,14 +16,14 @@
 //! commercial use. This workspace is Apache-2.0 and is used in commercial
 //! trading systems, so no FoxIO code, assets, or trademarks are included here.
 //!
-//! [`Ja4h`] is an *independent implementation of the published JA4H format*:
+//! `Ja4h` is an *independent implementation of the published JA4H format*:
 //! the `a_b_c_d` layout and its inputs are public documentation, and the
 //! implementation below was written from that description. It exists so a
 //! client can be checked against the fingerprint a server would compute.
-//! [`HeaderSignature`] is hpx's own canonicalisation — a readable prefix plus
+//! `HeaderSignature` is hpx's own canonicalisation — a readable prefix plus
 //! a truncated SHA-256 of the ordered header names — and is a regression
 //! guard, not a claim of cross-implementation conformance.
-//! [`Http2Signature`] uses the widely published Akamai HTTP/2 format
+//! `Http2Signature` uses the widely published Akamai HTTP/2 format
 //! `S[;]|WU|P[,]#|PS[,]`.
 //!
 //! # Example
@@ -65,7 +65,7 @@ fn short_hash(bytes: &[u8]) -> String {
 /// and Referer), and a fixed `0000` tail.
 ///
 /// The `0000` tail is the `Accept-Language` field of the published JA4H
-/// layout. This signature does not compute it — use [`Ja4h`] for the
+/// layout. This signature does not compute it — use `Ja4h` for the
 /// language-aware fingerprint of the same request.
 ///
 /// The hash covers the ordered, case-preserving header names joined by `,`.

@@ -1,6 +1,62 @@
 # Changelog
 
-## Unreleased
+## 3.0.0 — Exchange transport consolidation
+
+### Breaking changes
+
+- The standalone `hpx-transport` crate is removed. Generic mechanics now
+  live in `hpx::transport` and exchange conventions in `hpx::exchange`, both
+  enabled by the `transport-*` / `exchange` feature family. Migrate
+  `hpx_transport::auth` → `hpx::exchange::auth`,
+  `hpx_transport::exchange` → `hpx::exchange::rest`,
+  `hpx_transport::websocket` → `hpx::transport::ws`,
+  `hpx_transport::sse` → `hpx::exchange::sse`, and
+  `hpx_transport::rate_limit` → `hpx::transport::rate_limit`. The
+  dependency-free quota/auth/book policy layer moved to
+  `hpx::exchange::{quota, message_signer, book}`.
+- `hpx::transport::ws` is the generic WebSocket supervisor; the low-level
+  `hpx::ws` WebSocket client is unchanged. Exchange-facing aliases live under
+  `hpx::exchange::ws`.
+- `SseConfig` gained an optional preconfigured `Client`; use
+  `RestConfig::build_client` to share one connection policy across REST and
+  SSE.
+
+### Added
+
+- **Alloy-inspired transport primitives**:
+  - `transport::http::{HttpTransport, HttpConnect, HttpResponse,
+    HttpTransportSettings}` — a typed HTTP adapter with base-URL joining,
+    streaming response-size bounds, and status/Retry-After classification.
+  - `transport::connect::TransportConnect` — reusable connection descriptors
+    implemented by HTTP, WebSocket, and IPC transports.
+  - `transport::ipc::{IpcTransport, IpcConnect, IpcConfig, IpcFraming}` —
+    newline- or length-prefixed framed transport over Unix domain sockets and
+    Windows named pipes.
+- **Exchange REST client**: `exchange::rest::{RestClient, RestConfig,
+  ExchangeClient}` with HMAC/API-key/bearer/composite signing, per-request
+  GCRA admission control, typed envelopes, and microsecond latency probes.
+- **Generic WebSocket supervisor**: reconnect with jittered backoff,
+  request/response correlation, topic subscriptions, auth-on-connect,
+  resubscribe on reconnect, broadcast-lag resync, and keyed/typed supervisors.
+- **Exchange SSE split connection**: `exchange::sse::{SseConnection, SseHandle, SseStream}`,
+  protocol handlers, Last-Event-ID reconnect, POST bodies, and optional
+  shared-client reuse.
+- **Exchange governance layer**: server-calibrated quota pools, dynamic
+  per-message signers, and order-book snapshot/delta alignment under
+  `hpx::exchange`.
+- **Feature family**: generic `transport`, `transport-rate-limit`,
+  `transport-ws`, `transport-ipc`, `transport-metrics`, `transport-full`;
+  exchange `exchange`, `exchange-full`. `hft` and `stealth` enable
+  `exchange-full`.
+
+### Changed
+
+- Workspace version is 3.0.0, including the excluded `hpx-http2` crate.
+- `just publish` no longer includes `hpx-transport`.
+
+## 2.6.2
+
+_This version was tagged locally but not published; its changes ship in 3.0.0._
 
 ### Added
 
@@ -22,7 +78,7 @@
   - HTTP/1 RFC gap closures: 100-continue (RFC 9110 §10.1.1), smuggling rejection (RFC 9112 §3.3), obs-fold rejected (RFC 9112 §2.3).
   - WebSocket permessage-deflate extension (RFC 7692) with compression/decompression and context takeover support.
   - Known limitations: no Alt-Svc over h1, WebSocket deflate requires the `ws` (or `ws-yawc`) feature.
-- **Exchange transport governance (`hpx-transport` crate)** — a dependency-free policy layer for HFT adapters.
+- **Exchange transport governance (`hpx::transport`)** — a dependency-free policy layer for HFT adapters.
   - Three independent quota dimensions (`IpWeight`, `Order`, `WebSocketFrame`) with lazy fixed windows, server-header calibration (`X-MBX-USED-WEIGHT-1M`, `X-MBX-ORDER-COUNT-1M`) and `Retry-After` backoff.
   - Per-message dynamic authentication hooks (`MessageSigner`, `NonReusableSigner`, `StaticToken`) for short-lived per-subscription JWTs.
   - Snapshot + buffered-delta order-book alignment (`BookSync`) with sequence-gap detection and resync.
@@ -46,7 +102,7 @@
 ### Fixed
 
 - `hpx-browser`'s proxy integration test now compiles with default features; the `v8` and `socks` imports are gated like the tests that use them.
-- `hpx-transport`'s `NonReusableSigner` now serializes the interval check and uses `Option<u64>` instead of treating timestamp zero as "never issued".
+- `hpx::transport::message_signer`'s `NonReusableSigner` now serializes the interval check and uses `Option<u64>` instead of treating timestamp zero as "never issued".
 - SBE decoding uses checked length/offset arithmetic, so a malformed envelope or a caller-supplied offset cannot wrap or panic.
 - `TcpTuning::apply` keeps applying the remaining options when one is unsupported by the kernel or container, and reports the first real socket error afterwards.
 - The connection-pool prewarm lead is capped at half the retirement window when `stale_after` is much larger than `idle_timeout`.
