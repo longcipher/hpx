@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use http::HeaderMap;
 
+use crate::transport::error::TransportConfigError;
 use crate::transport::reconnect::BackoffConfig;
 
 /// Configuration for WebSocket connections.
@@ -230,9 +231,13 @@ impl WsConfig {
     }
 
     /// Validate the configuration.
-    pub fn validate(&self) -> Result<(), String> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportConfigError`] describing the first invalid field.
+    pub fn validate(&self) -> Result<(), TransportConfigError> {
         if self.url.is_empty() {
-            return Err("URL cannot be empty".to_string());
+            return Err(TransportConfigError::EmptyUrl);
         }
         BackoffConfig {
             initial_delay: self.reconnect_initial_delay,
@@ -242,31 +247,37 @@ impl WsConfig {
         }
         .validate()?;
         if self.ping_interval.is_zero() {
-            return Err("Ping interval must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Ping interval"));
         }
         if self.pong_timeout.is_zero() {
-            return Err("Pong timeout must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Pong timeout"));
         }
         if self.request_timeout.is_zero() {
-            return Err("Request timeout must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Request timeout"));
         }
         if self.pending_cleanup_interval.is_zero() {
-            return Err("Pending cleanup interval must be > 0".to_string());
+            return Err(TransportConfigError::not_positive(
+                "Pending cleanup interval",
+            ));
         }
         if self.connect_timeout.is_zero() {
-            return Err("Connect timeout must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Connect timeout"));
         }
         if self.max_pending_requests == 0 {
-            return Err("Max pending requests must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Max pending requests"));
         }
         if self.subscription_channel_capacity == 0 {
-            return Err("Subscription channel capacity must be > 0".to_string());
+            return Err(TransportConfigError::not_positive(
+                "Subscription channel capacity",
+            ));
         }
         if self.command_channel_capacity == 0 {
-            return Err("Command channel capacity must be > 0".to_string());
+            return Err(TransportConfigError::not_positive(
+                "Command channel capacity",
+            ));
         }
         if self.event_channel_capacity == 0 {
-            return Err("Event channel capacity must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Event channel capacity"));
         }
         Ok(())
     }
@@ -319,7 +330,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("test validation must fail"),
-            "URL cannot be empty"
+            TransportConfigError::EmptyUrl
         );
     }
 
@@ -330,7 +341,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("test validation must fail"),
-            "Backoff factor must be >= 1.0"
+            TransportConfigError::InvalidFactor
         );
     }
 
@@ -383,7 +394,9 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("test validation must fail"),
-            "Command channel capacity must be > 0"
+            TransportConfigError::NotPositive {
+                field: "Command channel capacity"
+            }
         );
     }
 
@@ -395,7 +408,9 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("test validation must fail"),
-            "Ping interval must be > 0"
+            TransportConfigError::NotPositive {
+                field: "Ping interval"
+            }
         );
     }
 }

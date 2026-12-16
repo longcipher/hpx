@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.0.1
+
+### Fixed
+
+- `hpx` builds with default features again; `dns::DnsError` no longer requires
+  the `transport`-gated `thiserror` dependency.
+- `SegmentDownloader::with_max_concurrency` clamps to
+  `Semaphore::MAX_PERMITS` instead of panicking on an excessive value.
+- `Retry-After` parsing rejects negative time components and years outside the
+  four-digit IMF-fixdate range instead of shifting or overflowing the
+  timestamp.
+- Removed dead token-tracking state from `RateLimiter` and the stale doc link
+  to the deleted `available()` method.
+- The `hpx` / `hpx-browser` READMEs and the migration guide no longer document
+  removed features and modules.
+
+### Changed
+
+- Workspace version is 3.0.1, including the excluded `hpx-http2` crate.
+
 ## 3.0.0 — Exchange transport consolidation
 
 ### Breaking changes
@@ -110,8 +130,3 @@ _This version was tagged locally but not published; its changes ship in 3.0.0._
 - CSP host-source expressions with a path now enforce that path when matching URLs; previously the path was parsed but ignored, allowing resources outside the declared directory.
 - QPACK Huffman encoding no longer uses a thread-local scratch buffer; each encoder instance owns its scratch, removing a reentrancy panic and cross-connection coupling.
 - CSV frame decoding resets the `csv_core` reader on every error path and shrinks reused buffers after large records.
-
-### Documentation
-
-- `docs/transport-runtime-decisions.md` records why the workspace keeps `quinn` and `tokio`, does not ship kernel TLS offload, and does not split WebSocket frames across `writev`.
-- `specs/2026-06-14-01-perf-security-hardening/design.md` records the HTTP/1 trailer rejection, the public error-kind preservation, and the recovery-layer contract that the performance work introduced.

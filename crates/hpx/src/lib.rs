@@ -313,7 +313,9 @@
 //! - **ws**: Provides websocket support.
 //! - **hickory-dns**: Enables a hickory-dns async resolver instead of default threadpool using
 //!   `getaddrinfo`.
-//! - **webpki-roots** *(enabled by default)*: Use the webpki-root-certs crate for root certificates.
+//! - **webpki-roots**: Use the webpki-root-certs crate for root certificates.
+//!   The TLS backends (`boring-tls`, `rustls-tls`) enable this dependency
+//!   themselves, so the feature only exists for explicit opt-in builds.
 //! - **system-proxy**: Enable system proxy support.
 //! - **tracing**: Enable tracing logging support.
 //!

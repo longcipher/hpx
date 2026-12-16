@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-tokio = { version = "1.53.1", features = ["macros", "net", "rt", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.2", features = ["macros", "net", "rt", "rt-multi-thread", "time"] }
 
 [dependencies.hpx]
 path = ".."
@@ -29,6 +29,13 @@ bench = false
 [[bin]]
 name = "cookie_jar"
 path = "fuzz_targets/cookie_jar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sse_decode"
+path = "fuzz_targets/sse_decode.rs"
 test = false
 doc = false
 bench = false

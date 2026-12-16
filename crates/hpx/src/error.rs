@@ -216,10 +216,15 @@ impl Error {
 
     /// Returns true if the error is related to DNS resolution.
     ///
-    /// Walks the source chain looking for DNS-related errors, which typically
-    /// manifest as `io::Error` whose message contains "dns", "resolve", or "lookup".
+    /// Built-in resolvers wrap their failures in [`crate::dns::DnsError`], so
+    /// the common case is a structured downcast. Custom resolvers are not
+    /// wrapped; for those, fall back to matching the `io::Error` message, which
+    /// is the only signal available without a resolver-specific contract.
     pub fn is_dns(&self) -> bool {
         walk_source_chain(self, |err| {
+            if err.downcast_ref::<crate::dns::DnsError>().is_some() {
+                return true;
+            }
             err.downcast_ref::<io::Error>().is_some_and(|e| {
                 let msg = e.to_string().to_lowercase();
                 msg.contains("dns") || msg.contains("resolve") || msg.contains("lookup")
@@ -562,6 +567,7 @@ impl StdError for ProxyConnect {
 /// | `VersionNegotiationFailed`   | `Connect`  | `is_connect()`    |
 /// | `FlowControl`                | `Body`     | `is_body()`       |
 /// | `MaxConcurrentStreamsExceeded`| `Request` | `is_request()`    |
+/// | `HeaderTooBig { .. }`        | `Request` | `is_request()`    |
 /// | `GoAwayDrained`              | `Connect`  | `is_connect()`    |
 /// | `AltSvcUnreachable`          | `Connect`  | `is_connect()`    |
 /// | `Other(..)`                  | `Request`  | `is_request()`    |
@@ -612,6 +618,14 @@ pub enum H3Error {
     FlowControl,
     /// The peer's `SETTINGS_MAX_CONCURRENT_STREAMS` limit was exceeded.
     MaxConcurrentStreamsExceeded,
+    /// A request or response header block exceeded the negotiated maximum
+    /// size (`QPACK_MAX_FIELD_SECTION_SIZE` / `SETTINGS_MAX_FIELD_SECTION_SIZE`).
+    HeaderTooBig {
+        /// The actual size of the header block in bytes.
+        actual_size: u64,
+        /// The maximum permitted size in bytes.
+        max_size: u64,
+    },
     /// The connection was drained after receiving a GOAWAY frame.
     GoAwayDrained,
     /// The Alt-Svc alternative endpoint was unreachable.
@@ -646,6 +660,13 @@ impl fmt::Display for H3Error {
             Self::MaxConcurrentStreamsExceeded => {
                 write!(f, "HTTP/3 max concurrent streams exceeded")
             }
+            Self::HeaderTooBig {
+                actual_size,
+                max_size,
+            } => write!(
+                f,
+                "HTTP/3 header too big: actual size: {actual_size}, max size: {max_size}"
+            ),
             Self::GoAwayDrained => write!(f, "HTTP/3 connection drained (GOAWAY)"),
             Self::AltSvcUnreachable => write!(f, "HTTP/3 Alt-Svc unreachable"),
             Self::Other(err) => write!(f, "HTTP/3 connector error: {err}"),
@@ -668,6 +689,7 @@ impl StdError for H3Error {
             | Self::VersionNegotiationFailed
             | Self::FlowControl
             | Self::MaxConcurrentStreamsExceeded
+            | Self::HeaderTooBig { .. }
             | Self::GoAwayDrained
             | Self::AltSvcUnreachable => None,
         }
@@ -713,9 +735,9 @@ impl From<H3Error> for Error {
             | H3Error::VersionNegotiationFailed
             | H3Error::GoAwayDrained
             | H3Error::AltSvcUnreachable => Self::new(Kind::Connect, Some(err)),
-            H3Error::Framing { .. } | H3Error::MaxConcurrentStreamsExceeded => {
-                Self::new(Kind::Request, Some(err))
-            }
+            H3Error::Framing { .. }
+            | H3Error::MaxConcurrentStreamsExceeded
+            | H3Error::HeaderTooBig { .. } => Self::new(Kind::Request, Some(err)),
             H3Error::StreamReset { .. } | H3Error::FlowControl => Self::new(Kind::Body, Some(err)),
             H3Error::Other(_) => Self::new(Kind::Request, Some(err)),
         }

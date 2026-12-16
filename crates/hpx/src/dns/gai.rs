@@ -10,7 +10,7 @@ use std::{
 use tokio::task::JoinHandle;
 use tower::Service;
 
-use super::{Addrs, Name, Resolve, Resolving};
+use super::{Addrs, DnsError, Name, Resolve, Resolving};
 
 /// A resolver using blocking `getaddrinfo` calls in a threadpool.
 #[derive(Clone, Default)]
@@ -70,7 +70,7 @@ impl Resolve for GaiResolver {
             this.call(name)
                 .await
                 .map(|addrs| Box::new(addrs) as Addrs)
-                .map_err(Into::into)
+                .map_err(DnsError::wrap)
         })
     }
 }

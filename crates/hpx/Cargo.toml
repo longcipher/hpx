@@ -115,19 +115,6 @@ boring-tls = [
     "dep:webpki-root-certs",
 ]
 
-# Enable vendored BoringSSL (static linking).
-#
-# BoringSSL's FIPS `bcm` delocation step requires GNU `objcopy`, which is
-# absent from macOS toolchains, so FIPS is intentionally NOT enabled here.
-# This keeps `--all-features` builds working on macOS. Consumers that need
-# FIPS-validated BoringSSL can enable the `fips` feature on the `boring`
-# crate directly in their own dependency declaration.
-#
-# NOTE: the `boring` crate (>= 5.x) always compiles BoringSSL from source, so
-# this feature is now equivalent to `boring-tls` and is retained only for API
-# compatibility; it will be removed in the next major version.
-boring-vendored = ["boring-tls"]
-
 # Enable Rustls support.
 rustls-tls = [
     "dep:rustls",
@@ -284,6 +271,8 @@ hotpath = { workspace = true, features = [
 ], optional = true }
 # HTTP/3 protocol stack (gated by the `http3` feature).
 hpx-h3 = { workspace = true, optional = true }
+# Vendored HTTP/2 fork; its `[lib] name` is `http2`, which is how the sources
+# import it.
 hpx-http2 = { workspace = true, features = ["unstable", "tracing"], optional = true }
 hpx-yawc = { workspace = true, optional = true }
 http = { workspace = true }

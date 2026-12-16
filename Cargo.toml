@@ -16,7 +16,7 @@ exclude = [
 resolver = "3"
 
 [workspace.package]
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 authors = ["Akagi201 <akagi201@gmail.com>"]
 license = "Apache-2.0"
@@ -213,14 +213,14 @@ unused_dependencies = "warn"
 # kept together in one place. On a version bump, update [workspace.package]
 # below and these eight lines (single find/replace). Each crate's own version
 # still uses `version.workspace = true` in its manifest.
-hpx = { path = "crates/hpx", version = "3.0.0" }
-hpx-browser = { path = "crates/hpx-browser", version = "3.0.0" }
-hpx-dl = { path = "crates/hpx-dl", version = "3.0.0" }
-hpx-emulation = { path = "crates/hpx-emulation", version = "3.0.0" }
-hpx-h3 = { path = "crates/hpx-h3", version = "3.0.0" }
-hpx-http2 = { path = "crates/hpx-http2", version = "3.0.0" }
-hpx-mcp = { path = "crates/hpx-mcp", version = "3.0.0" }
-hpx-yawc = { path = "crates/yawc", version = "3.0.0" }
+hpx = { path = "crates/hpx", version = "3.0.1" }
+hpx-browser = { path = "crates/hpx-browser", version = "3.0.1" }
+hpx-dl = { path = "crates/hpx-dl", version = "3.0.1" }
+hpx-emulation = { path = "crates/hpx-emulation", version = "3.0.1" }
+hpx-h3 = { path = "crates/hpx-h3", version = "3.0.1" }
+hpx-http2 = { path = "crates/hpx-http2", version = "3.0.1" }
+hpx-mcp = { path = "crates/hpx-mcp", version = "3.0.1" }
+hpx-yawc = { path = "crates/yawc", version = "3.0.1" }
 
 # external crates
 ahash = "0.8.17"
@@ -231,7 +231,7 @@ assert_matches = "1.5.0"
 async-trait = "0.1.92"
 axum = "0.8.9"
 axum-core = "0.5.6"
-backon = "1.6.0"
+backon = "1.7.0"
 base64-simd = "0.8.0"
 blitz-dom = "0.3.0-beta.6"
 blitz-html = "0.3.0-beta.6"
@@ -281,7 +281,7 @@ httparse = "1.10.1"
 hyper = "1.13.1"
 hyper-util = "0.1.22"
 image = "0.25.10"
-interprocess = "2.2.3"
+interprocess = "2.4.11"
 ipnet = "2.12.3"
 jiff = "1.1.1"
 js-sys = "0.3.107"
@@ -315,13 +315,13 @@ rcgen = "0.14.12"
 rustfft = "6.4.1"
 # 0.23.48 deprecates ring::default_provider(); the call sites carry
 # `#[expect(deprecated, ...)]` so patch and security releases stay resolvable.
-rustls = "0.23.47"
+rustls = "0.23.49"
 rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
 rustls-pki-types = "1.16.0"
 rustybuzz = "0.20.1"
-scc = "3.9.4"
-serde = "1.0.229"
+scc = "3.9.5"
+serde = "1.0.230"
 serde_json = "1.0.157"
 serde_qs = "1.1.3"
 serde_urlencoded = "0.7.1"
@@ -332,7 +332,7 @@ simdutf8 = "0.1.5"
 skia-safe = "0.158.0"
 smallvec = "1.16.6"
 smol = "2.0.2"
-socket2 = "0.6.6"
+socket2 = "0.6.7"
 sqlx = "0.9.1"
 strum = "0.28.0"
 strum_macros = "0.28.0"
@@ -342,7 +342,7 @@ system-configuration = "0.8.0"
 taffy = { version = "0.16.1", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = "1.54.1"
+tokio = "1.54.2"
 tokio-boring = "5.6.1"
 tokio-openssl = "0.6.5"
 tokio-rustls = "0.26.6"

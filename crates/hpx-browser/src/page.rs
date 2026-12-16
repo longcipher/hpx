@@ -40,23 +40,6 @@ const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(all(not(feature = "cdp"), feature = "v8"))]
 type FulfilledResponse = Option<(u16, Vec<(String, String)>, Vec<u8>)>;
 
-/// Common interface for browser page types.
-///
-/// Deprecated: this trait has no remaining consumers and will be removed in
-/// `hpx-browser` 3.0.
-#[deprecated(
-    since = "2.6.1",
-    note = "PageLike is unused and will be removed in hpx-browser 3.0"
-)]
-pub trait PageLike {
-    /// The page title.
-    fn title(&self) -> &str;
-    /// The page HTML content.
-    fn content(&self) -> &str;
-    /// The current URL.
-    fn url(&self) -> &str;
-}
-
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     url: String,
@@ -209,21 +192,6 @@ impl Page {
 impl Default for Page {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[expect(deprecated, reason = "compatibility impl until hpx-browser 3.0")]
-impl PageLike for Page {
-    fn title(&self) -> &str {
-        &self.title
-    }
-
-    fn content(&self) -> &str {
-        &self.html
-    }
-
-    fn url(&self) -> &str {
-        &self.url
     }
 }
 

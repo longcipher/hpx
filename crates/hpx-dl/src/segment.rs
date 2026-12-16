@@ -23,6 +23,16 @@ use tracing::debug;
 
 use crate::{CompositeLimiter, error::DownloadError, storage::SegmentStatus};
 
+/// Maximum number of segments a single download may be split into.
+///
+/// The value bounds allocation and task count even when a server advertises an
+/// implausible `Content-Length` and the caller configured a large connection
+/// count; it is deliberately independent of `max_connections_per_download`.
+pub const MAX_SEGMENTS: usize = 4096;
+
+/// Default number of segment tasks allowed to run at once.
+pub const DEFAULT_SEGMENT_CONCURRENCY: usize = 8;
+
 /// Internal progress updates emitted by [`SegmentDownloader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SegmentProgressUpdate {
@@ -194,7 +204,9 @@ pub fn calculate_segments(
 
     let max_segs_by_size = file_size / min_segment_size;
     let max_segs_by_size = usize::try_from(max_segs_by_size).unwrap_or(usize::MAX);
-    let num_segments = max_connections.min(max_segs_by_size).max(1);
+    // Both inputs are untrusted (remote `Content-Length`, caller configuration);
+    // clamp before allocating or looping.
+    let num_segments = max_connections.min(max_segs_by_size).clamp(1, MAX_SEGMENTS);
 
     if num_segments <= 1 {
         return vec![SegmentRange::new(0, file_size - 1)];
@@ -421,7 +433,9 @@ async fn download_segment_with_options(
 /// Compute exponential backoff delay with optional jitter.
 ///
 /// Returns `min(initial_delay * 2^attempt, max_delay)` adjusted by
-/// `± jitter` fraction (uniform random).
+/// `± jitter` fraction (uniform random). A non-finite `jitter` is treated as
+/// zero and an out-of-range value is clamped to `0.0..=1.0`, so the result is
+/// always finite and never exceeds `max_delay`.
 #[must_use]
 pub fn compute_backoff_delay(
     initial_delay: Duration,
@@ -432,11 +446,19 @@ pub fn compute_backoff_delay(
     let base = initial_delay.saturating_mul(2_u32.saturating_pow(attempt));
     let capped = base.min(max_delay);
 
-    // Uniform jitter in [1 - jitter, 1 + jitter]
+    // Uniform jitter in [1 - jitter, 1 + jitter]. Normalize first:
+    // `SegmentDownloader::retry_jitter` is settable without validation, and a
+    // negative or NaN factor would otherwise silently turn into a full
+    // `max_delay` wait through the conversion fallback below.
+    let jitter = if jitter.is_finite() {
+        jitter.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let rand_offset = 2.0f64.mul_add(fastrand::f64(), -1.0);
     let factor = jitter.mul_add(rand_offset, 1.0);
     let adjusted = capped.as_secs_f64() * factor;
-    Duration::from_secs_f64(adjusted.max(0.0))
+    Duration::try_from_secs_f64(adjusted).map_or(capped, |delay| delay.min(max_delay))
 }
 
 /// Execute a fallible async closure with exponential backoff retries.
@@ -512,6 +534,8 @@ pub struct SegmentDownloader {
     /// Maximum time to wait between consecutive stream chunks before
     /// declaring the connection stalled. `None` disables the idle timeout.
     pub(crate) idle_timeout: Option<Duration>,
+    /// Maximum number of segment tasks running concurrently.
+    pub(crate) max_concurrency: usize,
 }
 
 impl std::fmt::Debug for SegmentDownloader {
@@ -552,6 +576,7 @@ impl SegmentDownloader {
             retry_max_delay: Duration::from_secs(30),
             retry_jitter: 0.25,
             idle_timeout: None,
+            max_concurrency: DEFAULT_SEGMENT_CONCURRENCY,
         }
     }
 
@@ -623,6 +648,24 @@ impl SegmentDownloader {
     #[must_use]
     pub const fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    /// Set the maximum number of segment tasks running concurrently.
+    ///
+    /// Segment tasks are spawned eagerly, but each one waits for a permit
+    /// before opening its request, so a large segment list cannot exhaust file
+    /// descriptors or sockets. Zero is treated as one, and values above
+    /// [`tokio::sync::Semaphore::MAX_PERMITS`] are clamped to that limit so the
+    /// later `Semaphore::new` cannot panic.
+    #[must_use]
+    pub const fn with_max_concurrency(mut self, max: usize) -> Self {
+        let max = if max == 0 { 1 } else { max };
+        self.max_concurrency = if max > tokio::sync::Semaphore::MAX_PERMITS {
+            tokio::sync::Semaphore::MAX_PERMITS
+        } else {
+            max
+        };
         self
     }
 
@@ -890,6 +933,7 @@ impl SegmentDownloader {
             retry_max_delay: self.retry_max_delay,
             retry_jitter: self.retry_jitter,
             idle_timeout: self.idle_timeout,
+            max_concurrency: self.max_concurrency,
         }
     }
 
@@ -905,6 +949,8 @@ impl SegmentDownloader {
         if self.segments.is_empty() {
             return Err(DownloadError::NoSegments);
         }
+        // The `MAX_SEGMENTS` guard lives in `download_inner`, which every
+        // download path goes through.
         self.download_inner(progress_tx).await
     }
 
@@ -913,7 +959,15 @@ impl SegmentDownloader {
         &self,
         progress_tx: Option<tokio::sync::mpsc::Sender<u64>>,
     ) -> Result<u64, DownloadError> {
+        if self.segments.len() > MAX_SEGMENTS {
+            return Err(DownloadError::InvalidConfiguration(format!(
+                "{} segments exceed the maximum of {MAX_SEGMENTS}",
+                self.segments.len()
+            )));
+        }
+
         let mut join_set = tokio::task::JoinSet::new();
+        let concurrency_limit = Arc::new(tokio::sync::Semaphore::new(self.max_concurrency));
 
         for (segment_index, segment) in self.segments.iter().enumerate() {
             let client = self.client.clone();
@@ -930,8 +984,16 @@ impl SegmentDownloader {
             let segment_tx = self.segment_tx.clone();
             let idle_timeout = self.idle_timeout;
             let segment_index = self.segment_indices[segment_index];
+            let concurrency = Arc::clone(&concurrency_limit);
 
             join_set.spawn(async move {
+                // Bound concurrent segment tasks; the permit lives until the
+                // task finishes so the limit is held across retries.
+                let Ok(_permit) = concurrency.acquire_owned().await else {
+                    return Err(DownloadError::TaskJoin(
+                        "segment concurrency limiter closed".into(),
+                    ));
+                };
                 if let Some(segment_tx) = &segment_tx {
                     let _ = segment_tx.send(SegmentProgressUpdate::Started {
                         index: segment_index,
@@ -2320,5 +2382,42 @@ mod tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_max_concurrency_clamps_to_semaphore_limit() {
+        let downloader = SegmentDownloader::new(
+            hpx::Client::new(),
+            "http://example.com/file.bin",
+            vec![SegmentRange::new(0, 1)],
+            "unused",
+        )
+        .with_max_concurrency(0);
+        assert_eq!(downloader.max_concurrency, 1);
+
+        let downloader = downloader.with_max_concurrency(usize::MAX);
+        assert_eq!(
+            downloader.max_concurrency,
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
+    }
+
+    #[test]
+    fn compute_backoff_delay_normalizes_out_of_range_jitter() {
+        let initial = Duration::from_millis(100);
+        let max = Duration::from_secs(5);
+        for jitter in [-5.0, f64::NAN, f64::INFINITY] {
+            for attempt in 0..8_u32 {
+                let delay = compute_backoff_delay(initial, max, jitter, attempt);
+                assert!(
+                    delay >= initial,
+                    "jitter {jitter}, attempt {attempt}: {delay:?}"
+                );
+                assert!(
+                    delay <= max,
+                    "jitter {jitter}, attempt {attempt}: {delay:?}"
+                );
+            }
+        }
     }
 }

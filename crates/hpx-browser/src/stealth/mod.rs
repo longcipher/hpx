@@ -82,6 +82,19 @@ pub struct MediaDeviceInfo {
 
 // ── StealthProfile ───────────────────────────────────────────────────
 
+/// One or more consistency checks on a [`StealthProfile`] failed.
+///
+/// A profile is validated as a whole, so every failing check is collected into
+/// [`errors`](Self::errors) instead of reporting only the first one. The
+/// diagnostics are human-readable by design: they name the field and the value
+/// that violated the invariant.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid stealth profile: {}", .errors.join("; "))]
+pub struct StealthValidationError {
+    /// One message per failed consistency check.
+    pub errors: Vec<String>,
+}
+
 /// A complete stealth fingerprint profile.
 ///
 /// Start from a preset constructor; to customise, clone a preset, mutate
@@ -292,7 +305,11 @@ impl StealthProfile {
     }
 
     /// Validate that all fields are internally consistent.
-    pub fn validate(&self) -> Result<(), Vec<String>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StealthValidationError`] with one diagnostic per failed check.
+    pub fn validate(&self) -> Result<(), StealthValidationError> {
         let mut errors = Vec::new();
 
         // UA must contain the reduced major version (Chrome) or short version (Firefox)
@@ -422,7 +439,7 @@ impl StealthProfile {
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(errors)
+            Err(StealthValidationError { errors })
         }
     }
 }

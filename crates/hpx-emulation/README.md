@@ -9,7 +9,6 @@ Common utilities for the [hpx](https://github.com/longcipher/hpx) HTTP client.
 ## Features
 
 - **Browser Emulation**: TLS fingerprinting and HTTP/2 settings emulation for Chrome, Firefox, Safari, Opera, and OkHttp
-- **Tower Middleware**: Delay and jitter layers for Tower services
 
 ## Quick Start
 
@@ -36,7 +35,8 @@ async fn main() -> hpx::Result<()> {
 | `emulation-compression` | No | Compression settings for emulation profiles |
 | `emulation-rand` | No | Random emulation profile selection |
 | `emulation-serde` | No | Serde serialization for emulation types |
-| `tower-delay` | No | Delay/jitter Tower middleware layer |
+| `http3` | No | Enable HTTP/3 emulation (requires `hpx/http3`) |
+| `hotpath` | No | Hotpath profiling instrumentation |
 
 ## Emulation Profiles
 
@@ -47,13 +47,6 @@ The `emulation` feature provides pre-configured browser fingerprint profiles:
 - **Safari**: Safari browser emulation
 - **Opera**: Opera browser emulation
 - **OkHttp**: OkHttp client emulation
-
-## Tower Middleware
-
-The `tower-delay` feature provides:
-
-- `DelayLayer` — Fixed delay middleware
-- `DelayLayerWith` — Configurable delay with jitter
 
 ## License
 

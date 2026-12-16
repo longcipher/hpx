@@ -698,7 +698,7 @@ impl Connection {
     where
         H: ProtocolHandler,
     {
-        config.validate().map_err(TransportError::config)?;
+        config.validate()?;
 
         let config = Arc::new(config);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(config.command_channel_capacity);

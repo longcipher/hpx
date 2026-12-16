@@ -14,7 +14,6 @@
 - `bin/hpx-cli` is the CLI; `bin/hpxless` is the standalone CDP-compatible browser server.
 - `crates/yawc/yawcc` is its own workspace root and is not part of this workspace.
 - The `fuzz` directories under `crates/*/fuzz` are excluded from the workspace on purpose: they pin their own graph, need nightly, and use `libfuzzer-sys`.
-- `specs/` holds feature design specs and `docs/` holds design docs; both are historical context, not runtime configuration.
 - English only in code, comments, docs, and commit messages.
 
 ## Execution

@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 
+use super::error::TransportConfigError;
+
 /// Shared reconnect/backoff configuration used by stream transports.
 #[derive(Clone, Copy, Debug)]
 pub struct BackoffConfig {
@@ -22,23 +24,23 @@ impl BackoffConfig {
     ///
     /// # Errors
     ///
-    /// Returns a human-readable message when a delay, factor, or jitter
-    /// value is unusable.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Returns [`TransportConfigError`] when a delay, factor, or jitter value
+    /// is unusable.
+    pub fn validate(&self) -> Result<(), TransportConfigError> {
         if self.initial_delay.is_zero() {
-            return Err("Initial reconnect delay must be > 0".to_string());
+            return Err(TransportConfigError::ZeroInitialDelay);
         }
         if self.max_delay.is_zero() {
-            return Err("Max reconnect delay must be > 0".to_string());
+            return Err(TransportConfigError::ZeroMaxDelay);
         }
         if self.max_delay < self.initial_delay {
-            return Err("Max reconnect delay must be >= initial reconnect delay".to_string());
+            return Err(TransportConfigError::InvertedBackoffRange);
         }
         if self.factor < 1.0 || !self.factor.is_finite() {
-            return Err("Backoff factor must be >= 1.0".to_string());
+            return Err(TransportConfigError::InvalidFactor);
         }
         if !(0.0..=1.0).contains(&self.jitter) || !self.jitter.is_finite() {
-            return Err("Jitter must be between 0.0 and 1.0".to_string());
+            return Err(TransportConfigError::InvalidJitter);
         }
         Ok(())
     }
@@ -136,10 +138,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_zero_initial_delay() {
         let cfg = backoff(Duration::ZERO, VALID_MAX, 2.0, 0.0);
-        assert_eq!(
-            cfg.validate(),
-            Err("Initial reconnect delay must be > 0".to_string())
-        );
+        assert_eq!(cfg.validate(), Err(TransportConfigError::ZeroInitialDelay));
     }
 
     /// A zero `max_delay` caps every delay at zero, which is the same
@@ -148,17 +147,14 @@ mod tests {
     #[test]
     fn test_validate_rejects_zero_max_delay() {
         let cfg = backoff(VALID_INITIAL, Duration::ZERO, 2.0, 0.0);
-        assert_eq!(
-            cfg.validate(),
-            Err("Max reconnect delay must be > 0".to_string())
-        );
+        assert_eq!(cfg.validate(), Err(TransportConfigError::ZeroMaxDelay));
 
         // When both delays are zero the FIRST guard wins, so the caller is told
         // about `initial_delay` and not sent chasing a `max_delay` problem.
         let both_zero = backoff(Duration::ZERO, Duration::ZERO, 2.0, 0.0);
         assert_eq!(
             both_zero.validate(),
-            Err("Initial reconnect delay must be > 0".to_string())
+            Err(TransportConfigError::ZeroInitialDelay)
         );
     }
 
@@ -170,7 +166,7 @@ mod tests {
         let cfg = backoff(VALID_MAX, VALID_INITIAL, 2.0, 0.0);
         assert_eq!(
             cfg.validate(),
-            Err("Max reconnect delay must be >= initial reconnect delay".to_string())
+            Err(TransportConfigError::InvertedBackoffRange)
         );
     }
 
@@ -179,7 +175,6 @@ mod tests {
     /// duration maths. Both must be rejected by the same branch.
     #[test]
     fn test_validate_rejects_factor_below_one_and_non_finite() {
-        let expected = "Backoff factor must be >= 1.0".to_string();
         for factor in [
             0.0,
             0.5,
@@ -190,7 +185,11 @@ mod tests {
             f64::NEG_INFINITY,
         ] {
             let cfg = backoff(VALID_INITIAL, VALID_MAX, factor, 0.0);
-            assert_eq!(cfg.validate(), Err(expected.clone()), "factor = {factor}");
+            assert_eq!(
+                cfg.validate(),
+                Err(TransportConfigError::InvalidFactor),
+                "factor = {factor}"
+            );
         }
     }
 
@@ -200,7 +199,6 @@ mod tests {
     /// comparison against NaN is false.
     #[test]
     fn test_validate_rejects_jitter_outside_unit_interval_and_non_finite() {
-        let expected = "Jitter must be between 0.0 and 1.0".to_string();
         for jitter in [
             -1.0,
             -0.1,
@@ -212,7 +210,11 @@ mod tests {
             f64::NEG_INFINITY,
         ] {
             let cfg = backoff(VALID_INITIAL, VALID_MAX, 2.0, jitter);
-            assert_eq!(cfg.validate(), Err(expected.clone()), "jitter = {jitter}");
+            assert_eq!(
+                cfg.validate(),
+                Err(TransportConfigError::InvalidJitter),
+                "jitter = {jitter}"
+            );
         }
     }
 
@@ -244,22 +246,16 @@ mod tests {
     fn test_validate_reports_first_failure_in_order() {
         // Zero initial *and* bad factor: the initial-delay message wins.
         let cfg = backoff(Duration::ZERO, VALID_MAX, 0.5, 0.0);
-        assert_eq!(
-            cfg.validate(),
-            Err("Initial reconnect delay must be > 0".to_string())
-        );
+        assert_eq!(cfg.validate(), Err(TransportConfigError::ZeroInitialDelay));
         // Inverted range *and* bad jitter: the ordering message wins.
         let cfg = backoff(VALID_MAX, VALID_INITIAL, 2.0, 5.0);
         assert_eq!(
             cfg.validate(),
-            Err("Max reconnect delay must be >= initial reconnect delay".to_string())
+            Err(TransportConfigError::InvertedBackoffRange)
         );
-        // Bad factor *and* bad jitter: the factor message wins.
+        // Bad factor *and* bad jitter: the factor check wins.
         let cfg = backoff(VALID_INITIAL, VALID_MAX, 0.5, 5.0);
-        assert_eq!(
-            cfg.validate(),
-            Err("Backoff factor must be >= 1.0".to_string())
-        );
+        assert_eq!(cfg.validate(), Err(TransportConfigError::InvalidFactor));
     }
 
     // -----------------------------------------------------------------
@@ -314,9 +310,8 @@ mod tests {
     /// The invariant every reconnect loop depends on: delays never shrink and
     /// never escape `[initial_delay, max_delay]`.
     ///
-    /// Swept over a grid of valid configs instead of a random generator, so the
-    /// coverage is deterministic and reproducible (`proptest` is not a
-    /// dev-dependency of this crate).
+    /// A deterministic grid complements the generated invariants in
+    /// `mod proptests` below: exact values here, exhaustive bounds there.
     #[test]
     fn test_build_sequence_is_monotonic_and_bounded() {
         let grid: [(Duration, Duration, f64); 10] = [
@@ -482,5 +477,130 @@ mod tests {
         let delays: Vec<Duration> = valid().build().take(1_000).collect();
         assert_eq!(delays.len(), 1_000);
         assert_eq!(delays[999], VALID_MAX);
+    }
+
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::{
+            BackoffConfig, Duration, TransportConfigError, VALID_INITIAL, VALID_MAX, backoff,
+        };
+
+        prop_compose! {
+            /// A config guaranteed to sit inside `validate`'s accepted domain.
+            fn config()(
+                initial in 1u64..=1_000,
+                max in 1u64..=60_000,
+                factor in 1.0f64..=8.0,
+                jitter in 0.0f64..=1.0,
+            ) -> BackoffConfig {
+                let (initial, max) = if initial <= max {
+                    (initial, max)
+                } else {
+                    (max, initial)
+                };
+                backoff(
+                    Duration::from_millis(initial),
+                    Duration::from_millis(max),
+                    factor,
+                    jitter,
+                )
+            }
+        }
+
+        prop_compose! {
+            /// The same domain with jitter disabled, so the base sequence is
+            /// deterministic and can be checked for monotonicity.
+            fn flat_config()(
+                initial in 1u64..=1_000,
+                max in 1u64..=60_000,
+                factor in 1.0f64..=8.0,
+            ) -> BackoffConfig {
+                let (initial, max) = if initial <= max {
+                    (initial, max)
+                } else {
+                    (max, initial)
+                };
+                backoff(Duration::from_millis(initial), Duration::from_millis(max), factor, 0.0)
+            }
+        }
+
+        proptest! {
+            /// With jitter disabled the sequence is exactly non-decreasing,
+            /// starts at the floor, and never exceeds the ceiling.
+            #[test]
+            fn jitter_free_sequences_are_monotonic_and_bounded(config in flat_config()) {
+                prop_assert_eq!(config.validate(), Ok(()));
+
+                let delays: Vec<Duration> = config.build().take(32).collect();
+                prop_assert_eq!(delays[0], config.initial_delay);
+                prop_assert!(
+                    delays
+                        .iter()
+                        .all(|d| *d >= config.initial_delay && *d <= config.max_delay),
+                    "{:?} escaped [{:?}, {:?}]: {:?}",
+                    config,
+                    config.initial_delay,
+                    config.max_delay,
+                    delays
+                );
+                for pair in delays.windows(2) {
+                    prop_assert!(
+                        pair[1] >= pair[0],
+                        "{:?} produced a decreasing step: {:?}",
+                        config,
+                        delays
+                    );
+                }
+            }
+
+            /// Jitter is applied after the `max_delay` cap, so every delay
+            /// stays inside `[initial_delay, max_delay * (1 + jitter)]` but
+            /// the per-tick values are no longer monotonic.
+            #[test]
+            fn jitter_stays_inside_the_configured_magnitude(config in config()) {
+                prop_assert_eq!(config.validate(), Ok(()));
+
+                let ceiling = config.max_delay.mul_f64(1.0 + config.jitter);
+                let delays: Vec<Duration> = config.build().take(32).collect();
+                prop_assert!(
+                    delays
+                        .iter()
+                        .all(|d| *d >= config.initial_delay && *d <= ceiling),
+                    "{:?} escaped [{:?}, {:?}]: {:?}",
+                    config,
+                    config.initial_delay,
+                    ceiling,
+                    delays
+                );
+            }
+
+            /// `validate` accepts exactly the configs whose factor is finite
+            /// and `>= 1.0` and whose jitter is finite and within `0.0..=1.0`,
+            /// given otherwise-valid delays: every NaN/infinity combination is
+            /// rejected.
+            #[test]
+            fn validate_classifies_non_finite_and_out_of_range_values(
+                factor in any::<f64>(),
+                jitter in any::<f64>(),
+            ) {
+                let cfg = backoff(VALID_INITIAL, VALID_MAX, factor, jitter);
+                let factor_ok = factor >= 1.0 && factor.is_finite();
+                let jitter_ok = (0.0..=1.0).contains(&jitter) && jitter.is_finite();
+
+                prop_assert_eq!(
+                    cfg.validate().is_ok(),
+                    factor_ok && jitter_ok,
+                    "{cfg:?}",
+                    cfg = cfg
+                );
+
+                if !factor_ok {
+                    prop_assert_eq!(cfg.validate(), Err(TransportConfigError::InvalidFactor));
+                } else if !jitter_ok {
+                    prop_assert_eq!(cfg.validate(), Err(TransportConfigError::InvalidJitter));
+                }
+            }
+        }
     }
 }

@@ -60,10 +60,13 @@ hpx/
 ├── crates/
 │   ├── hpx/              # Core HTTP client + transport adapters (TLS, HTTP/1+2+3, pooling, REST/WS/SSE/IPC exchange layer)
 │   ├── hpx-h3/           # Vendored hyperium/h3 — HTTP/3 framing + Quinn QUIC transport (RFC 9114, RFC 9220 WebSocket)
+│   ├── hpx-http2/        # Vendored http2 fork — HTTP/2 fingerprint extensions (built outside the workspace)
 │   ├── hpx-emulation/    # Browser fingerprint profiles (JA3/JA4, HTTP/2+3 settings)
 │   ├── hpx-browser/      # Headless browser engine (DOM, CSS, layout, JS, challenge detection)
 │   ├── hpx-dl/           # Segmented download engine (resume, queue, persistence)
+│   ├── hpx-mcp/          # stdio MCP server over the browser tool surface
 │   ├── hpx-streams/      # Streaming response codecs (JSON/CSV/Protobuf/Arrow)
+│   ├── hpx-wpt/          # Opt-in pinned-revision Web Platform Tests runner
 │   └── yawc/             # WebSocket client/server (RFC 6455, compression, WASM)
 └── Justfile              # Task runner (fmt, lint, test, ci)
 ```
@@ -161,7 +164,7 @@ let resp = hpx::get("https://tls.peet.ws/api/all")
 
 A lightweight headless browser built on `hpx`. Parses HTML/CSS, builds a DOM, runs JavaScript (via V8/Deno), detects anti-bot challenges, and renders pages to text/markdown/screenshots.
 
-**Provides:** HTML parser, DOM tree, CSS layout engine (Stylo + Taffy via Blitz), JS runtime (Deno_core), challenge detection (Cloudflare, AWS-WAF, Kasada, PerimeterX, DataDome, hCaptcha, reCAPTCHA), CDP protocol support, parallel scraping, stealth mode, canvas rendering, audio fingerprinting.
+**Provides:** HTML parser, DOM tree, CSS layout engine (Stylo + Taffy via Blitz), JS runtime (Deno_core), challenge detection (Cloudflare, AWS-WAF, Kasada, PerimeterX, DataDome, hCaptcha, reCAPTCHA), CDP protocol support, stealth mode, canvas rendering, audio fingerprinting.
 
 **Use when:** You need to render JavaScript-heavy pages, bypass anti-bot protections, scrape SPAs, or run a headless browser programmatically.
 
@@ -175,7 +178,6 @@ A lightweight headless browser built on `hpx`. Parses HTML/CSS, builds a DOM, ru
 | `js_runtime` | V8-based JavaScript execution (feature `v8`) |
 | `canvas` | Canvas 2D, WebGL, audio fingerprinting (feature `canvas`) |
 | `workers` | Web Workers runtime (feature `workers`, requires `v8`) |
-| `parallel` | Multi-URL concurrent scraping |
 | `stealth` | Anti-fingerprinting patches and presets |
 | `protocol` | CDP (Chrome DevTools Protocol) server (feature `cdp`) |
 | `cdp_client` | CDP client for programmatic browser control (feature `cdp-client`) |
@@ -192,9 +194,7 @@ A lightweight headless browser built on `hpx`. Parses HTML/CSS, builds a DOM, ru
 | `visibility` | Visibility-aware text filtering (hidden, ARIA, cookie banners, modals) |
 | `crawl` | BFS crawler and sitemap discovery |
 | `net` | Network layer (blocklist, cookies, CSP, headers, robots.txt, SSRF protection) |
-| `pool` | Browser instance pooling |
 | `resource_loader` | Resource loading pipeline |
-| `tls` | TLS fingerprint management |
 
 **Key features:** `v8` (V8/JS runtime), `render` (pure-Rust page rasterisation), `pdf` (raster PDF), `extract` (Readability article extraction), `canvas` (Canvas 2D + WebGL + audio fingerprinting), `workers` (Web Workers), `cdp` (CDP server), `cdp-client` (CDP client), `blocker` (resource blocking).
 
@@ -401,29 +401,34 @@ See [`bin/hpxless/README.md`](bin/hpxless/README.md) for full documentation.
 
 ```text
 hpx-cli (binary)
-  ├── hpx            (HTTP client)
-  ├── hpx-browser    (headless browser, challenge detection)
-  ├── hpx-dl         (download engine)
-  └── hpx-yawc       (WebSocket, proxy)
+  ├── hpx             (HTTP client)
+  ├── hpx-browser     (headless browser, challenge detection)
+  ├── hpx-dl          (download engine)
+  ├── hpx-emulation   (browser profiles)
+  └── hpx-yawc        (WebSocket, proxy)
 
 hpxless (binary)
-  ├── hpx            (HTTP client, stealth, cookies, socks)
-  ├── hpx-browser    (headless browser, CDP, V8, stealth)
-  └── ecdysis        (graceful shutdown)
+  ├── hpx             (HTTP client, stealth, cookies, socks)
+  ├── hpx-browser     (headless browser, CDP, V8, stealth)
+  ├── hpx-mcp         (stdio MCP server)
+  └── hpx-yawc        (WebSocket)
 
 hpx (core)
   ├── hpx-h3          (HTTP/3 framing + Quinn QUIC transport, optional via http3 feature)
-  ├── hpx-emulation   (optional, via emulation feature)
   └── hpx-yawc        (optional, via ws feature)
 
+hpx-emulation
+  └── hpx             (EmulationFactory trait)
+
 hpx-dl
-  └── hpx            (HTTP client for segments)
+  └── hpx             (HTTP client for segments)
 
 hpx-streams
-  └── hpx            (extends Response with streaming methods)
+  └── hpx             (extends Response with streaming methods)
 
 hpx-browser
-  └── hpx            (network layer)
+  ├── hpx             (network layer)
+  └── hpx-emulation   (fingerprint profiles)
 ```
 
 **Standalone usage:** Each crate can be used independently. `hpx-yawc` works without `hpx` for raw WebSocket connections and supports WASM targets. `hpx-dl` can be used with its own `EngineBuilder` without the CLI. `hpx-h3` (with the `quinn` feature) can be used for custom HTTP/3 server/client implementations.
@@ -438,7 +443,6 @@ Default: `boring-tls`, `http1`, `http2`, `stream`, `tracing`.
 |---------|---------|-------------|
 | **TLS** | | |
 | `boring-tls` | **Yes** | BoringSSL TLS backend |
-| `boring-vendored` | No | BoringSSL with vendored static linking (non-FIPS; FIPS is unavailable on macOS because BoringSSL's FIPS build requires GNU `objcopy`) |
 | `rustls-tls` | No | Rustls TLS backend (pure Rust) |
 | `openssl-tls` | No | OpenSSL TLS backend |
 | `openssl-vendored` | No | OpenSSL with vendored static linking |
@@ -519,10 +523,6 @@ hpx = { version = "3", default-features = false, features = ["rustls-tls", "http
 # OpenSSL backend
 hpx = { version = "3", default-features = false, features = ["openssl-tls", "http1", "http2"] }
 
-# BoringSSL vendored (static linking; non-FIPS, buildable on all platforms
-# including macOS — FIPS requires GNU objcopy and is unavailable on macOS)
-hpx = { version = "3", default-features = false, features = ["boring-vendored", "http1", "http2"] }
-
 # OpenSSL vendored (static linking, no system OpenSSL needed)
 hpx = { version = "3", default-features = false, features = ["openssl-vendored", "http1", "http2"] }
 ```
@@ -552,7 +552,7 @@ Default: `rustls-ring`.
 | `axum` | No | Axum WebSocket extractor |
 | `proxy` | No | Proxy support |
 | `socks` | No | SOCKS proxy support (enables `proxy`) |
-| `simd` | No | SIMD-accelerated UTF-8 validation |
+| `simd-mask` | No | AVX2 (x86_64, >= 64 B) / NEON (aarch64, >= 64 KiB) XOR frame masking |
 | `hotpath` | No | Hotpath profiling instrumentation |
 | `smol` | No | smol async runtime support |
 | `zlib` | No | Native zlib compression backend |

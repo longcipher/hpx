@@ -1,9 +1,8 @@
 //! Generic GCRA admission control.
 //!
 //! Rate limiting is backed by the [`governor`] crate (Generic Cell Rate
-//! Algorithm). [`RateLimiter`] wraps a governor direct limiter and mirrors the
-//! token count in a lightweight tracker so [`RateLimiter::available`] can be
-//! inspected without governor exposing its internal state.
+//! Algorithm). [`RateLimiter`] wraps a governor direct limiter; the bucket
+//! state lives inside governor and is deliberately not mirrored here.
 //!
 //! [`RateLimitManager`] keeps one limiter per [`RateLimitClass`], which is
 //! useful for any API that has independent read, write and stream budgets.
@@ -21,7 +20,7 @@ use std::{
 };
 
 use governor::{DefaultDirectRateLimiter, Quota, clock::Clock};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use scc::HashMap as SccHashMap;
 use tokio::time::sleep;
 
@@ -52,43 +51,6 @@ impl std::fmt::Display for RateLimitClass {
     }
 }
 
-/// Best-effort mirror of the governor limiter's token count.
-///
-/// `governor` does not expose its internal token balance, so we maintain a
-/// parallel tracker that is updated whenever [`RateLimiter::acquire`] or
-/// [`RateLimiter::try_acquire`] succeeds. Refill is computed lazily on read
-/// using the same `capacity` / `refill_rate` parameters handed to governor.
-#[derive(Debug)]
-struct TokenTracker {
-    tokens: f64,
-    last_update: Instant,
-}
-
-impl TokenTracker {
-    fn new(capacity: u64) -> Self {
-        Self {
-            tokens: capacity as f64,
-            last_update: Instant::now(),
-        }
-    }
-
-    fn refill(&mut self, refill_rate: f64, capacity: u64) {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_update).as_secs_f64();
-        self.tokens = (elapsed.mul_add(refill_rate, self.tokens)).min(capacity as f64);
-        self.last_update = now;
-    }
-
-    fn deduct(&mut self, weight: f64) {
-        self.tokens -= weight;
-    }
-
-    fn reset(&mut self, capacity: u64) {
-        self.tokens = capacity as f64;
-        self.last_update = Instant::now();
-    }
-}
-
 /// Owned outcome of one governor probe.
 ///
 /// Nothing borrows the limiter's lock, so the guard always drops before any
@@ -96,7 +58,7 @@ impl TokenTracker {
 /// loops cancel-safe.
 #[derive(Debug, Clone, Copy)]
 enum Probe {
-    /// The weighted check succeeded; tokens must be deducted.
+    /// The weighted check succeeded.
     Pass,
     /// Rejected until the carried instant passes.
     Wait(Duration),
@@ -113,7 +75,6 @@ pub struct RateLimiter {
     inner: Arc<RwLock<DefaultDirectRateLimiter>>,
     capacity: u64,
     refill_rate: f64,
-    tracker: Arc<Mutex<TokenTracker>>,
 }
 
 /// Build a fresh governor limiter for `capacity`/`refill_rate`.
@@ -169,7 +130,6 @@ impl RateLimiter {
             inner: Arc::new(RwLock::new(build_inner(capacity, sanitized))),
             capacity,
             refill_rate: sanitized,
-            tracker: Arc::new(Mutex::new(TokenTracker::new(capacity))),
         }
     }
 
@@ -213,7 +173,6 @@ impl RateLimiter {
 
         let weight_nz =
             NonZeroU32::new(u32::try_from(weight).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN);
-        let weight_f64 = f64::from(weight_nz.get());
 
         loop {
             let verdict = {
@@ -227,21 +186,13 @@ impl RateLimiter {
                 }
             };
             match verdict {
-                Probe::Pass => {
-                    let mut tracker = self.tracker.lock();
-                    tracker.refill(self.refill_rate, self.capacity);
-                    tracker.deduct(weight_f64);
-                    return start.elapsed();
-                }
+                Probe::Pass => return start.elapsed(),
                 Probe::Wait(wait) => {
                     sleep(wait.max(Duration::from_millis(1))).await;
                 }
-                Probe::OverCapacity => {
-                    // Weight exceeds burst capacity — can never succeed.
-                    // Match the original behavior of returning without
-                    // deducting tokens.
-                    return start.elapsed();
-                }
+                // Weight exceeds burst capacity — can never succeed, so wait
+                // forever would be wrong; admission is unbounded but instant.
+                Probe::OverCapacity => return start.elapsed(),
             }
         }
     }
@@ -270,7 +221,6 @@ impl RateLimiter {
 
         let weight_nz =
             NonZeroU32::new(u32::try_from(weight).unwrap_or(u32::MAX)).unwrap_or(NonZeroU32::MIN);
-        let weight_f64 = f64::from(weight_nz.get());
 
         loop {
             let verdict = {
@@ -284,12 +234,7 @@ impl RateLimiter {
                 }
             };
             match verdict {
-                Probe::Pass => {
-                    let mut tracker = self.tracker.lock();
-                    tracker.refill(self.refill_rate, self.capacity);
-                    tracker.deduct(weight_f64);
-                    return Ok(start.elapsed());
-                }
+                Probe::Pass => return Ok(start.elapsed()),
                 Probe::Wait(wait) => {
                     if wait > max_wait {
                         return Err(wait);
@@ -316,35 +261,7 @@ impl RateLimiter {
             Some(n) => n,
             None => return true,
         };
-        let weight_f64 = f64::from(weight_nz.get());
-
-        match self.inner.read().check_n(weight_nz) {
-            Ok(Ok(())) => {
-                let mut tracker = self.tracker.lock();
-                tracker.refill(self.refill_rate, self.capacity);
-                tracker.deduct(weight_f64);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Get current available tokens.
-    ///
-    /// Approximate shadow-mirror of the governor balance, NOT an admission
-    /// signal: the mirror is refilled lazily on read and races concurrent
-    /// admissions, so two back-to-back reads can disagree and a positive value
-    /// does not guarantee the next [`Self::try_acquire`] succeeds. Do not use
-    /// this for admission control; use [`Self::try_acquire`] instead.
-    #[must_use]
-    #[deprecated(
-        since = "0.1.0",
-        note = "approximate shadow counter; use try_acquire for admission decisions"
-    )]
-    pub fn available(&self) -> u64 {
-        let mut tracker = self.tracker.lock();
-        tracker.refill(self.refill_rate, self.capacity);
-        tracker.tokens as u64
+        matches!(self.inner.read().check_n(weight_nz), Ok(Ok(())))
     }
 
     /// Get maximum capacity.
@@ -361,14 +278,12 @@ impl RateLimiter {
 
     /// Reset the rate limiter to full capacity.
     ///
-    /// Replaces the governor GCRA state with a fresh limiter *and* resets the
-    /// local token mirror, so [`available`](Self::available),
-    /// [`acquire`](Self::acquire), and [`try_acquire`](Self::try_acquire) all
+    /// Replaces the governor GCRA state with a fresh limiter, so
+    /// [`acquire`](Self::acquire) and [`try_acquire`](Self::try_acquire)
     /// agree immediately. Clones share the bucket, so a reset is visible to
     /// every handle.
     pub fn reset(&self) {
         *self.inner.write() = build_inner(self.capacity, self.refill_rate);
-        self.tracker.lock().reset(self.capacity);
     }
 }
 
@@ -465,23 +380,6 @@ impl RateLimitManager {
             .read_sync(&class, |_, limiter| limiter.try_acquire(weight))
             .unwrap_or(true)
     }
-
-    /// Get available tokens for a class.
-    ///
-    /// Approximate shadow-mirror (see [`RateLimiter::available`]): unknown
-    /// classes report `u64::MAX` (unlimited). Do not use this for admission
-    /// control; use [`Self::try_acquire`] instead.
-    #[must_use]
-    #[expect(deprecated)]
-    #[deprecated(
-        since = "0.1.0",
-        note = "approximate shadow counter; use try_acquire for admission decisions"
-    )]
-    pub fn available(&self, class: RateLimitClass) -> u64 {
-        self.limiters
-            .read_sync(&class, |_, limiter| limiter.available())
-            .unwrap_or(u64::MAX)
-    }
 }
 
 impl Default for RateLimitManager {
@@ -494,7 +392,6 @@ impl Default for RateLimitManager {
 
 #[cfg(test)]
 mod tests {
-    #![expect(deprecated)]
     use super::*;
 
     #[test]
@@ -515,12 +412,11 @@ mod tests {
         let limiter = RateLimiter::new(10, 10.0);
 
         assert_eq!(limiter.capacity(), 10);
-        assert_eq!(limiter.available(), 10);
 
         // Acquire some tokens
         let waited = limiter.acquire(3).await;
         assert!(waited < Duration::from_millis(10));
-        assert_eq!(limiter.available(), 7);
+        assert!(!limiter.try_acquire(8));
     }
 
     #[tokio::test]
@@ -528,10 +424,9 @@ mod tests {
         let limiter = RateLimiter::new(5, 1.0);
 
         assert!(limiter.try_acquire(3));
-        assert_eq!(limiter.available(), 2);
 
         assert!(!limiter.try_acquire(5));
-        assert_eq!(limiter.available(), 2);
+        assert!(limiter.try_acquire(2));
     }
 
     #[tokio::test]
@@ -540,14 +435,14 @@ mod tests {
 
         // Use all tokens
         limiter.acquire(10).await;
-        assert_eq!(limiter.available(), 0);
+        assert!(!limiter.try_acquire(1));
 
         // Wait for refill
         sleep(Duration::from_millis(50)).await;
         limiter.acquire(1).await; // Triggers refill
 
         // Should have refilled some tokens
-        assert!(limiter.available() > 0 || limiter.try_acquire(1));
+        assert!(limiter.try_acquire(1));
     }
 
     #[tokio::test]
@@ -580,8 +475,7 @@ mod tests {
         assert!(limiter.try_acquire(2));
         assert!(!limiter.try_acquire(1));
         limiter.reset();
-        // Both the mirror and governor must agree immediately after reset.
-        assert_eq!(limiter.available(), 2);
+        // The governor must admit a full bucket immediately after reset.
         assert!(limiter.try_acquire(2));
     }
 
@@ -610,7 +504,6 @@ mod tests {
     fn test_manager_set_limiter_replaces_budget() {
         let manager = RateLimitManager::unlimited();
         manager.set_limiter(RateLimitClass::Write, RateLimiter::new(2, 0.001));
-        assert_eq!(manager.available(RateLimitClass::Write), 2);
         assert!(manager.try_acquire(RateLimitClass::Write, 2));
         assert!(!manager.try_acquire(RateLimitClass::Write, 1));
     }
@@ -630,10 +523,8 @@ mod tests {
         assert!(manager.is_unlimited());
         assert!(manager.try_acquire(RateLimitClass::Write, 1_000_000));
         assert!(manager.try_acquire(RateLimitClass::Read, 1_000_000));
-        assert_eq!(
-            manager.available(RateLimitClass::AuthenticatedRead),
-            u64::MAX
-        );
+        // Unknown classes are unlimited, so an absurd weight is admitted.
+        assert!(manager.try_acquire(RateLimitClass::AuthenticatedRead, u64::MAX));
     }
 
     #[tokio::test]

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7aabdb8b01793dd55472eb4ef67911838b5a36e3a91b0b5efd30e9de1082b50c # shrinks to config = BackoffConfig { initial_delay: 1ms, max_delay: 1ms, factor: 1.0, jitter: 0.6750548794968272 }
+cc 296532527423da766ed3cd550f19dc9107741e603d11e15b46a6015e6d83d21a # shrinks to config = BackoffConfig { initial_delay: 1ms, max_delay: 12ms, factor: 1.0819014781213006, jitter: 0.0 }

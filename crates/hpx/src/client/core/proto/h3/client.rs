@@ -5,33 +5,45 @@
 //! async fn (vs h2's `poll_ready` + `send_request` sync pair), so per-request
 //! driving is offloaded to spawned tasks rather than polled inline.
 
+use std::sync::Arc;
+
+#[cfg(test)]
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response};
 use http_body::Body;
+
+#[cfg(test)]
 use tokio::sync::mpsc;
 
 use crate::{
     client::core::{
-        self, Error,
+        Error,
         body::{DecodedLength, Incoming as IncomingBody},
-        dispatch::{self, TrySendError},
         error::BoxError,
-        proto::{Dispatched, headers},
+        proto::headers,
     },
     error::H3Error,
+};
+
+#[cfg(test)]
+use crate::client::core::{
+    self,
+    dispatch::{self, TrySendError},
+    proto::Dispatched,
 };
 
 /// Dispatch channel receiver type for h3.
 ///
 /// Mirrors `proto::h2::client::ClientRx<B>` but lives under the h3 module.
-#[cfg_attr(not(test), expect(dead_code))]
+/// Only the H3 dispatch tests consume the multi-request `ConnTask` path; the
+/// client pipeline drives single requests through [`drive_request`] directly.
+#[cfg(test)]
 pub(crate) type ClientRx<B> = dispatch::Receiver<Request<B>, Response<IncomingBody>>;
 
 /// HTTP/3 connection dispatch task.
@@ -52,7 +64,7 @@ pub(crate) type ClientRx<B> = dispatch::Receiver<Request<B>, Response<IncomingBo
 /// `send_request` is an `async fn` (not a sync `poll_ready` + `send_request`
 /// pair like h2). Each spawned task owns a `Clone` of the `SendRequest` and
 /// runs the full request lifecycle independently.
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg(test)]
 pub(crate) struct ConnTask<B>
 where
     B: Body + 'static + Unpin + Send,
@@ -67,6 +79,7 @@ where
     close_rx: mpsc::Receiver<hpx_h3::error::ConnectionError>,
 }
 
+#[cfg(test)]
 impl<B> ConnTask<B>
 where
     B: Body + 'static + Unpin + Send,
@@ -79,7 +92,6 @@ where
     /// The caller is responsible for spawning this future (typically via
     /// `tokio::spawn`) so it runs concurrently with the connection-driver
     /// task that feeds `close_rx`.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) const fn new(
         send_request: hpx_h3::client::SendRequest<hpx_h3::quinn::OpenStreams, Bytes>,
         req_rx: ClientRx<B>,
@@ -93,6 +105,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<B> Future for ConnTask<B>
 where
     B: Body + 'static + Unpin + Send,
@@ -282,14 +295,13 @@ where
 ///
 /// Variant mapping (where accessible — h3 0.0.8 marks several
 /// `StreamError` variants as `#[non_exhaustive]`/private):
-/// - `StreamError::StreamError { code, .. }` → `H3Error::StreamReset { code, stream_id: 0 }`
-///   (stream_id is unknown at the mapping site; we use 0 as a sentinel
-///   because h3 0.0.8's `RequestStream` does not expose the stream id).
+/// - `StreamError::StreamError { code, .. }` → `H3Error::StreamReset { code, stream_id: 0 }`.
+///   h3 0.0.8's `StreamError` does not expose the stream id, so `0` is a
+///   diagnostic-only sentinel; the retry classifier keys on the error code.
 /// - `StreamError::RemoteTerminate { code, .. }` → `H3Error::StreamReset { code, stream_id: 0 }`.
-/// - `StreamError::HeaderTooBig { .. }` → `H3Error::MaxConcurrentStreamsExceeded`
-///   (placeholder; the design does not have a `HeaderTooBig` variant, so we
-///   reuse `MaxConcurrentStreamsExceeded` as the closest `Kind::Request`-
-///   mapped variant).
+/// - `StreamError::HeaderTooBig { actual_size, max_size }` → `H3Error::HeaderTooBig { .. }`
+///   (a request-shaping failure: `Kind::Request`, not retryable without
+///   shrinking the headers).
 /// - All other variants (including `ConnectionError`, `RemoteClosing`,
 ///   `Undefined`, which are private/non-exhaustive in h3 0.0.8 and cannot
 ///   be matched directly from outside the crate) → `H3Error::Other` with
@@ -302,13 +314,23 @@ pub(crate) fn stream_error_to_h3_error(err: hpx_h3::error::StreamError) -> H3Err
     match err {
         hpx_h3::error::StreamError::StreamError { code, .. } => H3Error::StreamReset {
             code: code.value(),
+            // h3 0.0.8's `StreamError` does not carry the stream id, so the
+            // reset stream cannot be named here. The retry classifier keys on
+            // the error code, not the id, so the sentinel is diagnostic only.
             stream_id: 0,
         },
         hpx_h3::error::StreamError::RemoteTerminate { code, .. } => H3Error::StreamReset {
             code: code.value(),
             stream_id: 0,
         },
-        hpx_h3::error::StreamError::HeaderTooBig { .. } => H3Error::MaxConcurrentStreamsExceeded,
+        hpx_h3::error::StreamError::HeaderTooBig {
+            actual_size,
+            max_size,
+            ..
+        } => H3Error::HeaderTooBig {
+            actual_size,
+            max_size,
+        },
         other => H3Error::Other(Box::new(other)),
     }
 }
@@ -811,12 +833,10 @@ fn build_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 
 /// Generate a random 4-byte mask key for client-to-server frames.
 ///
-/// Uses `std::time::SystemTime` for entropy. WebSocket masking is not
-/// cryptographic — it only needs to be unpredictable enough to thwart
-/// cache-poisoning attacks (RFC 6455 §10.3).
+/// WebSocket masking is not cryptographic, but RFC 6455 §5.3 still requires a
+/// strong source of entropy: a predictable key enables cache-poisoning attacks.
+/// `rand::random` draws from the process CSPRNG, so it satisfies that.
 fn generate_mask_key() -> [u8; 4] {
-    // RFC 6455 §5.3 requires a strong source of entropy; a timestamp-derived
-    // key is predictable and enables cache-poisoning attacks.
     rand::random::<[u8; 4]>()
 }
 

@@ -511,190 +511,6 @@ impl HttpClient {
 
     // ----- Request methods -----
 
-    /// Perform a GET request.
-    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
-    pub async fn get(&self, url: &str) -> Result<Response, NetError> {
-        self.request("GET", url, None, &[], RedirectPolicy::Manual)
-            .await
-    }
-
-    /// GET with extra headers.
-    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
-    pub async fn get_with_headers(
-        &self,
-        url: &str,
-        extra_headers: &[(String, String)],
-    ) -> Result<Response, NetError> {
-        self.request("GET", url, None, extra_headers, RedirectPolicy::Manual)
-            .await
-    }
-
-    /// Fetch-API-style GET with `accept: */*` semantics.
-    #[deprecated(
-        since = "2.6.1",
-        note = "Use HttpClient::request() with explicit headers instead"
-    )]
-    pub async fn fetch_get(
-        &self,
-        url: &str,
-        extra_headers: &[(String, String)],
-        _origin: Option<&str>,
-    ) -> Result<Response, NetError> {
-        let mut headers = extra_headers.to_vec();
-        headers.push(("accept".to_string(), "*/*".to_string()));
-        headers.push(("sec-fetch-mode".to_string(), "cors".to_string()));
-        headers.push(("sec-fetch-dest".to_string(), "empty".to_string()));
-        headers.push(("sec-fetch-site".to_string(), "same-origin".to_string()));
-
-        self.request("GET", url, None, &headers, RedirectPolicy::Manual)
-            .await
-    }
-
-    /// Fetch-API-style POST with raw bytes.
-    #[deprecated(
-        since = "2.6.1",
-        note = "Use HttpClient::request() with explicit headers instead"
-    )]
-    pub async fn fetch_post_bytes(
-        &self,
-        url: &str,
-        body: &[u8],
-        extra_headers: &[(String, String)],
-        _origin: Option<&str>,
-    ) -> Result<Response, NetError> {
-        let mut headers = extra_headers.to_vec();
-        headers.push(("accept".to_string(), "*/*".to_string()));
-        headers.push(("sec-fetch-mode".to_string(), "cors".to_string()));
-        headers.push(("sec-fetch-dest".to_string(), "empty".to_string()));
-        headers.push(("sec-fetch-site".to_string(), "same-origin".to_string()));
-
-        self.request("POST", url, Some(body), &headers, RedirectPolicy::Manual)
-            .await
-    }
-
-    /// Perform a POST request with a string body.
-    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
-    pub async fn post(&self, url: &str, body: &str) -> Result<Response, NetError> {
-        self.request(
-            "POST",
-            url,
-            Some(body.as_bytes()),
-            &[],
-            RedirectPolicy::Manual,
-        )
-        .await
-    }
-
-    /// POST with extra headers.
-    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
-    pub async fn post_with_headers(
-        &self,
-        url: &str,
-        body: &str,
-        extra_headers: &[(String, String)],
-    ) -> Result<Response, NetError> {
-        self.request(
-            "POST",
-            url,
-            Some(body.as_bytes()),
-            extra_headers,
-            RedirectPolicy::Manual,
-        )
-        .await
-    }
-
-    /// POST with raw bytes and extra headers.
-    #[deprecated(since = "2.6.1", note = "Use HttpClient::request() instead")]
-    pub async fn post_bytes_with_headers(
-        &self,
-        url: &str,
-        body: &[u8],
-        extra_headers: &[(String, String)],
-    ) -> Result<Response, NetError> {
-        self.request(
-            "POST",
-            url,
-            Some(body),
-            extra_headers,
-            RedirectPolicy::Manual,
-        )
-        .await
-    }
-
-    /// GET with explicit redirect following.
-    #[deprecated(
-        since = "2.6.1",
-        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
-    )]
-    pub async fn get_follow(&self, url: &str, max_redirects: u8) -> Result<Response, NetError> {
-        self.request("GET", url, None, &[], RedirectPolicy::Follow(max_redirects))
-            .await
-    }
-
-    /// GET with extra headers and redirect following.
-    #[deprecated(
-        since = "2.6.1",
-        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
-    )]
-    pub async fn get_follow_with_headers(
-        &self,
-        url: &str,
-        extra_headers: &[(String, String)],
-        max_redirects: u8,
-    ) -> Result<Response, NetError> {
-        self.request(
-            "GET",
-            url,
-            None,
-            extra_headers,
-            RedirectPolicy::Follow(max_redirects),
-        )
-        .await
-    }
-
-    /// POST with redirect following. 307/308 preserve the body.
-    #[deprecated(
-        since = "2.6.1",
-        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
-    )]
-    pub async fn post_follow(
-        &self,
-        url: &str,
-        body: &str,
-        max_redirects: u8,
-    ) -> Result<Response, NetError> {
-        self.request(
-            "POST",
-            url,
-            Some(body.as_bytes()),
-            &[],
-            RedirectPolicy::Follow(max_redirects),
-        )
-        .await
-    }
-
-    /// POST with raw bytes and redirect following.
-    #[deprecated(
-        since = "2.6.1",
-        note = "Use HttpClient::request() with RedirectPolicy::Follow(n) instead"
-    )]
-    pub async fn post_bytes_follow(
-        &self,
-        url: &str,
-        body: &[u8],
-        extra_headers: &[(String, String)],
-        max_redirects: u8,
-    ) -> Result<Response, NetError> {
-        self.request(
-            "POST",
-            url,
-            Some(body),
-            extra_headers,
-            RedirectPolicy::Follow(max_redirects),
-        )
-        .await
-    }
-
     /// Pre-establish a connection to a host. hpx handles connection pooling
     /// internally, so this is a lightweight GET that warms the pool.
     pub async fn preconnect(&self, url: &str) -> Result<(), NetError> {
@@ -969,7 +785,6 @@ fn resolve_redirect(current_url: &str, location: &str) -> Result<String, NetErro
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-#[expect(deprecated, reason = "tests exercise deprecated header handling")]
 mod tests {
     use super::*;
 
@@ -1256,12 +1071,42 @@ mod tests {
             .allow_private_network(true)
     }
 
+    async fn get_req(client: &HttpClient, url: &str) -> Result<Response, NetError> {
+        client
+            .request("GET", url, None, &[], RedirectPolicy::Manual)
+            .await
+    }
+
+    async fn post_req(client: &HttpClient, url: &str, body: &str) -> Result<Response, NetError> {
+        client
+            .request(
+                "POST",
+                url,
+                Some(body.as_bytes()),
+                &[],
+                RedirectPolicy::Manual,
+            )
+            .await
+    }
+
+    async fn get_follow_req(
+        client: &HttpClient,
+        url: &str,
+        max_redirects: u8,
+    ) -> Result<Response, NetError> {
+        client
+            .request("GET", url, None, &[], RedirectPolicy::Follow(max_redirects))
+            .await
+    }
+
     #[tokio::test]
     async fn local_get_and_post_round_trip() {
         let base = spawn_local_app().await;
         let client = local_client();
 
-        let resp = client.get(&format!("{base}/hello")).await.expect("get");
+        let resp = get_req(&client, &format!("{base}/hello"))
+            .await
+            .expect("get");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.status_text, "OK");
         assert_eq!(resp.text(), "hello");
@@ -1272,45 +1117,65 @@ mod tests {
         assert_eq!(resp.url, format!("{base}/hello"));
         assert!(resp.ok());
 
-        let resp = client
-            .post(&format!("{base}/echo"), "payload")
+        let resp = post_req(&client, &format!("{base}/echo"), "payload")
             .await
             .expect("post");
         assert_eq!(resp.text(), "-|-|payload");
 
         let resp = client
-            .get_with_headers(&format!("{base}/echo"), &[("x-test".into(), "v".into())])
+            .request(
+                "GET",
+                &format!("{base}/echo"),
+                None,
+                &[("x-test".to_string(), "v".to_string())],
+                RedirectPolicy::Manual,
+            )
             .await
             .expect("headers");
         assert_eq!(resp.text(), "v|-|");
 
-        let resp = client.get(&format!("{base}/missing")).await.expect("404");
+        let resp = get_req(&client, &format!("{base}/missing"))
+            .await
+            .expect("404");
         assert_eq!(resp.status, 404);
         assert_eq!(resp.status_text, "Not Found");
         assert!(!resp.ok());
     }
 
     #[tokio::test]
-    async fn local_fetch_helpers_send_browser_headers() {
+    async fn local_request_sends_fetch_style_headers() {
         let base = spawn_local_app().await;
         let client = local_client();
+        let fetch_headers = [
+            ("accept".to_string(), "*/*".to_string()),
+            ("sec-fetch-mode".to_string(), "cors".to_string()),
+            ("sec-fetch-dest".to_string(), "empty".to_string()),
+            ("sec-fetch-site".to_string(), "same-origin".to_string()),
+        ];
         let resp = client
-            .fetch_get(&format!("{base}/echo"), &[], Some("http://example.com"))
-            .await
-            .expect("fetch get");
-        // The echo handler only surfaces x-test and cookie, but the request
-        // must still succeed with the injected Fetch metadata.
-        assert_eq!(resp.text(), "-|-|");
-
-        let resp = client
-            .fetch_post_bytes(
+            .request(
+                "GET",
                 &format!("{base}/echo"),
-                b"bytes",
-                &[("x-test".into(), "h".into())],
                 None,
+                &fetch_headers,
+                RedirectPolicy::Manual,
             )
             .await
-            .expect("fetch post");
+            .expect("fetch-style get");
+        assert_eq!(resp.text(), "-|-|");
+
+        let mut post_headers = fetch_headers.to_vec();
+        post_headers.push(("x-test".to_string(), "h".to_string()));
+        let resp = client
+            .request(
+                "POST",
+                &format!("{base}/echo"),
+                Some(b"bytes".as_slice()),
+                &post_headers,
+                RedirectPolicy::Manual,
+            )
+            .await
+            .expect("fetch-style post");
         assert_eq!(resp.text(), "h|-|bytes");
     }
 
@@ -1319,26 +1184,25 @@ mod tests {
         let base = spawn_local_app().await;
         let client = local_client();
 
-        let resp = client
-            .get(&format!("{base}/set-cookie"))
+        let resp = get_req(&client, &format!("{base}/set-cookie"))
             .await
             .expect("cookies");
         assert_eq!(resp.set_cookies.len(), 2);
         assert!(!resp.headers.contains_key("set-cookie"));
         assert_eq!(client.cookies().lock().await.cookie_count(), 2);
 
-        let resp = client.get(&format!("{base}/echo")).await.expect("echo");
+        let resp = get_req(&client, &format!("{base}/echo"))
+            .await
+            .expect("echo");
         assert!(resp.text().contains("a=1"));
         assert!(resp.text().contains("b=2"));
 
-        let resp = client
-            .get(&format!("{base}/accept-ch"))
+        let resp = get_req(&client, &format!("{base}/accept-ch"))
             .await
             .expect("accept-ch");
         assert!(resp.accept_ch_upgrade);
         assert!(client.has_accept_ch("127.0.0.1"));
-        let resp = client
-            .get(&format!("{base}/accept-ch"))
+        let resp = get_req(&client, &format!("{base}/accept-ch"))
             .await
             .expect("accept-ch again");
         assert!(!resp.accept_ch_upgrade);
@@ -1372,41 +1236,46 @@ mod tests {
         let client = local_client();
         let url = format!("{base}/redirect");
 
-        let resp = client.get_follow(&url, 3).await.expect("follow");
+        let resp = get_follow_req(&client, &url, 3).await.expect("follow");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.text(), "hello");
 
-        let resp = client.get(&url).await.expect("manual");
+        let resp = get_req(&client, &url).await.expect("manual");
         assert_eq!(resp.status, 302);
         assert_eq!(
             resp.headers.get("location").map(String::as_str),
             Some("/hello")
         );
 
-        let resp = client
-            .get_follow(&format!("{base}/redirect-loop"), 2)
+        let resp = get_follow_req(&client, &format!("{base}/redirect-loop"), 2)
             .await
             .expect("loop");
         assert_eq!(resp.status, 302);
 
-        let err = client
-            .get_follow(&format!("{base}/redirect-missing"), 2)
+        let err = get_follow_req(&client, &format!("{base}/redirect-missing"), 2)
             .await
             .expect_err("missing location");
         assert!(err.to_string().contains("Location"));
 
         let resp = client
-            .post_follow(&format!("{base}/redirect-post"), "body", 2)
+            .request(
+                "POST",
+                &format!("{base}/redirect-post"),
+                Some(b"body".as_slice()),
+                &[],
+                RedirectPolicy::Follow(2),
+            )
             .await
             .expect("post follow");
         assert_eq!(resp.text(), "GET");
 
         let resp = client
-            .post_bytes_follow(
+            .request(
+                "POST",
                 &format!("{base}/echo"),
-                b"raw",
-                &[("x-test".into(), "z".into())],
-                2,
+                Some(b"raw".as_slice()),
+                &[("x-test".to_string(), "z".to_string())],
+                RedirectPolicy::Follow(2),
             )
             .await
             .expect("post bytes follow");
@@ -1430,7 +1299,7 @@ mod tests {
             .expect_err("unsupported method");
         assert!(err.to_string().contains("unsupported HTTP method"));
 
-        let err = client.get("not a url").await.expect_err("bad url");
+        let err = get_req(&client, "not a url").await.expect_err("bad url");
         assert!(matches!(err, NetError::Url(_)));
 
         // A closed loopback port fails in the transport layer.
@@ -1439,8 +1308,7 @@ mod tests {
             .expect("bind");
         let port = listener.local_addr().expect("addr").port();
         drop(listener);
-        let err = client
-            .get(&format!("http://127.0.0.1:{port}/"))
+        let err = get_req(&client, &format!("http://127.0.0.1:{port}/"))
             .await
             .expect_err("closed port");
         assert!(matches!(err, NetError::Client(_) | NetError::Request(_)));
@@ -1462,7 +1330,9 @@ mod tests {
             .allow_private_network(true);
         let base = spawn_local_app().await;
 
-        let _ = a.get(&format!("{base}/set-cookie")).await.expect("cookies");
+        let _ = get_req(&a, &format!("{base}/set-cookie"))
+            .await
+            .expect("cookies");
         let url = Url::parse(&base).expect("url");
         assert!(
             b.cookies_for_url(&url)

@@ -594,18 +594,19 @@ pub(crate) async fn test_request_consumes_a_rate_limit_permit() {
         symbol: &'static str,
     }
 
-    #[expect(deprecated)]
-    {
-        assert_eq!(limiter.available(RateLimitClass::Write), 1);
-    }
     let _resp: TypedResponse<serde_json::Value> = client
         .post("/v1/orders", &Body { symbol: "BTCUSDT" })
         .await
         .expect("test must succeed");
-    #[expect(deprecated)]
-    {
-        assert_eq!(limiter.available(RateLimitClass::Write), 0);
-    }
+    // The single permit is gone: a further admission would need ~1000s,
+    // far beyond this budget, so it must be rejected without consuming.
+    assert!(
+        limiter
+            .acquire_timeout(RateLimitClass::Write, 1, Duration::from_millis(50))
+            .await
+            .is_err(),
+        "the request must have consumed the only permit"
+    );
 }
 
 // -----------------------------------------------------------------

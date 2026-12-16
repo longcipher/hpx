@@ -41,6 +41,7 @@ pub struct RequestScope {
     client: Client,
     method: Method,
     uri: http::Uri,
+    global_timeout: Option<Duration>,
 }
 
 impl private::ConfigScope for ClientScope {}
@@ -173,16 +174,59 @@ impl ConfigBuilder<RequestScope> {
             client,
             method,
             uri,
+            global_timeout: None,
         })
     }
 
-    /// Set global timeout for this request.
-    pub const fn timeout_global(self, _timeout: Option<Duration>) -> Self {
+    /// Set the global (end-to-end) timeout for this request.
+    ///
+    /// Applied to the built [`RequestBuilder`] via
+    /// [`RequestBuilder::timeout_global`], overriding the client-level setting.
+    pub fn timeout_global(mut self, timeout: Option<Duration>) -> Self {
+        self.0.global_timeout = timeout;
         self
     }
 
     /// Build into a [`RequestBuilder`].
     pub fn build(self) -> RequestBuilder {
-        self.0.client.request(self.0.method, self.0.uri)
+        let RequestScope {
+            client,
+            method,
+            uri,
+            global_timeout,
+        } = self.0;
+        let mut builder = client.request(method, uri);
+        if let Some(timeout) = global_timeout {
+            builder = builder.timeout_global(Some(timeout));
+        }
+        builder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::layer::timeout::TimeoutOptions;
+
+    #[test]
+    fn request_scope_applies_the_global_timeout() {
+        let client = ConfigBuilder::client()
+            .build()
+            .expect("client build failed");
+        let timeout = Duration::from_secs(7);
+        let request = ConfigBuilder::request(
+            client,
+            Method::GET,
+            "http://example.com".parse().expect("valid uri"),
+        )
+        .timeout_global(Some(timeout))
+        .build()
+        .build()
+        .expect("request build failed");
+
+        let applied = request
+            .config::<TimeoutOptions>()
+            .and_then(TimeoutOptions::global_timeout);
+        assert_eq!(applied, Some(timeout));
     }
 }

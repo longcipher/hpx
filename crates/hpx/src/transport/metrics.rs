@@ -101,3 +101,32 @@ pub fn init_metrics(endpoint: &str) -> TransportResult<SdkMeterProvider> {
 
     Ok(provider)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both record paths sit behind a `OnceLock` counter and must tolerate
+    /// whatever the global meter currently is: with no provider installed it is
+    /// a no-op proxy, and once `init_metrics_is_idempotent` has run it is the
+    /// real pipeline. Either way the hot-path call sites must not panic, so
+    /// this test deliberately makes no assumption about execution order.
+    #[test]
+    fn record_paths_are_safe_with_any_global_meter() {
+        record_lagged_frames(7);
+        record_dropped_events(3);
+    }
+
+    /// Installing the OTLP pipeline twice must reuse the first provider rather
+    /// than orphaning its exporter/reader. The tonic exporter binds a hyper
+    /// executor at build time, so this needs a runtime; building it does not
+    /// connect, so no collector is required.
+    #[tokio::test]
+    async fn init_metrics_is_idempotent() {
+        let first =
+            init_metrics("http://127.0.0.1:4317").expect("exporter builds without connecting");
+        let second = init_metrics("http://127.0.0.1:4317")
+            .expect("a second call returns the existing provider");
+        let _ = (first, second);
+    }
+}

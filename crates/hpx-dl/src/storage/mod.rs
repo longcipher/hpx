@@ -23,6 +23,11 @@ pub struct DownloadRecord {
     /// Total bytes downloaded so far.
     pub bytes_downloaded: u64,
     /// Last failure recorded for this download.
+    ///
+    /// Display-only snapshot (`error.to_string()`), persisted so operators can
+    /// see why a download stalled after a restart. Recovery logic keys on
+    /// `state` and the per-segment `SegmentState`, never on this text, so it
+    /// must not be parsed to drive resumption decisions.
     pub last_error: Option<String>,
     /// Unix timestamp (seconds) when the record was created.
     pub created_at: i64,

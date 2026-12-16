@@ -131,7 +131,7 @@ impl SseConnection {
         handler: H,
         auth: Option<Box<dyn Authentication>>,
     ) -> TransportResult<Self> {
-        config.validate().map_err(TransportError::config)?;
+        config.validate()?;
 
         let config = Arc::new(config);
         let (cmd_tx, cmd_rx) = mpsc::channel(config.command_channel_capacity);

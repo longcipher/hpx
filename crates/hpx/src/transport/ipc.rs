@@ -24,7 +24,7 @@ use tokio::{
 };
 
 use super::{
-    error::{TransportError, TransportResult},
+    error::{TransportConfigError, TransportError, TransportResult},
     reconnect::{Backoff, BackoffConfig},
 };
 
@@ -101,13 +101,17 @@ impl IpcConfig {
     ///
     /// # Errors
     ///
-    /// Returns a string when a field is unusable.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Returns [`TransportConfigError`] when a field is unusable.
+    pub fn validate(&self) -> Result<(), TransportConfigError> {
         if self.max_frame_size == 0 {
-            return Err("max_frame_size must be > 0".to_string());
+            return Err(TransportConfigError::NotPositive {
+                field: "max_frame_size",
+            });
         }
         if self.connect_timeout.is_zero() {
-            return Err("connect_timeout must be > 0".to_string());
+            return Err(TransportConfigError::NotPositive {
+                field: "connect_timeout",
+            });
         }
         self.backoff.validate()
     }
@@ -210,7 +214,7 @@ impl IpcTransport {
     /// Returns a typed transport error when the name is invalid, the socket is
     /// missing, or the connect timeout elapses.
     pub async fn connect(path: &std::path::Path, config: &IpcConfig) -> TransportResult<Self> {
-        config.validate().map_err(TransportError::config)?;
+        config.validate()?;
         let name = to_name(path.as_os_str()).map_err(TransportError::io)?;
         let stream = timeout(config.connect_timeout, Stream::connect(name))
             .await

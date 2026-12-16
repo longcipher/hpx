@@ -8,7 +8,7 @@ use hickory_resolver::{
     net::runtime::TokioRuntimeProvider,
 };
 
-use super::{Addrs, Name, Resolve, Resolving};
+use super::{Addrs, DnsError, Name, Resolve, Resolving};
 
 /// Wrapper around an [`TokioResolver`], which implements the `Resolve` trait.
 #[derive(Debug, Clone)]
@@ -51,7 +51,11 @@ impl Resolve for HickoryDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let resolver = self.clone();
         Box::pin(async move {
-            let lookup = resolver.resolver.lookup_ip(name.as_str()).await?;
+            let lookup = resolver
+                .resolver
+                .lookup_ip(name.as_str())
+                .await
+                .map_err(DnsError::wrap)?;
             let addrs: Addrs = Box::new(
                 lookup
                     .iter()

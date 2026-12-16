@@ -7,6 +7,53 @@ use thiserror::Error;
 /// The main result type used throughout the transport layer.
 pub type TransportResult<T> = Result<T, TransportError>;
 
+/// A configuration field on a transport or exchange config failed validation.
+///
+/// This is a dedicated type rather than `String` so callers can match the exact
+/// condition and keep the failure in the typed error chain.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportConfigError {
+    /// A URL was empty.
+    #[error("URL cannot be empty")]
+    EmptyUrl,
+    /// A numeric or duration field that must be positive was zero.
+    #[error("{field} must be > 0")]
+    NotPositive {
+        /// Human-readable field name, spelled as the config documents it.
+        field: &'static str,
+    },
+    /// `initial_delay` was zero.
+    #[error("Initial reconnect delay must be > 0")]
+    ZeroInitialDelay,
+    /// `max_delay` was zero.
+    #[error("Max reconnect delay must be > 0")]
+    ZeroMaxDelay,
+    /// `max_delay < initial_delay`.
+    #[error("Max reconnect delay must be >= initial reconnect delay")]
+    InvertedBackoffRange,
+    /// `factor < 1.0` or non-finite.
+    #[error("Backoff factor must be >= 1.0")]
+    InvalidFactor,
+    /// `jitter` outside `0.0..=1.0` or non-finite.
+    #[error("Jitter must be between 0.0 and 1.0")]
+    InvalidJitter,
+}
+
+impl TransportConfigError {
+    /// A named field that must be positive was zero.
+    pub(crate) const fn not_positive(field: &'static str) -> Self {
+        Self::NotPositive { field }
+    }
+}
+
+impl From<TransportConfigError> for TransportError {
+    fn from(err: TransportConfigError) -> Self {
+        Self::Config {
+            message: err.to_string(),
+        }
+    }
+}
+
 /// Comprehensive error type for all transport operations.
 #[derive(Error, Debug)]
 pub enum TransportError {
@@ -334,8 +381,18 @@ impl TransportError {
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Http(_)
-            | Self::RateLimit { .. }
+            // A wrapped hpx error keeps its own classification: plumbing faults
+            // (timeout/connect/DNS/reset/IO) and transient HTTP statuses retry,
+            // while request-shaping failures do not.
+            Self::Http(err) => {
+                err.is_timeout()
+                    || err.is_connect()
+                    || err.is_dns()
+                    || err.is_connection_reset()
+                    || err.is_io()
+                    || err.status().is_some_and(is_transient_http_status)
+            }
+            Self::RateLimit { .. }
             | Self::Timeout { .. }
             | Self::RequestTimeout { .. }
             | Self::ConnectionClosed { .. }
@@ -381,17 +438,118 @@ fn is_transient_http_status(status: http::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504) || status.is_server_error()
 }
 
-/// Parse a `Retry-After` header (delta-seconds form) into a duration.
+/// Upper bound accepted from a `Retry-After` header.
+///
+/// A hostile or broken peer can advertise an arbitrarily large delay; clamping
+/// keeps the value representable when added to an `Instant`.
+const MAX_RETRY_AFTER_SECS: u64 = 86_400;
+
+/// Parse a `Retry-After` header into a delay.
+///
+/// Accepts both RFC 9110 forms: delta-seconds and IMF-fixdate
+/// (`Wed, 21 Oct 2015 07:28:00 GMT`). Both are clamped to
+/// [`MAX_RETRY_AFTER_SECS`].
 #[must_use]
 pub fn parse_retry_after(headers: &http::HeaderMap) -> Option<std::time::Duration> {
-    headers
+    let value = headers
         .get(http::header::RETRY_AFTER)?
         .to_str()
         .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(std::time::Duration::from_secs)
+        .trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(
+            secs.min(MAX_RETRY_AFTER_SECS),
+        ));
+    }
+    let date = parse_imf_fixdate(value)?;
+    let now = std::time::SystemTime::now();
+    let secs = match date.duration_since(now) {
+        Ok(delta) => delta.as_secs(),
+        Err(_) => 0,
+    };
+    Some(std::time::Duration::from_secs(
+        secs.min(MAX_RETRY_AFTER_SECS),
+    ))
+}
+
+/// Parse an IMF-fixdate such as `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn parse_imf_fixdate(value: &str) -> Option<std::time::SystemTime> {
+    let mut parts = value.split(' ');
+    if !parts.next()?.ends_with(',') {
+        return None;
+    }
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    // IMF-fixdate mandates a four-digit year. Rejecting anything outside that
+    // range also keeps `days_from_civil`'s arithmetic far from `i64` overflow.
+    let year: i64 = parts.next()?.parse().ok()?;
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: i64 = hms.next()?.parse().ok()?;
+    let minute: i64 = hms.next()?.parse().ok()?;
+    let second: i64 = hms.next()?.parse().ok()?;
+    // Every component needs a lower bound as well: `i64` parsing accepts
+    // negative values, which would silently shift the timestamp instead of
+    // rejecting the malformed header.
+    if hms.next().is_some() || !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+        return None;
+    }
+    if !(0..=60).contains(&second) {
+        return None;
+    }
+    if day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    let secs = u64::try_from(secs).ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+}
+
+/// Days in `month` of `year`, honouring leap years.
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Days between 1970-01-01 and the given civil date.
+///
+/// Howard Hinnant's `days_from_civil`; valid for all Gregorian dates.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (i64::from(month) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
@@ -500,6 +658,12 @@ mod tests {
         crate::Proxy::all("/relative/only")
             .map(|_| ())
             .expect_err("a path-only reference has no scheme, so IntoUri must reject it")
+    }
+
+    /// Build a genuine status error carrying an HTTP code.
+    fn sample_hpx_status_error(status: http::StatusCode) -> crate::Error {
+        let uri: crate::Uri = "http://example.com".parse().expect("valid uri");
+        crate::Error::status_code(uri, status, None)
     }
 
     /// Build a genuine `serde_json::Error` for the `Serialization` variant.
@@ -614,7 +778,19 @@ mod tests {
     /// wrong side of the retry loop by accident.
     fn retry_matrix() -> Vec<(&'static str, TransportError, bool)> {
         vec![
-            ("Http", TransportError::Http(sample_hpx_error()), true),
+            // A URI/build failure is caller-side and must never be retried.
+            (
+                "Http(builder)",
+                TransportError::Http(sample_hpx_error()),
+                false,
+            ),
+            (
+                "Http(503)",
+                TransportError::Http(sample_hpx_status_error(
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                )),
+                true,
+            ),
             ("Auth", TransportError::auth("bad key"), false),
             (
                 "Serialization",
@@ -721,10 +897,11 @@ mod tests {
 
     #[test]
     fn test_retry_matrix_row_count_is_complete() {
-        // 19 variants, plus a second row each for `Api`, `RateLimit` and
-        // `ConnectionClosed` (each has two interesting shapes). If the enum
-        // grows, this fails and the new variant gets an explicit decision here.
-        assert_eq!(retry_matrix().len(), 23);
+        // 19 variants, plus a second row each for `Api`, `RateLimit`,
+        // `ConnectionClosed` and `Http` (each has two interesting shapes). If
+        // the enum grows, this fails and the new variant gets an explicit
+        // decision here.
+        assert_eq!(retry_matrix().len(), 24);
     }
 
     #[test]
@@ -735,7 +912,7 @@ mod tests {
         // absent: a bug, a saturated queue, and a spent retry budget are
         // permanent (see test_plumbing_errors_without_retry_budget_are_permanent).
         for err in [
-            TransportError::Http(sample_hpx_error()),
+            TransportError::Http(sample_hpx_status_error(http::StatusCode::GATEWAY_TIMEOUT)),
             TransportError::timeout(std::time::Duration::from_secs(1)),
             TransportError::request_timeout(std::time::Duration::from_secs(1), "r"),
             TransportError::connection_closed(None),
@@ -838,7 +1015,7 @@ mod tests {
 
     #[test]
     fn test_parse_retry_after_delta_seconds_forms() {
-        let cases: [(&str, Option<std::time::Duration>); 9] = [
+        let cases: [(&str, Option<std::time::Duration>); 10] = [
             ("3", Some(std::time::Duration::from_secs(3))),
             // Servers routinely pad the value; the parser trims before parsing.
             ("  3  ", Some(std::time::Duration::from_secs(3))),
@@ -850,10 +1027,14 @@ mod tests {
             ("soon", None),
             ("3.5", None),
             ("", None),
-            // No saturation/overflow clamp: u64::MAX seconds is accepted as-is.
+            // Values beyond the clamp collapse to `MAX_RETRY_AFTER_SECS`.
             (
                 "18446744073709551615",
-                Some(std::time::Duration::from_secs(u64::MAX)),
+                Some(std::time::Duration::from_secs(MAX_RETRY_AFTER_SECS)),
+            ),
+            (
+                "172800",
+                Some(std::time::Duration::from_secs(MAX_RETRY_AFTER_SECS)),
             ),
         ];
         for (raw, expected) in cases {
@@ -871,16 +1052,49 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_retry_after_ignores_http_date_form() {
-        // RFC 9110 permits `Retry-After: <HTTP-date>`; this parser only handles
-        // delta-seconds, so an HTTP-date is indistinguishable from a missing
-        // header. Callers fall back to their own default backoff.
+    fn test_parse_retry_after_http_date_form() {
+        // A date in the past means "retry now".
         let mut headers = http::HeaderMap::new();
         headers.insert(
             http::header::RETRY_AFTER,
             http::HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
+        assert_eq!(parse_retry_after(&headers), Some(std::time::Duration::ZERO));
+
+        // A future date yields the remaining delay, clamped to the maximum.
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("Fri, 01 Jan 2100 00:00:00 GMT"),
+        );
+        let delay = parse_retry_after(&headers).expect("future date must parse");
+        assert!(delay > std::time::Duration::from_secs(3_600));
+        assert!(delay <= std::time::Duration::from_secs(MAX_RETRY_AFTER_SECS));
+
+        // Leap-day validation rejects impossible dates.
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("Sat, 29 Feb 2023 00:00:00 GMT"),
+        );
         assert_eq!(parse_retry_after(&headers), None);
+
+        // Negative components must be rejected, not silently shift the
+        // timestamp. Years outside the four-digit range must not reach the
+        // date arithmetic, which overflowed on extreme `i64` values.
+        for raw in [
+            "Sun, 06 Nov 1994 08:-1:00 GMT",
+            "Sun, 06 Nov 1994 -1:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:-1 GMT",
+            "Sun, 06 Nov 9223372036854775807 08:49:37 GMT",
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_bytes(raw.as_bytes()).expect("valid header value"),
+            );
+            assert_eq!(parse_retry_after(&headers), None, "Retry-After: {raw:?}");
+        }
     }
 
     #[test]
@@ -1109,9 +1323,11 @@ mod tests {
     #[cfg(feature = "sse")]
     #[test]
     fn test_from_sse_client_error_transport_stays_http() {
-        // A transport fault must round-trip as `Http` so `is_retryable` still
-        // answers `true` for it.
-        let err = TransportError::from(crate::sse::SseClientError::Transport(sample_hpx_error()));
+        // A transient transport fault must round-trip as `Http` so
+        // `is_retryable` still answers `true` for it.
+        let err = TransportError::from(crate::sse::SseClientError::Transport(
+            sample_hpx_status_error(http::StatusCode::SERVICE_UNAVAILABLE),
+        ));
         assert!(matches!(err, TransportError::Http(_)));
         assert!(err.is_retryable());
     }

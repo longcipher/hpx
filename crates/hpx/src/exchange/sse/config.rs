@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::transport::error::TransportConfigError;
 use crate::transport::reconnect::BackoffConfig;
 
 /// Configuration for SSE connections.
@@ -172,10 +173,10 @@ impl SseConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error message string if any field has an invalid value.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Returns [`TransportConfigError`] describing the first invalid field.
+    pub fn validate(&self) -> Result<(), TransportConfigError> {
         if self.url.is_empty() {
-            return Err("URL cannot be empty".to_string());
+            return Err(TransportConfigError::EmptyUrl);
         }
         BackoffConfig {
             initial_delay: self.reconnect_initial_delay,
@@ -185,13 +186,15 @@ impl SseConfig {
         }
         .validate()?;
         if self.connect_timeout.is_zero() {
-            return Err("Connect timeout must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Connect timeout"));
         }
         if self.event_channel_capacity == 0 {
-            return Err("Event channel capacity must be > 0".to_string());
+            return Err(TransportConfigError::not_positive("Event channel capacity"));
         }
         if self.command_channel_capacity == 0 {
-            return Err("Command channel capacity must be > 0".to_string());
+            return Err(TransportConfigError::not_positive(
+                "Command channel capacity",
+            ));
         }
         Ok(())
     }
@@ -297,7 +300,10 @@ mod tests {
         let config = SseConfig::default();
         let result = config.validate();
         assert!(result.is_err());
-        assert_eq!(result.expect_err("should fail"), "URL cannot be empty");
+        assert_eq!(
+            result.expect_err("should fail"),
+            TransportConfigError::EmptyUrl
+        );
     }
 
     #[test]
@@ -307,7 +313,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("should fail"),
-            "Backoff factor must be >= 1.0"
+            TransportConfigError::InvalidFactor
         );
     }
 
@@ -318,7 +324,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("should fail"),
-            "Jitter must be between 0.0 and 1.0"
+            TransportConfigError::InvalidJitter
         );
     }
 
@@ -329,7 +335,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("should fail"),
-            "Jitter must be between 0.0 and 1.0"
+            TransportConfigError::InvalidJitter
         );
     }
 
@@ -340,7 +346,9 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("should fail"),
-            "Event channel capacity must be > 0"
+            TransportConfigError::NotPositive {
+                field: "Event channel capacity"
+            }
         );
     }
 
@@ -351,7 +359,9 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("should fail"),
-            "Command channel capacity must be > 0"
+            TransportConfigError::NotPositive {
+                field: "Command channel capacity"
+            }
         );
     }
 
@@ -362,7 +372,9 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.expect_err("should fail"),
-            "Connect timeout must be > 0"
+            TransportConfigError::NotPositive {
+                field: "Connect timeout"
+            }
         );
     }
 

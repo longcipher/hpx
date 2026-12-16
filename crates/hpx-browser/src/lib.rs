@@ -7,6 +7,32 @@
 //! satisfied yet. Every expectation is self-cleaning: once the findings are
 //! gone the expectation becomes unfulfilled and the build fails, which forces
 //! the suppression to be removed together with the fix.
+//!
+//! # Architecture
+//!
+//! This crate contains **two independent browser stacks**. They share the `hpx`
+//! client and the `stealth` profile, but they differ in where rendering and
+//! JavaScript happen:
+//!
+//! | | In-process stack | CDP stack |
+//! |---|---|---|
+//! | Entry point | [`page::Page`] | `cdp_page::CdpPage` |
+//! | Renderer | `html_parser` + `css_engine` + `layout` (blitz) | External Chrome/Chromium |
+//! | JavaScript | `js_runtime` / `event_loop` (V8, `v8` feature) | Chrome DevTools Protocol |
+//! | Required features | `render`, optionally `v8`/`canvas` | `cdp`, `cdp-client` |
+//! | Threading | V8 handles are `!Send`; keep one isolate per thread | One driver task per connection; CDP messages are `Send` |
+//!
+//! Choose [`page::Page`] when the page must run without an external browser
+//! binary and the built-in renderer is sufficient (HTML/CSS/canvas, optional
+//! JS). Choose `cdp_page::CdpPage` when the target needs real Chrome behaviour
+//! (site-specific JS, extensions, exact rendering).
+//!
+//! Fingerprint data has exactly one source: the `hpx-emulation` crate. Profiles
+//! in [`stealth`] map a label such as `chrome_147` to an
+//! `hpx_emulation::Emulation`, which supplies the TLS, HTTP/1, and HTTP/2 wire
+//! parameters. Do not add hard-coded cipher lists or SETTINGS tables here.
+//!
+//! [`page::Page`]: page::Page
 
 #![deny(unsafe_code)]
 // The public API is documented incrementally; the expectation is crate-scoped
@@ -61,16 +87,8 @@ pub mod markdown;
 pub mod net;
 pub mod page;
 
-/// Compatibility module: `ParallelPager` is unused and will be removed in
-/// `hpx-browser` 3.0.
-pub mod parallel;
-
-/// Compatibility module: `PagePool` is unused and will be removed in
-/// `hpx-browser` 3.0.
-pub mod pool;
 pub mod resource_loader;
 pub mod stealth;
-pub mod tls;
 pub mod utils;
 pub mod visibility;
 

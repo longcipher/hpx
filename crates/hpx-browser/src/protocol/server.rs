@@ -23,6 +23,20 @@ use crate::{
     stealth::StealthProfile,
 };
 
+/// A CDP server failed to start.
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    /// The listener thread exited before reporting its bound port.
+    #[error("server thread failed to start: {0}")]
+    ThreadStart(#[source] std::sync::mpsc::RecvError),
+    /// The listener thread reported a failed initialization.
+    #[error("server initialization failed")]
+    InitFailed,
+    /// Binding or driving the CDP socket failed.
+    #[error("CDP I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 /// Per-server network / resource-loading options applied to every page.
 #[derive(Clone)]
 pub struct ServerOptions {
@@ -97,7 +111,7 @@ impl CdpServer {
         port: u16,
         stealth: bool,
         profile: Option<StealthProfile>,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Self, ServerError> {
         Self::start_with_options(html, port, stealth, profile, ServerOptions::default())
     }
 
@@ -113,7 +127,7 @@ impl CdpServer {
         stealth: bool,
         profile: Option<StealthProfile>,
         options: ServerOptions,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Self, ServerError> {
         Self::start_with_options_and_limits(
             html,
             port,
@@ -132,7 +146,7 @@ impl CdpServer {
         profile: Option<StealthProfile>,
         options: ServerOptions,
         limits: ServerLimits,
-    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Self, ServerError> {
         let html = html.to_string();
         let bind_host = limits.bind_host;
         let target_slots = Arc::new(tokio::sync::Semaphore::new(limits.max_targets.max(1)));
@@ -193,17 +207,10 @@ impl CdpServer {
             });
         });
 
-        let actual_port = port_rx.recv().map_err(|e| {
-            Box::new(std::io::Error::other(format!(
-                "server thread failed to start: {}",
-                e
-            ))) as Box<dyn std::error::Error + Send + Sync>
-        })?;
+        let actual_port = port_rx.recv().map_err(ServerError::ThreadStart)?;
 
         if actual_port == 0 {
-            return Err(Box::new(std::io::Error::other(
-                "server initialization failed",
-            )));
+            return Err(ServerError::InitFailed);
         }
 
         Ok(Self {
@@ -217,7 +224,7 @@ impl CdpServer {
     }
 
     /// Start on port 0 (OS-assigned) — useful for tests.
-    pub fn start_ephemeral(html: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub fn start_ephemeral(html: &str) -> Result<Self, ServerError> {
         Self::start(html, 0, false, None)
     }
 

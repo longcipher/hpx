@@ -29,7 +29,7 @@ use crate::{
     persistence::PersistenceHandle,
     queue::{PriorityQueue, QueueEntry},
     segment::{
-        RemoteInfo, ResumeState, SegmentProgressUpdate, calculate_segments,
+        MAX_SEGMENTS, RemoteInfo, ResumeState, SegmentProgressUpdate, calculate_segments,
         probe_remote_with_headers, resume_state_from_segments,
     },
     storage::{DownloadRecord, SegmentState, SegmentStatus, Storage},
@@ -110,6 +110,36 @@ impl Default for EngineConfig {
             probe_timeout: Duration::from_secs(30),
             segment_idle_timeout: None,
         }
+    }
+}
+
+impl EngineConfig {
+    /// Reject configurations that would break scheduling or backoff.
+    ///
+    /// The fields are public and settable directly, so validation runs at
+    /// [`EngineBuilder::build`] time rather than in each setter.
+    pub(crate) fn validate(&self) -> Result<(), DownloadError> {
+        if self.max_concurrent_downloads == 0 {
+            return Err(DownloadError::InvalidConfiguration(
+                "max_concurrent_downloads must be greater than zero".into(),
+            ));
+        }
+        if self.max_connections_per_download == 0 {
+            return Err(DownloadError::InvalidConfiguration(
+                "max_connections_per_download must be greater than zero".into(),
+            ));
+        }
+        if self.max_connections_per_download > MAX_SEGMENTS {
+            return Err(DownloadError::InvalidConfiguration(format!(
+                "max_connections_per_download must not exceed {MAX_SEGMENTS}"
+            )));
+        }
+        if !self.retry_jitter.is_finite() || !(0.0..=1.0).contains(&self.retry_jitter) {
+            return Err(DownloadError::InvalidConfiguration(
+                "retry_jitter must be a finite value in 0.0..=1.0".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -232,6 +262,7 @@ impl EngineBuilder {
     /// If no client was provided, a default `hpx::Client` that follows up to
     /// 10 redirects is constructed. A provided client is used as is.
     pub fn build(self) -> Result<DownloadEngine, DownloadError> {
+        self.config.validate()?;
         let client = match self.client {
             Some(client) => client,
             None => hpx::Client::builder()

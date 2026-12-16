@@ -195,9 +195,11 @@ fn request_scope_accepts_every_http_method() {
 }
 
 #[test]
-fn request_scope_timeout_global_is_a_no_op() {
-    // The request scope deliberately ignores the timeout: it is fixed at the
-    // client level. The call must still be chainable.
+fn request_scope_timeout_global_is_chainable() {
+    // The request scope overrides the client-level timeout; the applied value
+    // is asserted by the crate-internal test in
+    // `client::layer::config::typestate`. Here we only prove the override
+    // stays chainable through `build()`.
     let request = ConfigBuilder::request(test_client(), Method::GET, test_uri())
         .timeout_global(Some(T))
         .build();

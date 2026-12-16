@@ -404,3 +404,118 @@ impl Debug for CertStore {
         f.debug_struct("CertStore").finish()
     }
 }
+
+#[cfg(all(
+    test,
+    any(
+        feature = "boring-tls",
+        feature = "openssl-tls",
+        feature = "rustls-tls"
+    )
+))]
+mod tests {
+    use super::*;
+
+    const CA_PEM: &[u8] = include_bytes!("../../../tests/support/mtls/ca.crt");
+    const CLIENT_PEM: &[u8] = include_bytes!("../../../tests/support/mtls/client.crt");
+
+    fn ca_der() -> Vec<u8> {
+        let cert = Certificate::from_pem(CA_PEM).expect("the CA fixture must parse");
+        der_of(cert)
+    }
+
+    #[cfg(any(feature = "boring-tls", feature = "openssl-tls"))]
+    fn der_of(cert: Certificate) -> Vec<u8> {
+        cert.0
+            .to_der()
+            .expect("re-encoding a parsed certificate must succeed")
+    }
+
+    #[cfg(all(
+        feature = "rustls-tls",
+        not(any(feature = "boring-tls", feature = "openssl-tls"))
+    ))]
+    fn der_of(cert: Certificate) -> Vec<u8> {
+        // The rustls backend keeps the input bytes verbatim, so the DER form
+        // comes straight out of the PEM armor.
+        let _ = cert;
+        let mut reader = std::io::Cursor::new(CA_PEM);
+        rustls_pemfile::certs(&mut reader)
+            .next()
+            .expect("the CA fixture contains one certificate")
+            .expect("the CA fixture PEM must parse")
+            .as_ref()
+            .to_vec()
+    }
+
+    #[test]
+    fn builder_debug_is_non_exhaustive() {
+        assert_eq!(
+            format!("{:?}", CertStore::builder()),
+            "CertStoreBuilder { .. }"
+        );
+    }
+
+    #[test]
+    fn der_certificates_are_added_and_retained_as_raw_roots() {
+        let der = ca_der();
+        let store = CertStore::builder()
+            .add_der_cert(&der)
+            .add_der_certs([&der])
+            .build()
+            .expect("a valid DER certificate must build");
+        assert_eq!(store.der_roots.len(), 2);
+        assert!(store.der_roots.iter().all(|der| !der.is_empty()));
+    }
+
+    #[test]
+    fn plural_pem_api_accepts_a_mixed_stack_and_skips_unparseable_entries() {
+        // `add_pem_certs` filters per-certificate parse failures instead of
+        // failing the whole batch, so one bad entry cannot poison a bundle.
+        let store = CertStore::builder()
+            .add_pem_certs([CA_PEM, b"not a certificate" as &[u8], CLIENT_PEM])
+            .build()
+            .expect("the two valid certificates must build");
+        assert_eq!(store.der_roots.len(), 2);
+    }
+
+    #[test]
+    fn a_stack_of_pem_certificates_is_loaded_whole() {
+        let mut bundle = CA_PEM.to_vec();
+        bundle.extend_from_slice(CLIENT_PEM);
+        let store = CertStore::builder()
+            .add_stack_pem_certs(bundle)
+            .build()
+            .expect("a CA + client bundle must parse as a stack");
+        assert_eq!(store.der_roots.len(), 2);
+    }
+
+    #[test]
+    fn a_single_invalid_pem_certificate_fails_the_build() {
+        let err = CertStore::builder()
+            .add_pem_cert(b"not a certificate")
+            .build()
+            .expect_err("an unparseable certificate must fail the build");
+        assert!(err.is_tls(), "expected a TLS error, got: {err}");
+    }
+
+    #[test]
+    fn a_bundle_with_no_parseable_certificate_yields_an_empty_store() {
+        // Zero valid and zero invalid certificates is not an error: the
+        // builder simply produces an empty trust store.
+        let store = CertStore::builder()
+            .add_pem_certs([b"not a certificate"])
+            .build()
+            .expect("an all-unparseable bundle yields an empty store, not an error");
+        assert!(store.der_roots.is_empty());
+    }
+
+    #[test]
+    fn cert_store_is_cloneable_and_debug_printed_without_internals() {
+        let der = ca_der();
+        let store = CertStore::from_der_certs([&der]).expect("store");
+        let cloned = store.clone();
+        assert_eq!(cloned.der_roots.len(), 1);
+        assert_eq!(format!("{store:?}"), "CertStore");
+    }
+}

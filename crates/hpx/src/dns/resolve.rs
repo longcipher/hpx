@@ -13,6 +13,48 @@ use tower::Service;
 
 use crate::error::BoxError;
 
+/// A DNS resolution attempt failed.
+///
+/// The built-in resolvers wrap their failures in this type so
+/// [`crate::Error::is_dns`] can classify them structurally instead of parsing
+/// resolver-specific messages. Custom [`Resolve`] implementations are not
+/// wrapped; the classifier keeps a message-based fallback for those.
+///
+/// The `Display`/`Error` impls are written out because this type lives in the
+/// always-compiled `dns` module, while `thiserror` is an optional dependency
+/// enabled only by the `transport` feature.
+#[derive(Debug)]
+pub struct DnsError(pub BoxError);
+
+impl fmt::Display for DnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for DnsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl From<BoxError> for DnsError {
+    fn from(err: BoxError) -> Self {
+        Self(err)
+    }
+}
+
+impl DnsError {
+    /// Wrap a resolver failure as the boxed error a `Resolving` future yields.
+    ///
+    /// Both built-in resolvers funnel through here: the double boxing (the
+    /// resolver error, then this type, then the trait object) lives in one
+    /// place, and `Error::is_dns` can always downcast the result.
+    pub(crate) fn wrap(err: impl std::error::Error + Send + Sync + 'static) -> BoxError {
+        Box::new(Self(Box::new(err)))
+    }
+}
+
 /// A domain name to resolve into IP addresses.
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub struct Name {

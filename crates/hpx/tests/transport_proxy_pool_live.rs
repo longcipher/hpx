@@ -21,10 +21,13 @@ use serde_json::Value;
 
 const IP_ECHO_URL: &str = "https://api.ipify.org/?format=json";
 const FAILURE_URL: &str = "https://this-domain-should-not-exist-hpx-test.invalid/";
-const DEFAULT_PROXY_LIST_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/webshare_proxy_list.txt"
-);
+
+/// Environment variable pointing at a `host:port:username:password` per line
+/// proxy list.
+///
+/// These live tests take their input from the environment on purpose: the list
+/// holds credentials, so it never belongs in the repository.
+const PROXY_LIST_ENV: &str = "HPX_PROXY_LIST_PATH";
 
 #[derive(Clone, Debug)]
 struct ProxyEntry {
@@ -75,8 +78,10 @@ impl ProxyEntry {
 }
 
 fn proxy_list_path() -> PathBuf {
-    env::var("HPX_PROXY_LIST_PATH")
-        .map_or_else(|_| PathBuf::from(DEFAULT_PROXY_LIST_PATH), PathBuf::from)
+    env::var_os(PROXY_LIST_ENV).map_or_else(
+        || unreachable!("{PROXY_LIST_ENV} must point at a proxy list"),
+        PathBuf::from,
+    )
 }
 
 fn load_proxy_entries() -> (Vec<ProxyEntry>, PathBuf) {
@@ -178,7 +183,11 @@ async fn find_first_working_entry(entries: &[ProxyEntry], proxy_path: &Path) -> 
 #[ignore = "live test using real webshare proxies"]
 async fn live_hpx_proxy_pool_strategies_with_webshare_list() {
     let (entries, proxy_path) = load_proxy_entries();
-    assert!(!entries.is_empty(), "proxy list should not be empty");
+    assert!(
+        !entries.is_empty(),
+        "proxy list {} should not be empty",
+        proxy_path.display()
+    );
 
     let working = find_first_working_entry(&entries, &proxy_path).await;
     let good_proxy = working.good_proxy().expect("good proxy must parse");
@@ -306,7 +315,11 @@ async fn live_hpx_each_webshare_proxy_connectivity() {
 #[ignore = "live test using real webshare proxies"]
 async fn live_rest_client_proxy_pool_strategies_with_webshare_list() {
     let (entries, proxy_path) = load_proxy_entries();
-    assert!(!entries.is_empty(), "proxy list should not be empty");
+    assert!(
+        !entries.is_empty(),
+        "proxy list {} should not be empty",
+        proxy_path.display()
+    );
 
     let working = find_first_working_entry(&entries, &proxy_path).await;
     let good_proxy = working.good_proxy().expect("good proxy must parse");

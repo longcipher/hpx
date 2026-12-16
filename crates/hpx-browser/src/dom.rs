@@ -5,6 +5,26 @@ use blitz_dom::{
     ns,
 };
 
+/// A CSS selector failed to parse or could not be applied.
+///
+/// The selector engine is `stylo` (via `blitz-dom`), whose error type is an
+/// opaque implementation detail. Wrapping its diagnostic keeps the public API
+/// free of bare `String` errors and lets callers distinguish a selector fault
+/// from other DOM failures.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid CSS selector: {message}")]
+pub struct SelectorError {
+    message: String,
+}
+
+impl SelectorError {
+    fn from_engine(error: impl std::fmt::Debug) -> Self {
+        Self {
+            message: format!("{error:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub(crate) u64);
 
@@ -582,26 +602,34 @@ impl Dom {
     ///
     /// Returns `Err` for a syntactically invalid selector so the JS layer can
     /// throw `SyntaxError` instead of silently returning null.
-    pub fn query_selector(&self, root: NodeId, selector: &str) -> Result<Option<NodeId>, String> {
+    pub fn query_selector(
+        &self,
+        root: NodeId,
+        selector: &str,
+    ) -> Result<Option<NodeId>, SelectorError> {
         self.inner
             .query_selector_in(root.to_blitz(), selector)
             .map(|id| id.map(NodeId::from_blitz))
-            .map_err(|e| format!("{e:?}"))
+            .map_err(SelectorError::from_engine)
     }
 
     /// Resolve all matches for a CSS selector against a subtree.
-    pub fn query_selector_all(&self, root: NodeId, selector: &str) -> Result<Vec<NodeId>, String> {
+    pub fn query_selector_all(
+        &self,
+        root: NodeId,
+        selector: &str,
+    ) -> Result<Vec<NodeId>, SelectorError> {
         self.inner
             .query_selector_all_in(root.to_blitz(), selector)
             .map(|ids| ids.into_iter().map(NodeId::from_blitz).collect())
-            .map_err(|e| format!("{e:?}"))
+            .map_err(SelectorError::from_engine)
     }
 
     /// Test whether a node matches a CSS selector.
-    pub fn matches_selector(&self, node: NodeId, selector: &str) -> Result<bool, String> {
+    pub fn matches_selector(&self, node: NodeId, selector: &str) -> Result<bool, SelectorError> {
         self.inner
             .matches_selector(node.to_blitz(), selector)
-            .map_err(|e| format!("{e:?}"))
+            .map_err(SelectorError::from_engine)
     }
 
     /// Maximum recursion depth for `remove` to prevent stack overflow on

@@ -28,11 +28,3 @@ pub use http::{HttpConnect, HttpResponse, HttpTransport, HttpTransportSettings};
 pub use rate_limit::{RateLimitClass, RateLimitManager, RateLimiter};
 pub use reconnect::{Backoff, BackoffConfig};
 pub use typed::{ApiError, ResponseEnvelope, RestLatency, TypedResponse};
-
-/// Backwards-compatible name for the WebSocket module.
-#[cfg(feature = "transport-ws")]
-#[deprecated(
-    since = "3.0.0",
-    note = "use `hpx::transport::ws`; the module is transport-generic"
-)]
-pub use ws as websocket;

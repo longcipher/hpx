@@ -26,7 +26,13 @@ async fn connect(
         root_store.add(cert)?;
     }
 
-    let config = rustls::ClientConfig::builder()
+    #[expect(
+        deprecated,
+        reason = "this example uses the ring provider on purpose; rustls 0.23.48 deprecates it"
+    )]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(root_store)
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
@@ -100,14 +106,6 @@ where
 }
 
 fn main() {
-    #[expect(
-        deprecated,
-        reason = "this example installs the ring provider on purpose; rustls 0.23.48 deprecates it"
-    )]
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
-
     // Initialize logging
     tracing_subscriber::fmt::init();
 

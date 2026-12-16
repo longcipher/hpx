@@ -7,7 +7,7 @@ pub mod pinned;
 pub(crate) mod resolve;
 
 pub use pinned::PinnedDns;
-pub use resolve::{Addrs, IntoResolve, Name, Resolve, Resolving};
+pub use resolve::{Addrs, DnsError, IntoResolve, Name, Resolve, Resolving};
 
 pub(crate) use self::{
     gai::{GaiResolver, SocketAddrs},

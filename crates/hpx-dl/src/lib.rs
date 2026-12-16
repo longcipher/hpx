@@ -84,9 +84,10 @@ pub use parse::{parse_checksum, parse_proxy_config, parse_speed_limit};
 pub use queue::{PriorityQueue, QueueEntry};
 #[cfg(feature = "http")]
 pub use segment::{
-    RemoteInfo, ResumeState, SegmentDownloader, SegmentRange, calculate_segments,
-    compare_content_headers, compute_backoff_delay, determine_resume_state,
-    filter_remaining_segments, probe_remote, range_header_value, with_retry,
+    DEFAULT_SEGMENT_CONCURRENCY, MAX_SEGMENTS, RemoteInfo, ResumeState, SegmentDownloader,
+    SegmentRange, calculate_segments, compare_content_headers, compute_backoff_delay,
+    determine_resume_state, filter_remaining_segments, probe_remote, range_header_value,
+    with_retry,
 };
 pub use speed::{CompositeLimiter, SpeedLimiter};
 #[cfg(feature = "test")]

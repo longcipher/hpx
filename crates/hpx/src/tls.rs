@@ -7,6 +7,8 @@
 pub(crate) mod conn;
 mod keylog;
 mod options;
+#[cfg(any(feature = "boring-tls", feature = "openssl-tls"))]
+pub(crate) mod session_cache;
 mod x509;
 
 #[cfg(feature = "boring-tls")]
@@ -211,8 +213,7 @@ impl AlpnProtocol {
 /// `ExtensionType::APPLICATION_SETTINGS` constant and provides no
 /// `add_application_settings()` / `set_alps_use_new_codepoint()` setter; those
 /// APIs exist solely in downstream BoringSSL forks. The `openssl` backend
-/// dropped ALPS entirely (see `specs/2026-07-05-01-openssl-tls-backend`), and
-/// rustls has no ALPS support.
+/// dropped ALPS entirely, and rustls has no ALPS support.
 ///
 /// This type is kept as a stable placeholder so browser-emulation profiles can
 /// keep declaring their intended ALPS settings. Treat its wire-level effect as

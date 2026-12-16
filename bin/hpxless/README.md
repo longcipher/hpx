@@ -124,7 +124,7 @@ hpx-browser (library)
 ├── article.rs         — Readability article extraction
 ├── visibility.rs      — Hidden/boilerplate content filtering
 ├── crawl.rs           — BFS crawler and sitemap discovery
-└── stealth.rs         — Anti-detection profiles
+└── stealth/          — Anti-detection profiles
 ```
 
 ## License

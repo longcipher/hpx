@@ -17,6 +17,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use crate::tls::session_cache::SessionKey;
 use boring::{
     error::ErrorStack,
     ex_data::Index,
@@ -25,7 +26,6 @@ use boring::{
         SslSignatureAlgorithm,
     },
 };
-use cache::{SessionCache, SessionKey};
 use http::Uri;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_boring::SslStream;
@@ -44,6 +44,10 @@ fn key_index() -> Result<Index<Ssl, SessionKey<ConnectIdentity>>, ErrorStack> {
         LazyLock::new(Ssl::new_ex_index);
     IDX.clone()
 }
+
+/// Session cache specialized to BoringSSL sessions.
+type SessionCache =
+    crate::tls::session_cache::SessionCache<ConnectIdentity, boring::ssl::SslSession>;
 
 /// Builds for [`HandshakeConfig`].
 pub(crate) struct HandshakeConfigBuilder {
@@ -158,14 +162,14 @@ pub(crate) struct HttpsConnector<T> {
 #[derive(Clone)]
 struct Inner {
     ssl: SslConnector,
-    cache: Option<Arc<SessionCache<ConnectIdentity>>>,
+    cache: Option<Arc<SessionCache>>,
     config: HandshakeConfig,
 }
 
 /// A builder for creating a `TlsConnector`.
 #[derive(Clone)]
 pub(crate) struct TlsConnectorBuilder {
-    session_cache: Arc<SessionCache<ConnectIdentity>>,
+    session_cache: Arc<SessionCache>,
     alpn_protocol: Option<AlpnProtocol>,
     max_version: Option<TlsVersion>,
     min_version: Option<TlsVersion>,
