@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.0.2
+
+### Added
+
+- Feature-gated hotpath profiling across the workspace: measured functions
+  (`QuotaPool::try_acquire`, emulation profile builds), mutex wait/acquire
+  (quota windows), channel throughput and latency (SSE command/event),
+  stream yields (download body), byte-level I/O (checksum reads) and SQL
+  query timings (CLI `--storage-path`), behind the per-crate `hotpath`,
+  `hotpath-alloc` and `hotpath-callgrind` features.
+- The `hotpath-rs` agent skill with its install lock file.
+
+### Changed
+
+- All criterion benchmarks use upstream `criterion` 0.8.2 through the
+  `hotpath::criterion` adapters; the CodSpeed CI workflow is removed.
+- Workspace version is 3.0.2, including the excluded `hpx-http2` crate.
+
 ## 3.0.1
 
 ### Fixed

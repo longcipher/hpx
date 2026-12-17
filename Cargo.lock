@@ -3687,7 +3687,7 @@ dependencies = [
 
 [[package]]
 name = "hpx"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-browser"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "accesskit",
  "ahash",
@@ -3846,7 +3846,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-cli"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "axum",
  "clap",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-dl"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "ahash",
  "arrayvec",
@@ -3906,7 +3906,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-emulation"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-h3"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "assert_matches",
  "bytes",
@@ -3951,7 +3951,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-http2"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -3969,7 +3969,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-mcp"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "axum",
  "base64-simd",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-streams"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "arrow",
  "bytes",
@@ -4008,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-wpt"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "axum",
  "clap",
@@ -4022,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "hpx-yawc"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "axum",
  "axum-core",
@@ -4067,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "hpxless"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "base64-simd",
  "clap",
