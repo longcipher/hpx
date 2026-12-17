@@ -10,8 +10,8 @@ use crate::{
 };
 
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
-async fn hash_file<H: Digest>(
-    file: &mut tokio::fs::File,
+async fn hash_file<H: Digest, R: tokio::io::AsyncRead + Unpin>(
+    file: &mut R,
     buf: &mut [u8],
 ) -> Result<String, DownloadError> {
     use tokio::io::AsyncReadExt;
@@ -36,6 +36,9 @@ pub async fn compute_checksum(
     file: &Path,
     algorithm: HashAlgorithm,
 ) -> Result<String, DownloadError> {
+    #[cfg(feature = "hotpath")]
+    let mut file = hotpath::io!(tokio::fs::File::open(file).await?, label = "checksum-file");
+    #[cfg(not(feature = "hotpath"))]
     let mut file = tokio::fs::File::open(file).await?;
 
     // Thread-local buffer avoids per-call 64 KiB heap allocation in compute_checksum hot path.
@@ -49,10 +52,10 @@ pub async fn compute_checksum(
     buf.resize(65536, 0);
 
     let result = match algorithm {
-        HashAlgorithm::Md5 => hash_file::<md5::Md5>(&mut file, &mut buf).await,
-        HashAlgorithm::Sha1 => hash_file::<sha1::Sha1>(&mut file, &mut buf).await,
-        HashAlgorithm::Sha256 => hash_file::<sha2::Sha256>(&mut file, &mut buf).await,
-        HashAlgorithm::Sha512 => hash_file::<sha2::Sha512>(&mut file, &mut buf).await,
+        HashAlgorithm::Md5 => hash_file::<md5::Md5, _>(&mut file, &mut buf).await,
+        HashAlgorithm::Sha1 => hash_file::<sha1::Sha1, _>(&mut file, &mut buf).await,
+        HashAlgorithm::Sha256 => hash_file::<sha2::Sha256, _>(&mut file, &mut buf).await,
+        HashAlgorithm::Sha512 => hash_file::<sha2::Sha512, _>(&mut file, &mut buf).await,
     };
 
     BUF.with(|cell| {

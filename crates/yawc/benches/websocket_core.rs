@@ -16,7 +16,9 @@
 use std::hint::black_box;
 
 use bytes::{Bytes, BytesMut};
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use hotpath::criterion::{
+    BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+};
 use hpx_yawc::{
     Role,
     codec::{Decoder as WsDecoder, Encoder as WsEncoder},
@@ -725,13 +727,8 @@ fn benchmark(c: &mut Criterion) {
     // Fail fast if the experimental SIMD mask produces wrong output.
     simd_experimental::correctness_check();
 
-    #[cfg(feature = "hotpath")]
-    let _hotpath = hotpath::HotpathGuardBuilder::new("yawc_websocket_core_bench")
-        .sections(vec![hotpath::Section::FunctionsTiming])
-        .percentiles(&[50.0, 95.0, 99.0])
-        .functions_limit(32)
-        .build();
-
+    // No manual guard here: `criterion_main!` below creates the hotpath
+    // guard (and tracking allocator with `hotpath-alloc`) for the whole run.
     bench_mask(c);
     bench_mask_simd_vs_scalar(c);
     bench_mask_threshold(c);

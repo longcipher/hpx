@@ -43,7 +43,7 @@
     missing_docs,
     unfulfilled_lint_expectations
 )]
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use hotpath::criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use hpx_browser::html_parser::parse_html;
 
 fn bench_parse_html(c: &mut Criterion) {

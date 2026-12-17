@@ -13,9 +13,23 @@ name = "hpxless"
 path = "src/main.rs"
 doc = false
 
+[features]
+# Enable hotpath profiling instrumentation across the browser stack.
+hotpath = ["dep:hotpath", "hpx/hotpath", "hpx-browser/hotpath"]
+# Per-function allocation profiling (implies `hotpath`).
+hotpath-alloc = [
+    "hotpath",
+    "hotpath/hotpath-alloc",
+    "hpx/hotpath-alloc",
+    "hpx-browser/hotpath-alloc",
+]
+# Callgrind instruction counts (Linux x86_64/ARM64; implies `hotpath`).
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
+
 [dependencies]
 clap = { workspace = true, features = ["derive", "env"] }
 eyre = { workspace = true }
+hotpath = { workspace = true, features = ["hotpath"], optional = true }
 hpx = { workspace = true, features = [
     "http1",
     "http2",

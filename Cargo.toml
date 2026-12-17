@@ -248,7 +248,7 @@ clap = "4.6.10"
 const-hex = "1.20.0"
 const-oid = "0.10.3"
 cookie = "0.18.4"
-criterion = { package = "codspeed-criterion-compat", version = "6.1.0" }
+criterion = "0.8.2"
 crossbeam-channel = "0.5.17"
 csv = "1.4.0"
 csv-core = "0.1.13"

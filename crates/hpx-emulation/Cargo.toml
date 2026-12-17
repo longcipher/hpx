@@ -30,6 +30,8 @@ http2 = ["hpx/http2"]
 http3 = ["hpx/http3"]
 # Enable hotpath profiling instrumentation.
 hotpath = ["dep:hotpath"]
+# Callgrind instruction counts (Linux x86_64/ARM64; implies `hotpath`).
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 
 [dependencies]
 ahash = { workspace = true }

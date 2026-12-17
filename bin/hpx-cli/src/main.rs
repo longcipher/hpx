@@ -71,7 +71,22 @@ fn build_runtime() -> eyre::Result<tokio::runtime::Runtime> {
         .map_err(Into::into)
 }
 
+#[cfg_attr(feature = "hotpath", hotpath::main)]
 fn main() -> eyre::Result<()> {
+    #[cfg(feature = "hotpath")]
+    {
+        // Keep the fmt layer's `RUST_LOG` behaviour identical to
+        // `fmt::init()`, and give the SQL layer its own per-layer filter so
+        // queries are captured even when `RUST_LOG` is unset. sqlx logs
+        // statements at DEBUG by default (`LogSettings::default`).
+        use tracing_subscriber::filter::{EnvFilter, LevelFilter};
+        use tracing_subscriber::prelude::*;
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_filter(EnvFilter::from_default_env()))
+            .with(hotpath::sqlx_tracing_layer().with_filter(LevelFilter::DEBUG))
+            .init();
+    }
+    #[cfg(not(feature = "hotpath"))]
     tracing_subscriber::fmt::init();
 
     let mut cli = Cli::parse();

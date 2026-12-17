@@ -71,6 +71,9 @@ impl HeaderComposer {
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn compose(self) -> Result<HeaderMap, ComposeError> {
         let mut headers = HeaderMap::new();
+        // Pre-size for every candidate header: without it the bucket array and
+        // the entry vec grow by repeated reallocation across the inserts below.
+        headers.reserve(self.custom_headers.len() + self.fingerprint_headers.len());
 
         // Custom headers first (higher priority). `HeaderName` normalizes and
         // compares case-insensitively, so the map itself is the dedup set:

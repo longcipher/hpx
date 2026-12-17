@@ -79,6 +79,13 @@ async fn start_server() -> String {
     format!("http://{addr}")
 }
 
+/// Unique throwaway file for a spawned CLI's hotpath report.
+fn hotpath_report_sink() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("hpx-hotpath-report-{}-{n}.txt", std::process::id()))
+}
+
 fn cmd() -> tokio::process::Command {
     let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_hpx"));
     // Keep the child env clean of ambient proxies so local fixtures are reachable.
@@ -88,6 +95,10 @@ fn cmd() -> tokio::process::Command {
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY");
+    // With the crate's `hotpath` feature enabled (`--all-features`) the CLI
+    // emits its profiler report on stdout at exit; sink it so assertions about
+    // response bodies stay exact.
+    c.env("HOTPATH_OUTPUT_PATH", hotpath_report_sink());
     c
 }
 

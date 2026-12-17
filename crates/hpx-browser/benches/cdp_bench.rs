@@ -43,7 +43,7 @@
     clippy::unwrap_used,
     unfulfilled_lint_expectations
 )]
-use criterion::{Criterion, criterion_group, criterion_main};
+use hotpath::criterion::{Criterion, criterion_group, criterion_main};
 use hpx_browser::{
     cdp_client::cdp::{CdpClient, CdpMessage},
     har::HarCapture,

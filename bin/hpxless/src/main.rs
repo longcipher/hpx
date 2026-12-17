@@ -57,6 +57,7 @@ use clap::Parser;
 use cli::Cli;
 use hpx_browser::protocol::CdpServer;
 
+#[cfg_attr(feature = "hotpath", hotpath::main)]
 fn main() -> eyre::Result<()> {
     let cli = Cli::parse();
 

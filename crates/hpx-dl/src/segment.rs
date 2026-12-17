@@ -360,6 +360,11 @@ async fn download_segment_with_options(
         return Err(DownloadError::UnexpectedStatus(status.as_u16()));
     }
 
+    // Track the body stream (throughput, per-chunk latency) when profiling;
+    // without the feature this is the plain hpx byte stream.
+    #[cfg(feature = "hotpath")]
+    let mut stream = hotpath::stream!(response.bytes_stream(), label = "segment-body");
+    #[cfg(not(feature = "hotpath"))]
     let mut stream = response.bytes_stream();
     let mut offset = range.start;
     let mut remaining = range.len();

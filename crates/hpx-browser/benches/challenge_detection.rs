@@ -43,7 +43,7 @@
     missing_docs,
     unfulfilled_lint_expectations
 )]
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use hotpath::criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use hpx_browser::challenge::engine_classify;
 
 fn bench_engine_classify(c: &mut Criterion) {

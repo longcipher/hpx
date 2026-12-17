@@ -20,7 +20,7 @@ use std::{
     },
 };
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use hotpath::criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use parking_lot::{Mutex, RwLock};
 
 /// A simple mock connection for benchmarking

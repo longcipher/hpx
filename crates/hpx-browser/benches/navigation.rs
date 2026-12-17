@@ -43,7 +43,7 @@
     missing_docs,
     unfulfilled_lint_expectations
 )]
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use hotpath::criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
 fn bench_reload_html(c: &mut Criterion) {
     let small = "<html><head><title>t</title></head><body><p>hello</p></body></html>";

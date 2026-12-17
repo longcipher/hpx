@@ -33,6 +33,8 @@ test = ["dep:scc", "dep:serde_json"]
 
 # Enable hotpath profiling instrumentation.
 hotpath = ["dep:hotpath"]
+# Callgrind instruction counts (Linux x86_64/ARM64; implies `hotpath`).
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 
 [dependencies]
 ahash = { workspace = true }
@@ -44,7 +46,8 @@ faster-hex = { workspace = true }
 fastrand = { workspace = true, optional = true }
 futures-util = { workspace = true }
 governor = { workspace = true }
-hotpath = { workspace = true, features = ["hotpath"], optional = true }
+# The `tokio` feature powers `hotpath::io!` over async streams.
+hotpath = { workspace = true, features = ["hotpath", "tokio"], optional = true }
 hpx = { workspace = true, optional = true, features = ["stream"] }
 md-5 = { workspace = true }
 parking_lot = { workspace = true, optional = true }

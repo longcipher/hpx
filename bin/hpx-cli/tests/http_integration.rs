@@ -56,6 +56,13 @@ use axum::{
 };
 use tokio::net::TcpListener;
 
+/// Unique throwaway file for a spawned CLI's hotpath report.
+fn hotpath_report_sink() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("hpx-hotpath-report-{}-{n}.txt", std::process::id()))
+}
+
 async fn start_server() -> String {
     let app = Router::new()
         .route("/hello", get(|| async { "hello world" }))
@@ -110,6 +117,8 @@ async fn test_get_request() {
     let base = start_server().await;
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hpx"))
         .args([format!("{base}/hello").as_str()])
+        // Sink the hotpath report an instrumented build writes to stdout.
+        .env("HOTPATH_OUTPUT_PATH", hotpath_report_sink())
         .output()
         .await
         .unwrap();
@@ -122,6 +131,8 @@ async fn test_post_request() {
     let base = start_server().await;
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hpx"))
         .args(["-X", "POST", "-d", "test body", &format!("{base}/echo")])
+        // Sink the hotpath report an instrumented build writes to stdout.
+        .env("HOTPATH_OUTPUT_PATH", hotpath_report_sink())
         .output()
         .await
         .unwrap();

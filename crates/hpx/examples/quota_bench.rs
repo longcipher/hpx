@@ -9,6 +9,9 @@
 //! cargo run --release -p hpx --features exchange --example quota_bench
 //! ```
 //!
+//! With `--features 'exchange,hotpath'` the same run emits a hotpath report
+//! for the quota-pool fast path.
+//!
 //! `HPX_QUOTA_OPS` overrides the per-thread iteration count.
 
 #![expect(
@@ -30,6 +33,10 @@ use hpx::exchange::quota::{QuotaConfig, QuotaKind, QuotaPool, SystemClock};
 
 const DEFAULT_OPS: usize = 2_000_000;
 
+#[cfg_attr(
+    feature = "hotpath",
+    hotpath::main(percentiles = [50.0, 90.0, 99.0], limit = 40)
+)]
 fn main() {
     let ops = std::env::var("HPX_QUOTA_OPS")
         .ok()

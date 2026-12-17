@@ -14,11 +14,19 @@
 use std::{
     fmt,
     sync::{
-        Mutex, MutexGuard, OnceLock,
+        OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+
+// The window lock sits on the acquire fast path; `hotpath::wrap` resolves to
+// the std types when profiling is off, so the field and guard types are the
+// same either way.
+#[cfg(feature = "hotpath")]
+use hotpath::wrap::std::sync::{Mutex, MutexGuard};
+#[cfg(not(feature = "hotpath"))]
+use std::sync::{Mutex, MutexGuard};
 
 /// Injectable millisecond clock.
 ///
@@ -172,6 +180,25 @@ impl<C: Clock> QuotaPool<C> {
     #[must_use]
     pub fn new(kind: QuotaKind, config: QuotaConfig, clock: C) -> Self {
         let now = clock.now_ms();
+        let state = {
+            #[cfg(feature = "hotpath")]
+            {
+                hotpath::mutex!(
+                    std::sync::Mutex::new(WindowState {
+                        start_ms: now,
+                        used: 0,
+                    }),
+                    label = concat!("quota-", "window")
+                )
+            }
+            #[cfg(not(feature = "hotpath"))]
+            {
+                Mutex::new(WindowState {
+                    start_ms: now,
+                    used: 0,
+                })
+            }
+        };
         Self {
             kind,
             capacity: config.capacity,
@@ -180,10 +207,7 @@ impl<C: Clock> QuotaPool<C> {
             window_ms: u64::try_from(config.window.as_millis())
                 .unwrap_or(u64::MAX)
                 .max(1),
-            state: Mutex::new(WindowState {
-                start_ms: now,
-                used: 0,
-            }),
+            state,
             blocked_until_ms: AtomicU64::new(0),
             clock,
         }
@@ -242,6 +266,7 @@ impl<C: Clock> QuotaPool<C> {
     ///
     /// Returns [`LimitError`] when a server backoff is active, the cost can
     /// never fit the pool, or the window budget is exhausted.
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline]
     pub fn try_acquire(&self, cost: u64) -> Result<(), LimitError> {
         let now = self.clock.now_ms();

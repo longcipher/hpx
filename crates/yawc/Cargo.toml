@@ -36,6 +36,8 @@ default = ["rustls-ring"]
 h2 = ["dep:hpx-http2", "dep:http"]
 hotpath = ["dep:hotpath"]
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
+# Callgrind instruction counts (Linux x86_64/ARM64; implies `hotpath`).
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 # Enable hotpath-cloud report upload (implies `hotpath`).
 hotpath-cloud = ["hotpath", "hotpath/hotpath-cloud"]
 proxy = []
@@ -147,6 +149,9 @@ axum = { workspace = true }
 criterion = { workspace = true }
 eyre = { workspace = true }
 futures-rustls = { workspace = true }
+# Criterion adapter for the benches; the optional `hotpath` dependency remains
+# the no-op instrumentation entry point for the library itself.
+hotpath = { workspace = true, features = ["criterion-0-8"] }
 hpx-http2.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 rand = { workspace = true }

@@ -90,10 +90,12 @@ system-proxy = ["dep:system-configuration", "dep:windows-registry"]
 tracing = ["hpx-http2/tracing", "dep:tracing", "hpx-h3?/tracing"]
 
 # Enable hotpath profiling instrumentation.
-hotpath = ["dep:hotpath", "hpx-yawc/hotpath"]
+hotpath = ["dep:hotpath", "hotpath/tokio", "hpx-yawc/hotpath"]
 
 # Enable hotpath per-function allocation profiling (implies `hotpath`).
 hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "hpx-yawc/hotpath-alloc"]
+# Callgrind instruction counts (Linux x86_64/ARM64; implies `hotpath`).
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 # Enable hotpath-cloud report upload (implies `hotpath`).
 # Profiling-only: not part of the `hft` or `stealth` presets.
 hotpath-cloud = ["hotpath", "hotpath/hotpath-cloud", "hpx-yawc/hotpath-cloud"]
@@ -355,6 +357,9 @@ axum = { workspace = true, features = ["ws"] }
 base64-simd = { workspace = true }
 criterion = { workspace = true }
 futures = { workspace = true, features = ["std"] }
+# Criterion adapter for the benches; the optional `hotpath` dependency remains
+# the no-op instrumentation entry point for the library itself.
+hotpath = { workspace = true, features = ["criterion-0-8"] }
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
 hyper-util = { workspace = true, features = [
     "http1",

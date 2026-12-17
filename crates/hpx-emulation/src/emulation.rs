@@ -297,6 +297,7 @@ define_enum!(
 // panic risk. The `EmulationFactory` trait signature is defined in the `hpx`
 // crate and cannot be changed here without breaking the public API contract.
 impl hpx::EmulationFactory for Emulation {
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
     #[inline]
     fn emulation(self) -> hpx::Emulation {
         EmulationOption::builder()

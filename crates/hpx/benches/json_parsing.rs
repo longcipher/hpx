@@ -47,7 +47,7 @@
     unfulfilled_lint_expectations
 )]
 use bytes::Bytes;
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use hotpath::criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use serde::{Deserialize, Serialize};
 
 /// A simple JSON structure for benchmarking

@@ -21,7 +21,7 @@ use std::{
     },
 };
 
-use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use hotpath::criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use parking_lot::Mutex;
 
 type HostKey = Arc<str>;

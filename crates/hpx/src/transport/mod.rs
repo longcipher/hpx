@@ -10,6 +10,7 @@ pub mod connect;
 pub mod error;
 pub mod fanout;
 pub mod http;
+#[cfg(feature = "transport-ipc")]
 pub mod ipc;
 #[cfg(feature = "transport-metrics")]
 pub mod metrics;

@@ -13,6 +13,17 @@ use std::{
 use futures_util::{Stream, StreamExt};
 use tokio::{sync::mpsc, task::JoinHandle};
 
+// Channel endpoints: hotpath wrappers when profiling, plain tokio otherwise,
+// so `SseHandle`/`SseStream` keep their public API either way.
+#[cfg(feature = "hotpath")]
+type InstrumentedTx<T> = hotpath::wrap::tokio::sync::mpsc::Sender<T>;
+#[cfg(not(feature = "hotpath"))]
+type InstrumentedTx<T> = mpsc::Sender<T>;
+#[cfg(feature = "hotpath")]
+type InstrumentedRx<T> = hotpath::wrap::tokio::sync::mpsc::Receiver<T>;
+#[cfg(not(feature = "hotpath"))]
+type InstrumentedRx<T> = mpsc::Receiver<T>;
+
 use super::{config::SseConfig, protocol::SseProtocolHandler, types::SseEvent};
 use crate::{
     exchange::auth::{Authentication, SigningContext},
@@ -134,7 +145,19 @@ impl SseConnection {
         config.validate()?;
 
         let config = Arc::new(config);
+        #[cfg(feature = "hotpath")]
+        let (cmd_tx, cmd_rx) = hotpath::channel!(
+            mpsc::channel(config.command_channel_capacity),
+            label = concat!("sse-", "command")
+        );
+        #[cfg(not(feature = "hotpath"))]
         let (cmd_tx, cmd_rx) = mpsc::channel(config.command_channel_capacity);
+        #[cfg(feature = "hotpath")]
+        let (event_tx, event_rx) = hotpath::channel!(
+            mpsc::channel(config.event_channel_capacity),
+            label = concat!("sse-", "event")
+        );
+        #[cfg(not(feature = "hotpath"))]
         let (event_tx, event_rx) = mpsc::channel(config.event_channel_capacity);
 
         let driver_task = tokio::spawn(sse_connection_driver(
@@ -186,7 +209,7 @@ impl Stream for SseConnection {
 /// no-op, so `close()` stays idempotent and safe to call from any clone.
 #[derive(Clone, Debug)]
 pub struct SseHandle {
-    cmd_tx: mpsc::Sender<SseCommand>,
+    cmd_tx: InstrumentedTx<SseCommand>,
     task: Arc<JoinHandle<()>>,
 }
 
@@ -239,7 +262,7 @@ impl SseHandle {
 /// Implements [`Stream`] for use with `StreamExt` combinators.
 #[derive(Debug)]
 pub struct SseStream {
-    rx: mpsc::Receiver<SseEvent>,
+    rx: InstrumentedRx<SseEvent>,
 }
 
 impl SseStream {
@@ -407,8 +430,8 @@ async fn sse_connection_driver<H: SseProtocolHandler>(
     config: Arc<SseConfig>,
     handler: H,
     auth: Option<Box<dyn Authentication>>,
-    mut cmd_rx: mpsc::Receiver<SseCommand>,
-    event_tx: mpsc::Sender<SseEvent>,
+    mut cmd_rx: InstrumentedRx<SseCommand>,
+    event_tx: InstrumentedTx<SseEvent>,
 ) {
     tracing::info!(url = %config.url, "SSE connecting via EventSource");
     let mut event_source = match build_event_source(&config, auth.as_deref()).await {

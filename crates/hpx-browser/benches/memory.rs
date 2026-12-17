@@ -43,7 +43,7 @@
     missing_docs,
     unfulfilled_lint_expectations
 )]
-use criterion::{Criterion, criterion_group, criterion_main};
+use hotpath::criterion::{Criterion, criterion_group, criterion_main};
 
 fn current_rss_bytes() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();

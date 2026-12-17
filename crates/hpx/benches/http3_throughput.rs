@@ -1,7 +1,8 @@
 //! HTTP/3 throughput benchmark.
 //!
 //! Benchmarks 1000 GET requests over a single HTTP/3 (QUIC) connection
-//! vs a single HTTP/2 connection. Uses `criterion` with `Throughput::Elements(1000)`.
+//! vs a single HTTP/2 connection. Uses the criterion adapter with
+//! `Throughput::Elements(1000)`.
 #![allow(
     clippy::allow_attributes,
     clippy::assert_is_empty,
@@ -54,7 +55,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use hotpath::criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use hpx::{
     http3::{__test_connect_request, Http3Options, QuicConnector},
     tls::quic::build_quinn_endpoint,

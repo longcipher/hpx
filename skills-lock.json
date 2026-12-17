@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "hotpath-rs": {
+      "commit": "f9d054ee5844c6538e5e31c01c333d209ff6f456",
+      "computedHash": "a70e4327bce289c87a16efd764c10cab94d977e06eae1e68d8080eaed92d6724",
+      "skillPath": "skills/hotpath-rs/SKILL.md",
+      "source": "hotpath-rs/hotpath",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

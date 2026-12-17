@@ -29,7 +29,11 @@ proptest = []
 socks = ["hpx/socks"]
 v8 = ["dep:deno_core", "dep:deno_error"]
 workers = ["v8"]
-hotpath = ["dep:hotpath"]
+hotpath = ["dep:hotpath", "hpx/hotpath", "hpx-emulation/hotpath"]
+# Enable hotpath per-function allocation profiling (implies `hotpath`).
+hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc", "hpx/hotpath-alloc"]
+# Callgrind instruction counts (Linux x86_64/ARM64; implies `hotpath`).
+hotpath-callgrind = ["hotpath", "hotpath/hotpath-callgrind"]
 # Pure-Rust page rasterisation: `blitz-paint` builds the scene,
 # `anyrender_vello_cpu` rasterises it, `png`/`image` encode the result.
 render = [
@@ -107,6 +111,9 @@ winnow = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
+# Criterion adapter for the benches; the optional `hotpath` dependency remains
+# the no-op instrumentation entry point for the library itself.
+hotpath = { workspace = true, features = ["criterion-0-8"] }
 libc = { workspace = true }
 lopdf = { workspace = true }
 proptest = { workspace = true }
