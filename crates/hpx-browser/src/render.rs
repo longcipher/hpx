@@ -145,7 +145,7 @@ pub fn capture_rgba(
         window_size: (viewport.width as u32, viewport.height as u32),
         ..Default::default()
     });
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     let width = (f64::from(viewport.width.max(1.0)) * scale).ceil().max(1.0) as u32;
     let height = if full_page {

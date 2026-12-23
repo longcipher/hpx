@@ -30,7 +30,7 @@ impl LayoutEngine {
     pub fn compute(&mut self, dom: &mut Dom) {
         let inner = dom.inner_mut();
         inner.set_viewport(self.viewport.clone());
-        inner.resolve(0.0);
+        inner.resolve_at_time_origin();
         self.dirty = false;
     }
 

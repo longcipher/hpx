@@ -1,5 +1,21 @@
 # Changelog
 
+## 3.0.3
+
+### Changed
+
+- Updated workspace dependencies to the latest versions compatible with the
+  pinned Rust 1.100.1 toolchain and the two-day publish cooldown, including
+  Tokio 1.55, BoringSSL 5.7.2, OpenSSL 0.10.83, tracing 0.1.45, scc 3.9.8,
+  skia-safe 0.159, quick-xml 0.43 and printpdf 0.14.
+- Upgraded the Blitz stack to `0.3.0-beta.8` along with Parley 0.14,
+  Taffy 0.17, AnyRender 0.16, Vello CPU 0.20 and ICU4X 2.4; replaced
+  `BaseDocument::resolve` with `resolve_at_time_origin` at the two call sites.
+- Switched `boa_engine` (PAC scripts) to the `DioxusLabs/boa` fork carrying
+  ICU4X 2.4 support until upstream Boa catches up, and allowed that git
+  source in `deny.toml`.
+- Workspace version is 3.0.3, including the excluded `hpx-http2` crate.
+
 ## 3.0.2
 
 ### Added
