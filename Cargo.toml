@@ -236,9 +236,6 @@ base64-simd = "0.8.0"
 blitz-dom = "0.3.0-beta.8"
 blitz-html = "0.3.0-beta.8"
 blitz-traits = "0.3.0-beta.8"
-# Pinned to the DioxusLabs/boa fork until upstream Boa supports ICU4X 2.4,
-# required by `parley 0.14` (pulled in by `blitz-dom 0.3.0-beta.8`).
-boa_engine = { version = "0.22.0", git = "https://github.com/DioxusLabs/boa", rev = "781f6b1329e340febcc1ef38e760e717b3f322cd" }
 bon = "3.11.0"
 boring = "5.7.2"
 # Must match the `boring` version exactly: both link the same BoringSSL
@@ -314,6 +311,7 @@ rand = "0.10.5"
 rand_chacha = "0.10.1"
 rand_distr = "0.6.0"
 rcgen = "0.14.12"
+rquickjs = "0.15.0"
 rustfft = "6.4.1"
 # 0.23.48 deprecates ring::default_provider(); the call sites carry
 # `#[expect(deprecated, ...)]` so patch and security releases stay resolvable.

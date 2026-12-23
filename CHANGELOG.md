@@ -2,6 +2,13 @@
 
 ## 3.0.4
 
+### Changed
+
+- Replaced `boa_engine` with `rquickjs` for the PAC script engine (removing the
+  `hpx/boa_engine` feature and the `DioxusLabs/boa` git dependency) so the
+  published `hpx` crate no longer conflicts with the ICU4X 2.4 stack required
+  by Blitz `0.3.0-beta.8`.
+
 ### Fixed
 
 - Resolved the yanked `saa 5.6.6` lock entry to `5.6.9` so the supply-chain

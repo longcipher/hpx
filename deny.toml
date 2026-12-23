@@ -55,5 +55,3 @@ wildcards = "deny"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Boa fork carrying ICU4X 2.4 support for the Blitz 0.3.0-beta.8 stack.
-allow-git = ["https://github.com/DioxusLabs/boa"]

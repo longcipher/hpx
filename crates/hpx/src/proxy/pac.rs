@@ -10,8 +10,11 @@
 
 use std::net::Ipv4Addr;
 
-use boa_engine::{Context, JsResult, JsString, JsValue, NativeFunction, Source};
 use http::Uri;
+use rquickjs::{
+    Context, Ctx, Function, Result as JsResult, Runtime, Value,
+    prelude::{Coerced, Func, Rest},
+};
 
 // The JavaScript contexts of the PAC scripts, one per thread.
 //
@@ -39,9 +42,13 @@ impl PacRule {
     pub(crate) fn new(script: &str) -> JsResult<Self> {
         // The script is parsed once, so that a syntax error is reported when
         // the client is built instead of on the first request.
-        let mut context = Context::default();
-        register_helpers(&mut context)?;
-        context.eval(Source::from_bytes(script))?;
+        let runtime = Runtime::new()?;
+        let context = Context::full(&runtime)?;
+        context.with(|ctx| {
+            register_helpers(&ctx)?;
+            ctx.eval::<(), _>(script)?;
+            Ok::<_, rquickjs::Error>(())
+        })?;
 
         Ok(Self {
             token: std::sync::Arc::new(()),
@@ -58,15 +65,19 @@ impl PacRule {
         let selected = PAC_CONTEXTS.with(|contexts| {
             let mut contexts = contexts.borrow_mut();
             if let std::collections::hash_map::Entry::Vacant(slot) = contexts.entry(key) {
-                let mut context = Context::default();
-                register_helpers(&mut context).ok()?;
+                let runtime = Runtime::new().ok()?;
+                let context = Context::full(&runtime).ok()?;
                 context
-                    .eval(Source::from_bytes(self.script.as_bytes()))
+                    .with(|ctx| -> JsResult<()> {
+                        register_helpers(&ctx)?;
+                        ctx.eval::<(), _>(self.script.as_bytes())?;
+                        Ok(())
+                    })
                     .ok()?;
                 slot.insert(context);
             }
-            let context = contexts.get_mut(&key)?;
-            evaluate(context, &self.script, &url, host)
+            let context = contexts.get(&key)?;
+            evaluate(context, &url, host)
         })?;
 
         match selected {
@@ -89,30 +100,15 @@ fn proxy_uri(endpoint: &str, default_scheme: &str) -> Option<Uri> {
 }
 
 /// Evaluates the `FindProxyForURL` function of the script.
-fn evaluate(context: &mut Context, script: &str, url: &str, host: &str) -> Option<PacProxy> {
-    // The script defines the `FindProxyForURL` function; the evaluation
-    // result is the completion value, which is not the function itself.
-    context.eval(Source::from_bytes(script.as_bytes())).ok()?;
-
-    let callable = context
-        .global_object()
-        .get(boa_engine::js_string!("FindProxyForURL"), context)
-        .ok()?
-        .as_callable()?;
-
-    let result = callable
-        .call(
-            &JsValue::undefined(),
-            &[
-                JsValue::from(JsString::from(url)),
-                JsValue::from(JsString::from(host)),
-            ],
-            context,
-        )
-        .ok()?;
-
-    let text = result.to_string(context).ok()?.to_std_string().ok()?;
-    PacResult::parse(&text).proxies.into_iter().next()
+fn evaluate(context: &Context, url: &str, host: &str) -> Option<PacProxy> {
+    context.with(|ctx| {
+        let callable = ctx
+            .globals()
+            .get::<_, Function<'_>>("FindProxyForURL")
+            .ok()?;
+        let text = callable.call::<_, Coerced<String>>((url, host)).ok()?.0;
+        PacResult::parse(&text).proxies.into_iter().next()
+    })
 }
 
 impl PartialEq for PacRule {
@@ -187,76 +183,59 @@ impl PacResult {
 }
 
 /// Registers the standard PAC helper functions as globals.
-fn register_helpers(context: &mut Context) -> JsResult<()> {
+fn register_helpers(ctx: &Ctx<'_>) -> JsResult<()> {
+    let globals = ctx.globals();
+
     // `isPlainHostName(host)` — true when the host has no dot.
-    context.register_global_callable(
-        boa_engine::js_string!("isPlainHostName"),
-        1,
-        NativeFunction::from_copy_closure(|_this, args, context| {
-            let host = string_arg(args, context, 0)?;
-            Ok(JsValue::from(!host.contains('.')))
-        }),
+    globals.set(
+        "isPlainHostName",
+        Func::from(|host: Coerced<String>| !host.0.contains('.')),
     )?;
 
     // `dnsDomainIs(host, domain)` — true when the host ends with the domain.
-    context.register_global_callable(
-        boa_engine::js_string!("dnsDomainIs"),
-        2,
-        NativeFunction::from_copy_closure(|_this, args, context| {
-            let host = string_arg(args, context, 0)?.to_ascii_lowercase();
-            let domain = string_arg(args, context, 1)?.to_ascii_lowercase();
-            Ok(JsValue::from(host.ends_with(&domain)))
+    globals.set(
+        "dnsDomainIs",
+        Func::from(|host: Coerced<String>, domain: Coerced<String>| {
+            host.0
+                .to_ascii_lowercase()
+                .ends_with(&domain.0.to_ascii_lowercase())
         }),
     )?;
 
     // `localHostOrDomain(host, hostdom)` — true when the host is the hostdom
     // or a host within it.
-    context.register_global_callable(
-        boa_engine::js_string!("localHostOrDomain"),
-        2,
-        NativeFunction::from_copy_closure(|_this, args, context| {
-            let host = string_arg(args, context, 0)?.to_ascii_lowercase();
-            let hostdom = string_arg(args, context, 1)?.to_ascii_lowercase();
-            Ok(JsValue::from(
-                host == hostdom || host.ends_with(&format!(".{hostdom}")),
-            ))
+    globals.set(
+        "localHostOrDomain",
+        Func::from(|host: Coerced<String>, hostdom: Coerced<String>| {
+            let host = host.0.to_ascii_lowercase();
+            let hostdom = hostdom.0.to_ascii_lowercase();
+            host == hostdom || host.ends_with(&format!(".{hostdom}"))
         }),
     )?;
 
     // `isInNet(host, pattern, mask)` — true when the host is an IPv4
     // address inside the network described by the pattern and the mask.
-    context.register_global_callable(
-        boa_engine::js_string!("isInNet"),
-        3,
-        NativeFunction::from_copy_closure(|_this, args, context| {
-            let host = string_arg(args, context, 0)?;
-            let pattern = string_arg(args, context, 1)?;
-            let mask = string_arg(args, context, 2)?;
-
-            let (Some(host), Some(pattern), Some(mask)) = (
-                host.parse::<Ipv4Addr>().ok(),
-                pattern.parse::<Ipv4Addr>().ok(),
-                mask.parse::<Ipv4Addr>().ok(),
-            ) else {
-                return Ok(JsValue::from(false));
-            };
-
-            let host = u32::from(host);
-            let pattern = u32::from(pattern);
-            let mask = u32::from(mask);
-
-            Ok(JsValue::from(host & mask == pattern & mask))
-        }),
+    globals.set(
+        "isInNet",
+        Func::from(
+            |host: Coerced<String>, pattern: Coerced<String>, mask: Coerced<String>| {
+                let (Some(host), Some(pattern), Some(mask)) = (
+                    host.0.parse::<Ipv4Addr>().ok(),
+                    pattern.0.parse::<Ipv4Addr>().ok(),
+                    mask.0.parse::<Ipv4Addr>().ok(),
+                ) else {
+                    return false;
+                };
+                u32::from(host) & u32::from(mask) == u32::from(pattern) & u32::from(mask)
+            },
+        ),
     )?;
 
     // `shExpMatch(str, shexp)` — the shell-style glob match.
-    context.register_global_callable(
-        boa_engine::js_string!("shExpMatch"),
-        2,
-        NativeFunction::from_copy_closure(|_this, args, context| {
-            let value = string_arg(args, context, 0)?;
-            let pattern = string_arg(args, context, 1)?;
-            Ok(JsValue::from(shell_match(&pattern, &value)))
+    globals.set(
+        "shExpMatch",
+        Func::from(|value: Coerced<String>, pattern: Coerced<String>| {
+            shell_match(&pattern.0, &value.0)
         }),
     )?;
 
@@ -264,42 +243,22 @@ fn register_helpers(context: &mut Context) -> JsResult<()> {
     // helpers are provided so that a PAC script using them still runs, but
     // they report that the range does not match.
     for name in ["weekdayRange", "dateRange", "timeRange"] {
-        context.register_global_callable(
-            boa_engine::js_string!(name),
-            0,
-            NativeFunction::from_copy_closure(|_this, _args, _context| Ok(JsValue::from(false))),
-        )?;
+        globals.set(name, Func::from(|_args: Rest<Value<'_>>| false))?;
     }
 
     // `isResolvable` and `dnsResolve` need a name lookup, which cannot be
     // done without blocking. The helpers report that the host does not
     // resolve.
-    context.register_global_callable(
-        boa_engine::js_string!("isResolvable"),
-        1,
-        NativeFunction::from_copy_closure(|_this, _args, _context| Ok(JsValue::from(false))),
-    )?;
-    context.register_global_callable(
-        boa_engine::js_string!("dnsResolve"),
-        1,
-        NativeFunction::from_copy_closure(|_this, _args, _context| Ok(JsValue::null())),
-    )?;
-    context.register_global_callable(
-        boa_engine::js_string!("myIpAddress"),
-        0,
-        NativeFunction::from_copy_closure(|_this, _args, _context| Ok(JsValue::null())),
-    )?;
+    globals.set("isResolvable", Func::from(|_args: Rest<Value<'_>>| false))?;
+    globals.set("dnsResolve", Func::from(null_result))?;
+    globals.set("myIpAddress", Func::from(null_result))?;
 
     Ok(())
 }
 
-/// Reads the string argument at `index`.
-fn string_arg(args: &[JsValue], context: &mut Context, index: usize) -> JsResult<String> {
-    let value = args
-        .get(index)
-        .ok_or_else(|| boa_engine::JsError::from(boa_engine::JsNativeError::typ()))?;
-    let text = value.to_string(context)?;
-    Ok(text.to_std_string().unwrap_or_default())
+/// Returns `null` for the PAC helpers that require DNS or local IP lookup.
+fn null_result<'js>(ctx: Ctx<'js>, _args: Rest<Value<'js>>) -> Value<'js> {
+    Value::new_null(ctx)
 }
 
 /// The shell-style glob match used by `shExpMatch`.

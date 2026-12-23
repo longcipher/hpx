@@ -72,7 +72,7 @@ stream = ["tokio/fs", "dep:tokio-util", "dep:sync_wrapper"]
 socks = ["dep:tokio-socks", "hpx-yawc/socks"]
 
 # Enable Proxy Auto-Config (PAC) script support.
-pac = ["dep:boa_engine"]
+pac = ["dep:rquickjs"]
 
 # Enable WebSocket support (defaults to yawc backend).
 ws = ["ws-yawc", "dep:flate2", "hpx-yawc/h2"]
@@ -231,7 +231,6 @@ openssl-tls = ["dep:openssl", "dep:tokio-openssl"]
 
 # Enable vendored OpenSSL (static linking).
 openssl-vendored = ["openssl-tls", "openssl/vendored"]
-boa_engine = ["dep:boa_engine"]
 
 ## macOS system proxy
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -251,7 +250,6 @@ arc-swap = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 backon = { workspace = true, optional = true }
 base64-simd = { workspace = true }
-boa_engine = { workspace = true, optional = true }
 boring = { workspace = true, optional = true }
 boring-sys = { workspace = true, optional = true }
 brotli = { workspace = true, optional = true }
@@ -308,6 +306,7 @@ pkcs8 = { workspace = true, features = [
 publicsuffix = { workspace = true, optional = true }
 quinn = { workspace = true, optional = true, features = ["runtime-tokio", "rustls-ring"] }
 rand.workspace = true
+rquickjs = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true, features = [
     "std",
     "tls12",
