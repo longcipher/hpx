@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.4
+
+### Fixed
+
+- Resolved the yanked `saa 5.6.6` lock entry to `5.6.9` so the supply-chain
+  advisory gate passes.
+- Workspace version is 3.0.4, including the excluded `hpx-http2` crate.
+
 ## 3.0.3
 
 ### Changed
